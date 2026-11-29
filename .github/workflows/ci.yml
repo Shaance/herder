@@ -51,6 +51,7 @@ jobs:
             .
             mcp
       - run: cargo build --locked
+      - run: cargo test --locked
       - run: command -v jq
       - run: cargo fmt --manifest-path mcp/Cargo.toml --check
       - run: cargo clippy --manifest-path mcp/Cargo.toml --all-targets --locked -- -D warnings
