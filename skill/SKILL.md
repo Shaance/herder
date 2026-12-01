@@ -69,9 +69,9 @@ worker or an existing run.
 
    Vibe/Codex resume replays the recorded model and extra arguments after `--`.
    Codex also replays the requested effort.
-Claude resume stops a settled live session, then wakes the same identity with its
-saved options under the recorded profile; copies are stopped and rejected.
-   For new Claude runs, trust the repository and have the worker put its report in its last reply. Herder captures the reply on dispatch and resume.
+   For Claude runs, trust the repository and put the report in the worker's last reply. Herder saves it and releases the worker once Claude confirms the session is finished and idle, even without a waiter. `status`, `report`, `wait` and `verify` still work after release.
+   Use `herder resume` to wake the same Claude session with its saved options and profile. Herder releases any settled process still resident before waking it, and stops and rejects unexpected copies.
+   On macOS, operators can install the optional [pressure sweep](../docs/reference.md#macos-memory-pressure-sweep). It checks every five minutes and releases only eligible Herder-owned workers idle for more than an hour during system memory pressure.
 4. Follow progress with `herder ls` (models, requested effort and executor state tallies) and `herder status`.
    Use `herder status <run> --tail <N>` (1–1000) for the current launch attempt's last N stream lines capped at 500 characters each (`data.tail` in JSON), with a message for missing streams or Claude runs.
    Vibe/Codex status evidence carries `stream_age_s` (seconds since the stream last
@@ -83,8 +83,7 @@ saved options under the recorded profile; copies are stopped and rejected.
    clear during polling. Without `--all`, another settled run can satisfy the wait. Final output
    lists every run and report path. Current versions add safe last-evidence
    diagnostics at timeout. Example: `herder wait run-id --timeout 60`.
-   When Rex is available, `--pane` opens a pane; Vibe/Codex panes use `herder wait`
-   and close on exit. Read `herder report`.
+   When Rex is available, `--pane` opens a pane. A Claude pane can lose its live worker when Herder releases it. Run `claude attach <native-id>` again to reopen that session, or use `herder resume` to send the next work order. Vibe/Codex panes use `herder wait` and close on exit. Read `herder report`.
 5. Inspect the actual changes and the attempt's recorded verdict. If checked
    dispatch was unavailable, or the run resumed, run `herder verify` with scope
    paths and coordinator-chosen checks for the current attempt.

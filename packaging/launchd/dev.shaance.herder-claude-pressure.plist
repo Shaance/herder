@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.shaance.herder-claude-pressure</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/absolute/path/to/herder</string>
+    <string>claude-pressure-sweep</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/absolute/path/to/claude-bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardErrorPath</key>
+  <string>/absolute/path/to/herder-pressure.log</string>
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>ProcessType</key>
+  <string>Standard</string>
+</dict>
+</plist>

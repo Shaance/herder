@@ -1,18 +1,21 @@
 use crate::{
-    domain::{Launch, LaunchPhase, Native, Observation, Run, State, UnknownCause, UnknownError},
+    domain::{Executor, Launch, LaunchPhase, Native, Observation, Run, State, UnknownCause, UnknownError},
     process::{self, output},
-    store::{self, LockedRun},
+    store::{self, LockedRun, RunId, Store},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::{
     fs,
     io::{self, Write},
+    os::unix::fs::MetadataExt,
     path::Path,
     process::Command,
     thread,
     time::{Duration, Instant},
 };
+
+pub mod release;
 
 pub fn command(profile: Option<&Path>) -> Command {
     let mut cmd = Command::new("claude");
@@ -50,14 +53,40 @@ pub fn stop_hook(dir: &Path) -> Result<()> {
     #[derive(Deserialize)]
     struct Reply {
         last_assistant_message: Option<String>,
+        session_id: Option<String>,
+        #[serde(default)]
+        background_tasks: serde_json::Value,
+        #[serde(default)]
+        session_crons: serde_json::Value,
     }
     let reply: Reply = serde_json::from_reader(io::stdin().lock())?;
     if let Some(message) = reply.last_assistant_message.filter(|s| !s.is_empty()) {
         // Launch holds run.lock and may be waiting for this report. run.json is published atomically.
         let run = store::load(dir)?;
+        let session = match &run.launch {
+            Launch::Launched { native, .. } | Launch::PendingResume { previous: native, .. } => match native {
+                Native::Claude { session_id, .. } => Some(session_id),
+                _ => return Ok(()),
+            },
+            _ => None,
+        };
+        if let Some(actual) = &reply.session_id
+            && session.is_some_and(|recorded| recorded != actual)
+        {
+            return Ok(());
+        }
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         temp.write_all(message.as_bytes())?;
+        temp.as_file().sync_all()?;
+        let inode = temp.as_file().metadata()?.ino();
         temp.persist(dir.join(run.launch_report_name()))?;
+        fs::File::open(dir)?.sync_all()?;
+        if let Some(session) = reply.session_id.filter(|s| !s.is_empty())
+            && reply.background_tasks.as_array().is_some_and(Vec::is_empty)
+            && reply.session_crons.as_array().is_some_and(Vec::is_empty)
+        {
+            release::after_hook(dir, run.launch_attempt(), inode, &session)?;
+        }
     }
     Ok(())
 }
@@ -81,19 +110,8 @@ pub fn launch(run: &mut Run, profile: Option<&Path>, phase: LaunchPhase<'_>, sto
         if a.status.is_some() {
             process::checked(command(profile).current_dir(&run.repo).args(["stop", id]))?;
         }
-        // Claude clears the listing before the stopped process exits.
         if let Some(pid) = a.pid {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let pid_arg = pid.to_string();
-            loop {
-                let (code, text) = output(Command::new("ps").args(["-p", &pid_arg, "-o", "pid="]))?;
-                if code == Some(1) && text.is_empty() {
-                    break;
-                }
-                ensure!(code == Some(0), "could not check Claude session {id} process {pid}: {text}");
-                ensure!(Instant::now() < deadline, "Claude session {id} is still running after stop (pid {pid})");
-                thread::sleep(Duration::from_millis(100));
-            }
+            wait_for_exit(id, pid)?;
         }
         if a.status.is_some() {
             ensure!(
@@ -207,6 +225,49 @@ pub fn launch(run: &mut Run, profile: Option<&Path>, phase: LaunchPhase<'_>, sto
         thread::sleep(Duration::from_secs(1));
     }
 }
+
+// Dispatch claims this lock before publishing the run. Resume and stop claim it before
+// run.lock. Release holds it through worker exit and never takes the record lock.
+pub fn lock_lifecycle(store: &Store, id: &RunId) -> Result<Option<fs::File>> {
+    if store.load(id)?.launch.target().executor() != Executor::Claude {
+        return Ok(None);
+    }
+    // Cover both the native stop query budget and the process-exit budget.
+    let deadline = Instant::now() + Duration::from_secs(22);
+    loop {
+        if let Some(lock) = try_lock_lifecycle(&store.dir(id))? {
+            return Ok(Some(lock));
+        }
+        ensure!(Instant::now() < deadline, "run {id} busy: timed out waiting for the Claude worker to exit");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub fn try_lock_lifecycle(dir: &Path) -> Result<Option<fs::File>> {
+    let path = dir.join("claude-worker.lock");
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error).with_context(|| format!("lock {}", path.display())),
+    }
+}
+
+fn wait_for_exit(id: &str, pid: u32) -> Result<()> {
+    // Claude can clear the listing before its old process exits and can still fork at this point.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pid_arg = pid.to_string();
+    loop {
+        let (code, text) = output(Command::new("ps").args(["-p", &pid_arg, "-o", "pid="]))?;
+        if code == Some(1) && text.is_empty() {
+            return Ok(());
+        }
+        ensure!(code == Some(0), "could not check Claude session {id} process {pid}: {text}");
+        ensure!(Instant::now() < deadline, "Claude session {id} is still running after stop (pid {pid})");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 // Find the accepted or recorded agent; once the full identity is recorded, every lookup must match it.
 fn identity(
     run: &Run,

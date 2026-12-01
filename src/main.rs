@@ -20,7 +20,7 @@ mod wait;
 mod writer_slot;
 use clap::{Args, Parser, Subcommand};
 use domain::Executor;
-use std::path::PathBuf;
+use std::{num::NonZeroU32, path::PathBuf};
 
 const DEFAULT_WAIT_TIMEOUT: u64 = 3600;
 
@@ -40,6 +40,11 @@ struct Cli {
 enum Action {
     #[command(hide = true)]
     ClaudeStopHook { dir: PathBuf },
+    #[command(hide = true)]
+    ClaudeRelease { dir: PathBuf, attempt: NonZeroU32, inode: u64, session: String, hook_pid: u32 },
+    #[cfg(target_os = "macos")]
+    #[command(about = "Release finished Claude workers idle over an hour during macOS memory pressure")]
+    ClaudePressureSweep,
     #[command(about = "Show the configured directory, Git checkout, and Herder state directory")]
     Context {
         /// Configured checkout directory
