@@ -4,6 +4,8 @@ All notable changes to herder are listed here. herder follows [Semantic Versioni
 
 ## Unreleased
 
+## 0.9.0 (2026-12-01)
+
 - Release a finished Claude worker after its report is safely saved and Claude confirms the job is idle without pending work. The recorded session can still be resumed and verified. An optional macOS LaunchAgent checks every five minutes for eligible workers that have been idle more than an hour under memory pressure.
 
 ## 0.8.0 (2026-11-28)
