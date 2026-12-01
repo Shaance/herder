@@ -18,7 +18,7 @@ Executor queries time out after ten seconds with `unknown` evidence. Existing re
 
 State defaults to `~/.local/state/herder`; `HERDER_STATE_DIR` overrides it. Existing state is not moved automatically. `runs/<id>/run.json` owns recorded run facts, and scripts place evidence beside it. `input.md` is herder's brief copy; `final.md`, `final2.md` and so on are attempt reports.
 
-Run writes use temporary files and rename under a per-run `run.lock` advisory lock, including status recovery. Read commands never wait for that lock: while it is busy, they show recorded state and `run busy` evidence without saving. Mutating lock waits time out after two seconds. Launch gates retain the lock. Ordinary verification runs checks outside it, then locks, reloads and appends the original attempt's verdict. Protected verification holds it through the host check. Unrelated runs remain independent.
+Run writes use temporary files and rename under a per-run `run.lock` advisory lock, including status recovery. Read commands never wait for that lock. While it is busy, they show recorded state and `run busy` evidence without saving. Commands that write the record wait up to two seconds for the lock, and launch gates retain it. Ordinary verification runs checks outside it, then locks, reloads and appends the original attempt's verdict. Protected verification holds it through the host check. Claude dispatch, resume, explicit stop and automatic release also serialize changes to the worker process with a separate per-run lock. During automatic release, `status`, `wait` and `verify` can proceed while `resume` waits for the old process to exit.
 
 Dispatch prepares `.ID.pending/` and publishes the directory only with `run.json`. Interrupted preparation can leave a hidden staging directory, which `ls` ignores. Broken published directories appear as individual errors in `ls` alongside healthy runs.
 
@@ -98,7 +98,7 @@ Codex `status_classic.sh` inspects the newest resumed attempt itself. Herder pas
 
 Claude profile precedence is `--profile`, `CLAUDE_CONFIG_DIR`, then explicitly none, which uses Claude's default. Dispatch detects trust failures without editing trust.
 
-For new Claude runs, the profile needs to trust the repository only. At the end of each reply, the Stop hook saves the latest nonempty reply as the report for that attempt. Resuming the session reuses this hook.
+For new Claude runs, the profile needs to trust the repository only. At the end of each reply, the Stop hook saves the latest nonempty reply as the report for that attempt. After it flushes the report to disk, Herder independently waits for Claude to confirm the same worker has finished and is idle with no work queued, running or scheduled. It then releases the worker process. `wait`, `status`, `report` and `verify` work after release. Resuming the session reuses the hook.
 
 Herder starts Claude background sessions one at a time across processes that share a state directory.
 Parallel Claude dispatches wait for each other's launch gate to finish.
@@ -108,6 +108,24 @@ This works around a Claude Code 2.1.327 bug where simultaneous `claude --bg` lau
 Initial Claude dispatch failures before acceptance remain terminal. Once Claude prints an accepted short ID, a later launch gate failure returns exit 1 but retains that ID and its diagnosis in `run.json`. Use status to observe that worker; do not relaunch it. Status validates the working directory and a nonempty full session identity before recording it, then requires the same identity on every query and before stop. Gate errors remain historical facts even when the worker later runs or finishes. Existing failed records are unchanged and are not automatically attached to workers.
 
 Claude resume stops a settled session if it is still live, then wakes the same session with its saved options and recorded profile. No launch flags are replayed. Herder rejects unexpected copies and attempts to stop copies whose IDs it can parse. It reports unparseable IDs and stop failures; a copy can require manual cleanup. Failed pending resumes can retry the same attempt.
+
+### macOS memory pressure sweep
+
+The optional [LaunchAgent template](../packaging/launchd/dev.shaance.herder-claude-pressure.plist) runs `herder claude-pressure-sweep` every five minutes. The command checks macOS memory pressure before looking up any runs and again before each release. During warning or critical pressure, it checks for live Claude workers owned by the configured Herder state directory. A worker is eligible when Claude confirms it is done, has no pending work, and has been idle for more than an hour. The current attempt must have a saved report for that worker. Herder skips jobs when the necessary Claude records are missing or disagree.
+
+Keep the LaunchAgent on launchd's standard scheduling. Background throttling can delay Claude's roster lookup past its timeout while the system is under pressure.
+
+Copy the template to `~/Library/LaunchAgents/dev.shaance.herder-claude-pressure.plist`. Set the absolute path to an installed Herder binary, the `PATH` entry to include the directory containing `claude`, and `StandardErrorPath` to a file in an existing user-writable directory. An npm-installed Claude also needs the directory containing `node` on `PATH`. Use a stable install path that stays valid after updates. If Herder uses a custom state directory, add the absolute `HERDER_STATE_DIR` to the plist's `EnvironmentVariables`. Run the following as the logged-in user.
+
+```sh
+plist="$HOME/Library/LaunchAgents/dev.shaance.herder-claude-pressure.plist"
+service="gui/$(id -u)"
+plutil -lint "$plist"
+launchctl bootstrap "$service" "$plist"
+launchctl print "$service/dev.shaance.herder-claude-pressure"
+```
+
+Use `launchctl print "$service/dev.shaance.herder-claude-pressure"` to check the last exit status and read `StandardErrorPath` if the sweep failed. Use `launchctl bootout "$service/dev.shaance.herder-claude-pressure"` to unload the job. The report-triggered release works independently of launchd.
 
 ## Stop
 
@@ -155,7 +173,7 @@ Handoff launches a continuation only: it does not transfer hidden conversation, 
 
 ## Rex panes and environment
 
-[Rex](https://superlogical.com) is a macOS terminal in invite-only public beta. `--pane` opens a Claude attach pane or starts `herder wait` in a new pane for a Vibe or Codex worker. The initial wait pane closes when the wait exits. A restored wait can return to a shell and leave its output visible. Vibe and Codex launch and resume scripts receive no inherited `REX_SESSION`, `REX_BLOCK` or `REX_SERVER`.
+[Rex](https://superlogical.com) is a macOS terminal in invite-only public beta. `--pane` opens a Claude attach pane or starts `herder wait` in a new pane for a Vibe or Codex worker. A finished Claude worker may be released while its pane is open. Run `claude attach <native-id>` again to reopen that session, or use `herder resume` to send the next work order. The initial wait pane closes when the wait exits. A restored wait can return to a shell and leave its output visible. Vibe and Codex launch and resume scripts receive no inherited `REX_SESSION`, `REX_BLOCK` or `REX_SERVER`.
 
 To opt in to restoring eligible waits after a Rex server restart, add a trust rule to your [Rex configuration](https://www.superlogical.com/rex/docs/customize/resume-rules).
 

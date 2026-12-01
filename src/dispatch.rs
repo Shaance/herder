@@ -104,7 +104,7 @@ pub(crate) fn dispatch(
             None => anyhow::bail!("brief '{}' must be a regular, nonempty file", brief.display()),
         }
     };
-    let stage = |bytes: &[u8], protected: bool| -> Result<_> {
+    let stage = |bytes: &[u8], protected: bool, executor: Executor| -> Result<_> {
         let baseline_commit = if !protected {
             process::checked(std::process::Command::new("git").arg("-C").arg(&repo).args(["rev-parse", "HEAD"]))
                 .ok()
@@ -123,8 +123,13 @@ pub(crate) fn dispatch(
             None
         };
         let (id, locked) = store.create()?;
+        let lifecycle = if executor == Executor::Claude {
+            Some(crate::claude::try_lock_lifecycle(&locked.dir)?.context("new Claude worker is already locked")?)
+        } else {
+            None
+        };
         store::atomic(&locked.dir.join("input.md"), bytes)?;
-        Ok((id, locked, (baseline_commit, dispatch_dirty, dispatch_staged)))
+        Ok((id, locked, lifecycle, (baseline_commit, dispatch_dirty, dispatch_staged)))
     };
     let new_run =
         |id: &RunId, name: Option<String>, model: Option<String>, target: &Target, dispatch_snapshot, accept_with| {
@@ -207,8 +212,8 @@ pub(crate) fn dispatch(
             };
             let accept_with = accept_with.as_deref().map(|path| crate::guard::host_check(&repo, path)).transpose()?;
             lint_snapshot(&bytes, &mode, &repo, &store.root)?;
-            let (id, mut locked, (mut baseline_commit, dispatch_dirty, dispatch_staged)) =
-                stage(&bytes, accept_with.is_some())?;
+            let (id, mut locked, lifecycle, (mut baseline_commit, dispatch_dirty, dispatch_staged)) =
+                stage(&bytes, accept_with.is_some(), target.executor())?;
             let slot = accept_with.is_some().then(|| Slot::lock(store, &repo)).transpose()?;
             if let Some(request) = &request
                 && let Some(run_id) = request.existing()?
@@ -235,6 +240,7 @@ pub(crate) fn dispatch(
             let (mut launched, code) = launch(run, &locked);
             // Checked dispatch acquires the published run lock again.
             drop(locked);
+            drop(lifecycle);
 
             if checks.is_empty() {
                 return Ok((Output::Launch(launched), code));
@@ -264,7 +270,7 @@ pub(crate) fn dispatch(
     for model in models {
         let name = name.as_ref().map(|name| format!("{name}-{model}"));
         let result = (|| -> Result<_> {
-            let (id, mut locked, snapshot) = stage(&bytes, false)?;
+            let (id, mut locked, _lifecycle, snapshot) = stage(&bytes, false, target.executor())?;
             let run = new_run(&id, name, Some(model.clone()), &target, snapshot, None);
             store.publish(&mut locked, &run, &store.dir(&id))?;
             Ok(launch(run, &locked))

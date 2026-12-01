@@ -35,6 +35,15 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
             }
             std::process::exit(0);
         }
+        Action::ClaudeRelease { dir, attempt, inode, session, hook_pid } => {
+            crate::claude::release::after_report(&dir, attempt, inode, &session, hook_pid)?;
+            return Ok((Output::Message(String::new()), 0));
+        }
+        #[cfg(target_os = "macos")]
+        Action::ClaudePressureSweep => {
+            let released = crate::claude::release::pressure_sweep(&store)?;
+            return Ok((Output::Message(format!("Released {released} Claude workers")), 0));
+        }
         Action::Doctor { executor, profile } => {
             return crate::doctor::run(executor, profile).map(|(doctor, code)| (Output::Doctor(doctor), code));
         }
@@ -134,7 +143,9 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
             (run, observation, RunDetail::Report { path, content }, code)
         }
         Action::Stop { run } => {
-            let locked = store.lock(&store.resolve(&run)?)?;
+            let id = store.resolve(&run)?;
+            let _lifecycle = crate::claude::lock_lifecycle(&store, &id)?;
+            let locked = store.lock(&id)?;
             let mut run = locked.load()?;
             // Preserve identity recovery before stop checks the current executor state.
             runs::observe(&mut run, Some(&locked));
@@ -142,7 +153,9 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
             (run, observation, RunDetail::Stop, 0)
         }
         Action::Resume { run, brief, request_id } => {
-            let locked = store.lock(&store.resolve(&run)?)?;
+            let id = store.resolve(&run)?;
+            let _lifecycle = crate::claude::lock_lifecycle(&store, &id)?;
+            let locked = store.lock(&id)?;
             let mut run = locked.load()?;
             let observation = runs::resume(&mut run, &brief, request_id.as_deref(), &locked)?;
             (run, observation, RunDetail::Resume, 0)
