@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const PID_FILE: &str = "run.pid";
 const STOP_BOOKKEEPING_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub fn require_status_tools(source: ScriptSource) -> Result<()> {
@@ -30,7 +31,8 @@ pub struct ScriptExecutor {
     pub launch_script: Script,
     pub status_script: Script,
     pub resume_script: Option<Script>,
-    identity: (&'static str, &'static str),
+    identity_file: &'static str,
+    receipt_key: &'static str,
     launch_separator: Option<&'static str>,
     numbered_status: bool,
     native: fn(String, NonZeroU32) -> Native,
@@ -40,7 +42,8 @@ impl ScriptExecutor {
         launch_script: Script::LaunchVibe,
         status_script: Script::StatusVibe,
         resume_script: Some(Script::ResumeVibe),
-        identity: ("session-id", "SESSION_ID"),
+        identity_file: "session-id",
+        receipt_key: "SESSION_ID",
         launch_separator: Some("--"),
         numbered_status: true,
         native: |session_id, pid| Native::Vibe { session_id, pid },
@@ -49,7 +52,8 @@ impl ScriptExecutor {
         launch_script: Script::LaunchClassic,
         status_script: Script::StatusClassic,
         resume_script: Some(Script::ResumeClassic),
-        identity: ("thread-id", "THREAD_ID"),
+        identity_file: "thread-id",
+        receipt_key: "THREAD_ID",
         launch_separator: None,
         numbered_status: false,
         native: |thread_id, pid| Native::Codex { thread_id, pid },
@@ -58,7 +62,8 @@ impl ScriptExecutor {
         launch_script: Script::LaunchAgy,
         status_script: Script::StatusAgy,
         resume_script: None,
-        identity: ("conversation-id", "CONVERSATION_ID"),
+        identity_file: "conversation-id",
+        receipt_key: "CONVERSATION_ID",
         launch_separator: None,
         numbered_status: false,
         native: |conversation_id, pid| Native::Agy { conversation_id, pid },
@@ -79,10 +84,10 @@ impl ScriptExecutor {
         ensure!(!id.is_empty() && !id.chars().any(char::is_whitespace), "invalid native id");
         Ok((self.native)(id, pid))
     }
-    fn identity(&self, dir: &Path) -> Result<Native> {
+    fn read_identity(&self, dir: &Path) -> Result<Native> {
         self.native(
-            fs::read_to_string(dir.join("run.pid"))?.trim().parse()?,
-            fs::read_to_string(dir.join(self.identity.0))?.trim().into(),
+            fs::read_to_string(dir.join(PID_FILE))?.trim().parse()?,
+            fs::read_to_string(dir.join(self.identity_file))?.trim().into(),
         )
     }
     pub fn launch(&self, run: &Run, dir: &Path, phase: LaunchPhase<'_>) -> Result<Option<Native>> {
@@ -116,10 +121,10 @@ impl ScriptExecutor {
         if matches!(previous, Some(Native::Codex { .. })) {
             return Ok(None);
         }
-        let native = self.native(field(&text, "PID")?.parse()?, field(&text, self.identity.1)?.into())?;
+        let native = self.native(field(&text, "PID")?.parse()?, field(&text, self.receipt_key)?.into())?;
         if let Some(old) = previous {
             ensure!(
-                old.process().map(|p| p.2) == native.process().map(|p| p.2),
+                old.process().map(|(_, id)| id) == native.process().map(|(_, id)| id),
                 "resumed identity disagrees with record: {text}"
             );
             ensure!(old.process().map(|p| p.0) != native.process().map(|p| p.0), "resume returned the old pid: {text}");
@@ -141,7 +146,7 @@ impl ScriptExecutor {
         let (stdout, stderr) =
             query(script_from(self.status_script, source).arg(status_dir).args(self.status_args(run)), deadline)?;
         let text = stdout + &stderr;
-        let identity = run.launch.native().cloned().map_or_else(|| self.identity(dir), Ok);
+        let identity = run.launch.native().cloned().map_or_else(|| self.read_identity(dir), Ok);
         if let Ok(native) = &identity {
             confirm(native, dir)?;
             ensure!(
@@ -184,7 +189,7 @@ impl ScriptExecutor {
         {
             return Ok(recorded);
         }
-        let pid: NonZeroU32 = fs::read_to_string(dir.join("run.pid"))?.trim().parse()?;
+        let pid: NonZeroU32 = fs::read_to_string(dir.join(PID_FILE))?.trim().parse()?;
         let pid = libc::pid_t::try_from(pid.get())?;
         // SAFETY: this is a positive process ID and signal zero only checks existence.
         let absent =
@@ -207,9 +212,9 @@ impl ScriptExecutor {
             Err(error) => return Err(error.into()),
         };
         // Older accepted attempts carry the adapter's successful receipt.
-        let Some(native) = self.identity(dir).ok() else { return Ok(None) };
-        let (pid, _, native_id) = native.process().unwrap();
-        let key = self.identity.1;
+        let Some(native) = self.read_identity(dir).ok() else { return Ok(None) };
+        let (pid, native_id) = native.process().unwrap();
+        let key = self.receipt_key;
         let ending = format!(" PID={pid} {key}={native_id} SUFFIX={attempt}");
         Ok(log.lines().next().and_then(|line| line.strip_prefix("RUN_DIR=")?.strip_suffix(&ending)).map(PathBuf::from))
     }
@@ -285,10 +290,12 @@ fn field<'a>(text: &'a str, key: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow::anyhow!("missing {key}: {text}"))
 }
 pub fn confirm(native: &Native, dir: &Path) -> Result<()> {
-    let (pid, file, id) = native.process().ok_or_else(|| anyhow::anyhow!("script identity required"))?;
+    let (executor, (pid, id)) = ScriptExecutor::for_executor(native.target().executor())
+        .zip(native.process())
+        .context("script identity required")?;
     ensure!(
-        fs::read_to_string(dir.join("run.pid"))?.trim() == pid.to_string()
-            && fs::read_to_string(dir.join(file))?.trim() == id,
+        fs::read_to_string(dir.join(PID_FILE))?.trim() == pid.to_string()
+            && fs::read_to_string(dir.join(executor.identity_file))?.trim() == id,
         UnknownError(UnknownCause::IdentityMismatch, "executor files disagree with recorded identity".into())
     );
     Ok(())
@@ -369,7 +376,7 @@ fn signal(name: &str, pids: &[i32], deadline: Option<Instant>) -> Result<()> {
 
 pub fn stop(run: &mut Run, store: &LockedRun) -> Result<bool> {
     let Launch::Launched { native, intent } = &run.launch else { anyhow::bail!("no recorded identity") };
-    let (pid, _, _) = native.process().context("script identity required")?;
+    let (pid, _) = native.process().context("script identity required")?;
     let pid = i32::try_from(pid.get())?;
     let prior = match intent {
         Intent::StopSent { worker: Some(worker), descendants } => Some((worker, descendants)),

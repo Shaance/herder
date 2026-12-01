@@ -136,8 +136,8 @@ fn observe_with_deadlines(
                     && let Some(native) = identity
                 {
                     if let Launch::PendingResume { previous, .. } = &run.launch {
-                        let (pid, _, id) = native.process().unwrap();
-                        let (previous_pid, _, previous_id) = previous.process().unwrap();
+                        let (pid, id) = native.process().unwrap();
+                        let (previous_pid, previous_id) = previous.process().unwrap();
                         let started = match previous {
                             Native::Codex { thread_id, .. } => scripts::codex_resume_started(run, dir, thread_id, pid)?,
                             _ => true,
@@ -295,7 +295,7 @@ pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &Loc
         if let Some(identity) = identity {
             let recorded = identity?;
             ensure!(
-                recorded.process().map(|p| p.2) == previous.process().map(|p| p.2),
+                recorded.process().map(|(_, id)| id) == previous.process().map(|(_, id)| id),
                 UnknownError(UnknownCause::IdentityMismatch, "resume identity changed".into())
             );
             match &previous {
