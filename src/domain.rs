@@ -63,11 +63,11 @@ impl Native {
             Self::Agy { .. } => Target::Agy,
         }
     }
-    pub fn process(&self) -> Option<(NonZeroU32, &str, &str)> {
+    pub fn process(&self) -> Option<(NonZeroU32, &str)> {
         match self {
-            Self::Vibe { session_id, pid } => Some((*pid, "session-id", session_id)),
-            Self::Codex { thread_id, pid } => Some((*pid, "thread-id", thread_id)),
-            Self::Agy { conversation_id, pid } => Some((*pid, "conversation-id", conversation_id)),
+            Self::Vibe { session_id, pid } => Some((*pid, session_id)),
+            Self::Codex { thread_id, pid } => Some((*pid, thread_id)),
+            Self::Agy { conversation_id, pid } => Some((*pid, conversation_id)),
             _ => None,
         }
     }
