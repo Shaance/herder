@@ -229,6 +229,7 @@ fn work_distinguishes_current_unconfirmed_and_previous_attempt_activity() {
 
     fs::write(run_dir.join("run.pid"), "43211").unwrap();
     fs::write(f.skills.join("status"), "state=alive pid=43211\nverdict: RUNNING\n").unwrap();
+    assert_eq!(fs::read_to_string(run_dir.join("thread-id")).unwrap().trim(), "native-1");
     update("2", "--step", "waiting for the new attempt", 1);
     fs::write(run_dir.join("events2.jsonl"), "{\"type\":\"thread.started\",\"thread_id\":\"native-1\"}\n").unwrap();
     let blocker = update("2", "--blocked", "waiting for a test result", 0);
@@ -319,7 +320,7 @@ fn incomplete_run_manifest_conceals_a_receipt_but_an_optional_step_does_not() {
 }
 
 #[test]
-fn old_dispatch_receipt_remains_possible_under_an_exclusive_lock() {
+fn work_snapshot_shares_reads_and_excludes_writes() {
     let f = work_fixture();
     let goal = "release";
     let dispatch = f.dispatch("codex", &["--goal", goal], 0);
@@ -342,6 +343,13 @@ fn old_dispatch_receipt_remains_possible_under_an_exclusive_lock() {
     let refreshed = &work(&f, &["show", goal], 0)["data"];
     assert_eq!(refreshed["runs"][0]["observation"]["state"], "running");
     assert_eq!(refreshed["next_action"], uninspected["next_action"]);
+
+    let update = ["update", id, "--attempt", "1", "--actor", "worker", "--step", "reviewing the candidate"];
+    let rejected = work(&f, &update, 1);
+    assert!(rejected["error"].as_str().unwrap().contains("waiting for run.lock"), "{rejected}");
+    assert!(!dir.join("work-step.json").exists());
+    lock.unlock().unwrap();
+    work(&f, &update, 0);
 }
 
 #[test]
@@ -425,6 +433,9 @@ fn compact_work_history_keeps_recent_native_observations_at_the_probe_limit() {
     assert_eq!(data["history"], json!({"terminal":0,"uninspected":14}));
     assert_eq!(data["incomplete"], false);
 
+    for index in 13..25 {
+        fs::remove_file(f.dir(&format!("{original}-{index:02}")).join("run.lock")).unwrap();
+    }
     let newest = f.dir(&format!("{original}-25"));
     let lock = fs::OpenOptions::new().write(true).open(newest.join("run.lock")).unwrap();
     lock.try_lock().unwrap();
@@ -433,7 +444,7 @@ fn compact_work_history_keeps_recent_native_observations_at_the_probe_limit() {
     let rows = data["runs"].as_array().unwrap();
     assert_eq!(data["next_action"], json!({"kind":"inspect","owner":null}));
     assert_eq!(rows.len(), 12, "{result}");
-    for (row, index) in rows.iter().zip((13..=24).rev()) {
+    for (row, index) in rows.iter().zip((1..=12).rev()) {
         assert_eq!(row["id"], format!("{original}-{index:02}"));
         assert_eq!(row["observation"]["state"], "finished", "{row}");
     }

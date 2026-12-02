@@ -287,8 +287,10 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
             sampled.push(attempt);
         } else if durable_failure {
             recent_terminal.push(attempt);
-        } else {
+        } else if uninspected.len() < MAX_DETAIL {
             uninspected.push(attempt);
+        } else {
+            history.uninspected += 1;
         }
     }
     let uninspected_slots = MAX_DETAIL - sampled.len();
