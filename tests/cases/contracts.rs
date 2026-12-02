@@ -1,6 +1,7 @@
 use super::durability::wait_file;
 use super::*;
 use std::{
+    collections::BTreeMap,
     thread,
     time::{Duration, Instant},
 };
@@ -340,6 +341,25 @@ fn bundled_status_requires_jq_before_touching_executor_evidence() {
     }
 }
 
+fn run_directory_snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut snapshot = BTreeMap::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let contents = if entry.file_type().unwrap().is_dir() {
+                directories.push(path.clone());
+                None
+            } else {
+                Some(fs::read(&path).unwrap())
+            };
+            snapshot.insert(path.strip_prefix(root).unwrap().to_owned(), contents);
+        }
+    }
+    snapshot
+}
+
 #[test]
 fn real_codex_status_recovers_late_identity() {
     let (f, skills) = setup();
@@ -353,11 +373,7 @@ fn real_codex_status_recovers_late_identity() {
     .unwrap();
     fs::write(f.dir(id).join("stderr.log"), "").unwrap();
     fs::write(f.dir(id).join("final.md"), "report").unwrap();
-    let snapshot = || {
-        ["run.json", "run.pid", "run.lock", "events.jsonl", "stderr.log", "final.md"]
-            .map(|file| fs::read(f.dir(id).join(file)).unwrap())
-    };
-    let before = snapshot();
+    let before = run_directory_snapshot(&f.dir(id));
 
     let work =
         Fixture::call_with(f.cmd().env_remove("HERDER_SKILLS_DIR"), &["work", "show", "release", "--repo", "."], 0);
@@ -365,7 +381,7 @@ fn real_codex_status_recovers_late_identity() {
     assert_eq!(work["data"]["runs"][0]["dispatch_confirmed"], false);
     assert_eq!(work["data"]["runs"][0]["observation"], json!({"state":"unknown","cause":"unconfirmed"}));
     assert!(!f.dir(id).join("thread-id").exists());
-    assert_eq!(snapshot(), before);
+    assert_eq!(run_directory_snapshot(&f.dir(id)), before);
 
     let (code, status) = call(&f, &skills, &["status", id]);
     assert_eq!(code, 0);
@@ -408,14 +424,7 @@ fn work_show_does_not_materialize_executor_reports() {
             .unwrap();
         }
 
-        let mut files = vec!["run.json", "run.pid", "run.lock", "events.jsonl"];
-        if executor == "vibe" {
-            files.extend(["session-id", "out/export.json"]);
-        } else {
-            files.push("conversation-id");
-        }
-        let snapshot = || files.iter().map(|file| fs::read(dir.join(file)).unwrap()).collect::<Vec<_>>();
-        let before = snapshot();
+        let before = run_directory_snapshot(&dir);
         let call = |args: &[&str]| Fixture::call_with(f.cmd().env_remove("HERDER_SKILLS_DIR"), args, 0);
         assert!(!report.exists());
         let work = call(&["work", "show", "release", "--repo", "."]);
@@ -423,11 +432,12 @@ fn work_show_does_not_materialize_executor_reports() {
         assert_eq!(work["data"]["runs"][0]["observation"]["state"], "finished", "{executor}: {work}");
         assert!(!work.to_string().contains("private report"), "{executor}: {work}");
         assert!(!report.exists(), "work show wrote a {executor} report");
+        assert_eq!(run_directory_snapshot(&dir), before, "work show changed the {executor} run directory");
 
         let legacy_override = f.call(&["work", "show", "release", "--repo", "."], 0);
         assert_eq!(legacy_override["data"]["runs"][0]["observation"]["state"], "finished", "{executor}");
         assert!(!report.exists(), "work show let the {executor} override write a report");
-        assert_eq!(snapshot(), before, "work show modified existing {executor} run files");
+        assert_eq!(run_directory_snapshot(&dir), before, "work show changed the {executor} run directory");
 
         let status = call(&["status", "--repo", ".", id]);
         assert_eq!(status["data"]["observation"]["state"], "finished", "{executor}: {status}");
