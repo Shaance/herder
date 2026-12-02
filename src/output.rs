@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf};
 pub enum Output {
     Doctor(crate::doctor::Doctor),
     Context(crate::context::Checkout),
+    Work(crate::work::Response),
     Ls {
         runs: Vec<ListEntry>,
         summary: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,

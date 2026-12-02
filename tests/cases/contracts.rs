@@ -344,18 +344,81 @@ fn bundled_status_requires_jq_before_touching_executor_evidence() {
 fn real_codex_status_recovers_late_identity() {
     let (f, skills) = setup();
     fs::write(f.skills.join("gate"), "").unwrap();
-    let id = f.launch("codex");
+    let dispatch = f.dispatch("codex", &["--goal", "release"], 0);
+    let id = dispatch["data"]["run_id"].as_str().unwrap();
     fs::write(
-        f.dir(&id).join("events.jsonl"),
+        f.dir(id).join("events.jsonl"),
         "{\"type\":\"thread.started\",\"thread_id\":\"late-thread\"}\n{\"type\":\"turn.completed\"}\n",
     )
     .unwrap();
-    fs::write(f.dir(&id).join("stderr.log"), "").unwrap();
-    fs::write(f.dir(&id).join("final.md"), "report").unwrap();
-    let (code, status) = call(&f, &skills, &["status", &id]);
+    fs::write(f.dir(id).join("stderr.log"), "").unwrap();
+    fs::write(f.dir(id).join("final.md"), "report").unwrap();
+
+    let work =
+        Fixture::call_with(f.cmd().env_remove("HERDER_SKILLS_DIR"), &["work", "show", "release", "--repo", "."], 0);
+    assert_eq!(work["data"]["runs"][0]["id"], id);
+    assert_eq!(work["data"]["runs"][0]["dispatch_confirmed"], false);
+    assert_eq!(work["data"]["runs"][0]["observation"], json!({"state":"unknown","cause":"unconfirmed"}));
+    assert!(!f.dir(id).join("thread-id").exists());
+    assert_eq!(f.record(id)["launch"]["state"], "starting");
+
+    let (code, status) = call(&f, &skills, &["status", id]);
     assert_eq!(code, 0);
     assert_eq!(status["data"]["run"]["launch"]["native"]["thread_id"], "late-thread");
     assert_eq!(status["data"]["observation"]["state"], "finished");
+}
+
+#[test]
+fn work_show_does_not_materialize_executor_reports() {
+    for executor in ["vibe", "agy"] {
+        let (f, _) = setup();
+        let mut launch = vec!["--goal", "release"];
+        if executor == "agy" {
+            launch.extend(["--model", AGY_MODEL]);
+        }
+        let dispatch = f.dispatch(executor, &launch, 0);
+        let id = dispatch["data"]["run_id"].as_str().unwrap();
+        let dir = f.dir(id);
+        let report = dir.join("final.md");
+        if executor == "vibe" {
+            fs::create_dir_all(dir.join("out")).unwrap();
+            fs::write(
+                dir.join("out/export.json"),
+                r#"{"outcome":"finished","config":{"active_model":"stub","models":{"stub":{"name":"stub","thinking":"high"}}}}"#,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("events.jsonl"),
+                concat!(
+                    r#"{"type":"message","role":"assistant","content":[{"type":"text","text":"private report"}]}"#,
+                    "\n"
+                ),
+            )
+            .unwrap();
+        } else {
+            fs::write(
+                dir.join("events.jsonl"),
+                concat!(r#"{"event":"result","result":{"status":"SUCCESS","response":"private report"}}"#, "\n"),
+            )
+            .unwrap();
+        }
+
+        let call = |args: &[&str]| Fixture::call_with(f.cmd().env_remove("HERDER_SKILLS_DIR"), args, 0);
+        assert!(!report.exists());
+        let work = call(&["work", "show", "release", "--repo", "."]);
+        assert_eq!(work["data"]["runs"][0]["id"], id, "{executor}: {work}");
+        assert_eq!(work["data"]["runs"][0]["observation"]["state"], "finished", "{executor}: {work}");
+        assert!(!work.to_string().contains("private report"), "{executor}: {work}");
+        assert!(!report.exists(), "work show wrote a {executor} report");
+
+        let legacy_override = f.call(&["work", "show", "release", "--repo", "."], 0);
+        assert_eq!(legacy_override["data"]["runs"][0]["observation"]["state"], "finished", "{executor}");
+        assert!(!report.exists(), "work show let the {executor} override write a report");
+
+        let status = call(&["status", "--repo", ".", id]);
+        assert_eq!(status["data"]["observation"]["state"], "finished", "{executor}: {status}");
+        assert_eq!(fs::read_to_string(report).unwrap().trim_end(), "private report");
+    }
 }
 
 #[test]

@@ -45,8 +45,12 @@ pub struct LockedRun {
     discard_on_drop: bool,
 }
 impl LockedRun {
-    fn try_acquire(dir: PathBuf, root: &Path) -> Result<Option<Self>> {
-        let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("run.lock"))?;
+    fn try_acquire(dir: PathBuf, root: &Path, create: bool) -> Result<Option<Self>> {
+        let file = match fs::OpenOptions::new().create(create).read(!create).write(create).open(dir.join("run.lock")) {
+            Ok(file) => file,
+            Err(error) if !create && error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { dir, root: root.to_owned(), _lock: file, discard_on_drop: false })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -143,6 +147,20 @@ impl Store {
         repo: Option<&Path>,
         goal: Option<&str>,
     ) -> Result<Option<(Option<LockedRun>, Run)>> {
+        self.read_scoped(id, repo, goal, true)
+    }
+
+    pub fn read_snapshot(&self, id: &RunId, repo: &Path, goal: &str) -> Result<Option<(Option<LockedRun>, Run)>> {
+        self.read_scoped(id, Some(repo), Some(goal), false)
+    }
+
+    fn read_scoped(
+        &self,
+        id: &RunId,
+        repo: Option<&Path>,
+        goal: Option<&str>,
+        create_lock: bool,
+    ) -> Result<Option<(Option<LockedRun>, Run)>> {
         let matches = |run: &Run| {
             repo.is_none_or(|repo| run.repo == repo) && goal.is_none_or(|goal| run.goal.as_deref() == Some(goal))
         };
@@ -157,7 +175,8 @@ impl Store {
         } else {
             None
         };
-        let lock = self.try_lock(id)?;
+        let lock =
+            LockedRun::try_acquire(self.dir(id), &self.root, create_lock).with_context(|| format!("run {id}"))?;
         let run = match preview {
             Some(run) if lock.is_none() => run,
             _ => load()?,
@@ -198,7 +217,7 @@ impl Store {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        Ok(Some(LockedRun::try_acquire(dir, &self.root)?.context("new run is already locked")?))
+        Ok(Some(LockedRun::try_acquire(dir, &self.root, true)?.context("new run is already locked")?))
     }
     pub fn publish(&self, locked: &mut LockedRun, run: &Run, dir: &Path) -> Result<()> {
         locked.save(run)?;
@@ -226,7 +245,7 @@ impl Store {
         }
     }
     pub fn try_lock(&self, id: &RunId) -> Result<Option<LockedRun>> {
-        LockedRun::try_acquire(self.dir(id), &self.root).with_context(|| format!("run {id}"))
+        LockedRun::try_acquire(self.dir(id), &self.root, true).with_context(|| format!("run {id}"))
     }
     pub fn load(&self, id: &RunId) -> Result<Run> {
         load(&self.dir(id))

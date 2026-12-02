@@ -24,6 +24,10 @@ worker or an existing run.
   concluding it is absent. With older builds, check each host's configured
   `HERDER_STATE_DIR` or the default `~/.local/state/herder`.
 
+## Following a goal across handoffs
+
+Use the checkout-bound `work_status` MCP tool or `herder work show GOAL --repo PATH --json` to find the next owner, linked attempt, and observed progress. When coordinating a new slice, declare the assignment before dispatch, then link its run ID and attempt once available. Check executor confirmation before describing the worker as started. If a link is missing, look for the existing dispatch receipt before creating another worker. A worker or coordinator may report a step or blocker when it changes. Silence and a self-reported blocker alone do not authorize stopping a run. [CLI examples](../docs/reference.md#goal-work-visibility)
+
 ## CLI workflow
 
 1. Run `herder doctor` for the intended executor and profile.

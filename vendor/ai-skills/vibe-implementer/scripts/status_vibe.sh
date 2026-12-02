@@ -24,7 +24,7 @@ fi
 EV=$(wc -c <"$EVENTS" 2>/dev/null | tr -d ' ' || echo 0)
 # Seconds since the stream last changed; one readout replaces two growth polls.
 AGE=$(perl -e 'my @s = stat shift or exit 1; print time - $s[9]' "$EVENTS" 2>/dev/null || echo none)
-if [[ ! -s "$RUN_DIR/session-id" ]]; then
+if [[ ${HERDER_STATUS_READ_ONLY:-} != 1 && ! -s "$RUN_DIR/session-id" ]]; then
 	LATE_ID=$(head -1 "$RUN_DIR/events.jsonl" 2>/dev/null | jq -r '.sessionId // empty' 2>/dev/null || true)
 	[[ -n "$LATE_ID" ]] && printf '%s\n' "$LATE_ID" >"$RUN_DIR/session-id"
 fi
@@ -43,8 +43,10 @@ if [[ ! -s "$EXPORT" ]]; then
 	exit 0
 fi
 
-jq -rs '[.[] | select(.type=="message" and .role=="assistant")] | last
-	| [.content[]? | select(.type=="text") | .text] | join("\n")' "$EVENTS" >"$FINAL" 2>/dev/null || true
+if [[ ${HERDER_STATUS_READ_ONLY:-} != 1 ]]; then
+	jq -rs '[.[] | select(.type=="message" and .role=="assistant")] | last
+		| [.content[]? | select(.type=="text") | .text] | join("\n")' "$EVENTS" >"$FINAL" 2>/dev/null || true
+fi
 
 OUTCOME=$(jq -r '.outcome' "$EXPORT")
 ROUTE=$(jq -r '.config.active_model as $a | .config.models[$a] // {} | "\($a) name=\(.name) thinking=\(.thinking)"' "$EXPORT")
@@ -52,7 +54,9 @@ THINKING=$(jq -r '.config.active_model as $a | .config.models[$a].thinking // "u
 MODE=$(cat "$RUN_DIR/execution-mode" 2>/dev/null || echo unknown)
 echo "outcome=$OUTCOME route=$ROUTE mode=$MODE configured_default_agent=$(jq -r '.config.default_agent' "$EXPORT") steps=$(jq -r '.steps' "$EXPORT") tokens=$(jq -r '.usage.total_tokens' "$EXPORT") cost_usd=$(jq -r '.cost_usd' "$EXPORT")"
 [[ "$THINKING" == "$EXPECT" ]] || echo "ROUTE MISMATCH: effective thinking=$THINKING, expected $EXPECT; do not report this run as $EXPECT"
-echo "final report: $FINAL ($(wc -c <"$FINAL" | tr -d ' ') bytes)"
+if [[ ${HERDER_STATUS_READ_ONLY:-} != 1 ]]; then
+	echo "final report: $FINAL ($(wc -c <"$FINAL" | tr -d ' ') bytes)"
+fi
 
 case $OUTCOME in
 finished) echo "verdict: COMPLETED — read the final report and the diff" ;;

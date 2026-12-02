@@ -23,6 +23,8 @@ mod observations;
 mod protected_dispatch;
 #[path = "cases/stop.rs"]
 mod stop;
+#[path = "cases/work_visibility.rs"]
+mod work_visibility;
 #[path = "cases/workflow.rs"]
 mod workflow;
 
@@ -216,8 +218,10 @@ echo "RUN_DIR=$3 PID=43210 {key}=native-1""#
                 owner,
                 &format!("status_{suffix}"),
                 r#"test ! -f "$HERDER_SKILLS_DIR/query-fail"
-printf '%s\n' "$@" > "$HERDER_STATE_DIR/status-args"
-if test -f "$1/export${2:-}.txt"; then cp "$1/export${2:-}.txt" "$1/final${2:-}.md"; fi
+if test "${HERDER_STATUS_READ_ONLY:-0}" != 1; then
+  printf '%s\n' "$@" > "$HERDER_STATE_DIR/status-args"
+  if test -f "$1/export${2:-}.txt"; then cp "$1/export${2:-}.txt" "$1/final${2:-}.md"; fi
+fi
 cat "$HERDER_SKILLS_DIR/status""#,
             );
             f.script(

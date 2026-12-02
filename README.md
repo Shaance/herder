@@ -207,10 +207,17 @@ The arrows show common observations. `unknown` can occur whenever evidence is un
 | Report | The worker's output for the current accepted attempt. |
 | Verdict | A recorded pass or fail from verification for an attempt. |
 
+## See who owns the next task
+
+Use `herder work show GOAL --repo PATH` to see the next task, its owner, and matching worker attempts in one read. A coordinator can declare a task before dispatch and link it to the exact attempt once it has a run ID. A worker can report its current step or name who can unblock it. The checkout-bound MCP tool `work_status` exposes the same view to an agent.
+
+The view puts declarations beside executor observations. A worker can be running while a dependency is holding up its task. The reported times tell you how old the evidence is. [Commands and state meanings](docs/reference.md#goal-work-visibility)
+
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
+| `work` | Show or update the next assignment and attempt-specific progress for a goal. |
 | `doctor` | Check executors, profiles and Rex. |
 | `dispatch` | Lint a brief and launch a recorded worker. |
 | `handoff` | Launch a worker with a plain continuation document. |

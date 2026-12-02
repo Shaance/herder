@@ -139,12 +139,18 @@ impl ScriptExecutor {
         source: ScriptSource,
     ) -> Result<(Observation, Result<Native>)> {
         require_status_tools(source)?;
-        let status_dir = match source {
-            ScriptSource::Configured => dir.to_path_buf(),
-            ScriptSource::Embedded => self.status_dir(run, dir)?,
+        let status_dir = if matches!(source, ScriptSource::Configured) || source.override_dir().is_some() {
+            dir.to_path_buf()
+        } else {
+            self.status_dir(run, dir)?
         };
-        let (stdout, stderr) =
-            query(script_from(self.status_script, source).arg(status_dir).args(self.status_args(run)), deadline)?;
+        let mut command = script_from(self.status_script, source);
+        if matches!(source, ScriptSource::Passive) {
+            command.env("HERDER_STATUS_READ_ONLY", "1");
+        } else {
+            command.env_remove("HERDER_STATUS_READ_ONLY");
+        }
+        let (stdout, stderr) = query(command.arg(status_dir).args(self.status_args(run)), deadline)?;
         let text = stdout + &stderr;
         let identity = run.launch.native().cloned().map_or_else(|| self.read_identity(dir), Ok);
         if let Ok(native) = &identity {

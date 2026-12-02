@@ -11,7 +11,7 @@ use std::{
     ffi::OsStr,
     fmt,
     num::NonZeroU32,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
 
@@ -214,6 +214,61 @@ impl Companion {
             }
             _ => bail!("supply either run_id alone or goal and name together"),
         }
+    }
+
+    pub fn read_work_status(&self, goal: &str) -> Result<Value> {
+        validate_label("goal", goal)?;
+        let reply = self.observation_cli(&[
+            "work".as_ref(),
+            "show".as_ref(),
+            "--repo".as_ref(),
+            self.repo.as_os_str(),
+            "--".as_ref(),
+            goal.as_ref(),
+        ])?;
+        let data = reply.data;
+        let assignment_matches = match data.get("assignment") {
+            Some(Value::Null) => true,
+            Some(Value::Object(assignment)) => {
+                assignment.len() == 6
+                    && ["task", "owner", "assigned_at"]
+                        .iter()
+                        .all(|key| assignment.get(*key).is_some_and(Value::is_string))
+                    && assignment.get("link").is_some_and(|link| link.is_null() || link.is_object())
+                    && assignment.get("link_status").is_some_and(|status| status.is_null() || status.is_string())
+                    && assignment.get("ready_to_link_seconds").is_some_and(|age| age.is_null() || age.is_u64())
+            }
+            _ => false,
+        };
+        let runs_match = data["runs"].as_array().is_some_and(|runs| {
+            runs.iter().all(|run| {
+                run.as_object().is_some_and(|fields| fields.len() == 10)
+                    && ["id", "name", "executor", "created_at"].iter().all(|key| run[*key].is_string())
+                    && run["attempt"].as_u64().is_some_and(|attempt| attempt > 0)
+                    && run["dispatch_confirmed"].is_boolean()
+                    && ["observation", "progress", "step", "previous_step"]
+                        .iter()
+                        .all(|key| run.get(key).is_some_and(|value| value.is_null() || value.is_object()))
+            })
+        });
+        let action_matches = data["next_action"].as_object().is_some_and(|action| {
+            action.len() == 2
+                && action.get("kind").is_some_and(Value::is_string)
+                && action.get("owner").is_some_and(|owner| owner.is_null() || owner.is_string())
+        });
+        ensure!(
+            reply.ok
+                && data.as_object().is_some_and(|fields| fields.len() == 7)
+                && data["goal"] == goal
+                && data["repo"].as_str().map(Path::new) == Some(self.repo.as_path())
+                && data["revision"].is_u64()
+                && data["incomplete"].is_boolean()
+                && assignment_matches
+                && runs_match
+                && action_matches,
+            CLI_PROTOCOL_ERROR
+        );
+        Ok(data)
     }
 
     pub fn read_report(&self, id: &str) -> Result<Value> {

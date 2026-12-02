@@ -40,6 +40,7 @@ fn data(output: &Output) -> Value {
     match output {
         Output::Doctor(doctor) => json!(doctor),
         Output::Context(context) => json!(context),
+        Output::Work(work) => json!(work),
         Output::Ls { runs, summary } => json!({"runs":runs,"summary":summary}),
         Output::Wait { runs, message, timed_out } => match timed_out {
             Some(timed_out) => json!({"runs":runs,"message":message,"timed_out":timed_out}),
@@ -106,6 +107,7 @@ fn human(output: &Output) {
     let color = terminal && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
     match output {
         Output::Context(context) => println!("{}", json!(context)),
+        Output::Work(work) => print!("{work}"),
         Output::Replayed { run_id } => println!("{run_id}\treplayed"),
         Output::GuardVerification(verification) => println!("{}", json!(verification)),
         Output::Doctor(doctor) => {

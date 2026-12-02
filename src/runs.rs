@@ -60,12 +60,47 @@ pub fn observe_until(
     deadline: Option<Instant>,
     source: ScriptSource,
 ) -> Observation {
-    observe_with_deadlines(run, store, deadline, deadline, source)
+    observe_with_deadlines(run, store.map(ObservationStore::Write), deadline, deadline, source)
+}
+
+pub fn observe_snapshot(run: &mut Run, dir: &Path, deadline: Instant) -> Observation {
+    if matches!(run.launch, Launch::PendingResume { previous: Native::Claude { .. }, .. }) {
+        // Claude's existing session can still describe the preceding attempt.
+        return Observation::unknown(UnknownCause::Unconfirmed, "Claude resume is awaiting confirmation".into());
+    }
+    observe_with_deadlines(
+        run,
+        Some(ObservationStore::Read(dir)),
+        Some(deadline),
+        Some(deadline),
+        ScriptSource::Passive,
+    )
+}
+
+enum ObservationStore<'a> {
+    Read(&'a Path),
+    Write(&'a LockedRun),
+}
+
+impl ObservationStore<'_> {
+    fn dir(&self) -> &Path {
+        match self {
+            Self::Read(path) => path,
+            Self::Write(locked) => &locked.dir,
+        }
+    }
+
+    fn save(&self, run: &Run) -> Result<()> {
+        match self {
+            Self::Read(_) => Ok(()),
+            Self::Write(locked) => locked.save(run),
+        }
+    }
 }
 
 fn observe_with_deadlines(
     run: &mut Run,
-    store: Option<&LockedRun>,
+    store: Option<ObservationStore<'_>>,
     deadline: Option<Instant>,
     snapshot_deadline: Option<Instant>,
     source: ScriptSource,
@@ -81,7 +116,7 @@ fn observe_with_deadlines(
         return Observation::known(State::Failed, format!("{}; {}", error.message, error.remediation));
     }
     let result = (|| -> Result<Observation> {
-        let dir = &store.dir;
+        let dir = store.dir();
         let target = run.launch.target();
         let mut observed = match ScriptExecutor::for_executor(target.executor()) {
             None => {
@@ -227,7 +262,7 @@ pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
         // The wait window controls polling and executor queries, while stop's snapshots need their own budget.
         let mut observed = observe_with_deadlines(
             run,
-            Some(store),
+            Some(ObservationStore::Write(store)),
             script_worker.then_some(observe_by),
             None,
             ScriptSource::Configured,

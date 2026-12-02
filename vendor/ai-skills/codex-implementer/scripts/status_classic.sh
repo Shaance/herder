@@ -8,7 +8,7 @@ RUN_DIR=${1:?usage: status_classic.sh <run-dir>}
 PID=$(cat "$RUN_DIR/run.pid" 2>/dev/null || echo "")
 
 # Recover acceptance if the thread started after the launch gate elapsed.
-if [[ ! -s "$RUN_DIR/thread-id" && -s "$RUN_DIR/events.jsonl" ]]; then
+if [[ ${HERDER_STATUS_READ_ONLY:-} != 1 && ! -s "$RUN_DIR/thread-id" && -s "$RUN_DIR/events.jsonl" ]]; then
 	while IFS= read -r LINE; do
 		THREAD_ID=$(jq -r 'select(.type=="thread.started") | .thread_id // empty' <<<"$LINE")
 		if [[ -n "$THREAD_ID" ]]; then

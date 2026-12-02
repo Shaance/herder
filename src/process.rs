@@ -119,6 +119,7 @@ pub enum Script {
 pub enum ScriptSource {
     Configured,
     Embedded,
+    Passive,
 }
 
 impl ScriptSource {
@@ -126,6 +127,9 @@ impl ScriptSource {
         match self {
             Self::Configured => env::var_os("HERDER_SKILLS_DIR").map(PathBuf::from),
             Self::Embedded => None,
+            Self::Passive => env::var_os("HERDER_SKILLS_DIR")
+                .map(PathBuf::from)
+                .filter(|path| path.join(".herder-passive-status-v1").is_file()),
         }
     }
 }
