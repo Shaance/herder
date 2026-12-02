@@ -51,7 +51,8 @@ impl LockedRun {
             Err(error) if !create && error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        match file.try_lock() {
+        let lock = if create { file.try_lock() } else { file.try_lock_shared() };
+        match lock {
             Ok(()) => Ok(Some(Self { dir, root: root.to_owned(), _lock: file, discard_on_drop: false })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(error)) => Err(error.into()),

@@ -3,6 +3,7 @@ mod view;
 
 use crate::{
     output::Output,
+    runs,
     store::{self, LockedRun, ScopedNotFound, Store},
 };
 use anyhow::{Result, ensure};
@@ -12,6 +13,7 @@ use serde::Serialize;
 use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[derive(Args)]
@@ -135,8 +137,11 @@ pub(crate) fn handle(store: &Store, command: Command) -> Result<(Output, i32)> {
                 nonblank("needs", needs)?;
             }
             let repo = store::directory(&repo)?;
-            let (locked, run) = lock_attempt(store, &repo, &run, attempt, None)?;
-            ensure!(view::dispatch_confirmed(&run), "worker attempt is not yet confirmed; run herder status first");
+            let (locked, mut run) = lock_attempt(store, &repo, &run, attempt, None)?;
+            if run.launch.native().is_none() {
+                runs::observe_snapshot(&mut run, &locked.dir, Instant::now() + Duration::from_secs(2));
+            }
+            ensure!(run.launch.native().is_some(), "worker attempt is not yet confirmed; run herder status first");
             let path = locked.dir.join(STEP_FILE);
             let updated_at = store::timestamp();
             let mut block = record::read::<Step>(&path)?

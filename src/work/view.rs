@@ -2,7 +2,7 @@ mod print;
 
 use super::record::{self, Assignment, Coordinator, STEP_FILE, Step, StepKind};
 use crate::{
-    domain::{Executor, Launch, Run, State, UnknownCause},
+    domain::{Executor, Launch, State, UnknownCause},
     progress::{self, Progress},
     runs,
     store::Store,
@@ -164,10 +164,6 @@ fn elapsed(start: &str, end: Option<&str>) -> Option<u64> {
     end.checked_sub(unix(start)?)
 }
 
-pub(super) fn dispatch_confirmed(run: &Run) -> bool {
-    run.launch.native().is_some()
-}
-
 pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Coordinator>) -> Result<View> {
     let Coordinator { revision, assignment } = record.unwrap_or(Coordinator { revision: 0, assignment: None });
     const MAX_DETAIL: usize = 12;
@@ -176,7 +172,6 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
     let mut recent_terminal = Vec::new();
     let mut history = History::default();
     let mut incomplete = false;
-    let mut probes = 0;
     let mut ids = store.runs()?;
     ids.reverse();
     let linked_id = assignment.as_ref().and_then(|assignment| assignment.link.as_ref()).map(|link| &link.run_id);
@@ -184,8 +179,6 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
         .as_ref()
         .filter(|assignment| assignment.link.is_none())
         .map(|assignment| assignment.assigned_at.as_str());
-    // Resume retains the first launch's timestamp.
-    let is_resumed = |run: &Run| ready_since.is_some() && run.launch_attempt() > NonZeroU32::MIN;
     let mut possible_receipt = false;
     if let Some(linked_id) = linked_id
         && let Some(index) = ids.iter().position(|id| id.as_ref().is_ok_and(|id| &id.to_string() == linked_id))
@@ -214,8 +207,7 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
         // Failed launches have no native identity to resume. Other recorded states
         // can be superseded or disagree with the executor and need an observation.
         let durable_failure = matches!(preview.launch, Launch::Failed { .. });
-        let can_probe =
-            !durable_failure && sampled.len() < MAX_DETAIL && probes < MAX_DETAIL && Instant::now() < deadline;
+        let can_probe = !durable_failure && sampled.len() < MAX_DETAIL && Instant::now() < deadline;
         if !linked {
             if durable_failure && (recent_terminal.len() == MAX_DETAIL || sampled.len() == MAX_DETAIL) {
                 history.terminal += 1;
@@ -223,11 +215,10 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
             }
             if !durable_failure && !can_probe && (sampled.len() == MAX_DETAIL || uninspected.len() == MAX_DETAIL) {
                 history.uninspected += 1;
-                possible_receipt |= is_resumed(&preview);
+                possible_receipt |= ready_since.is_some();
                 continue;
             }
         }
-        probes += usize::from(can_probe);
         let (lock, mut run) = if durable_failure {
             (None, preview)
         } else {
@@ -254,9 +245,8 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
         };
         let state = observation.as_ref().map(|status| status.state);
         let terminal = matches!(state, Some(State::Finished | State::Failed | State::Stopped));
-        let possibly_active = matches!(state, Some(State::Starting | State::Running | State::Blocked | State::Unknown));
-        // An older attempt may still be doing the declared task, even when its PID is inaccessible.
-        possible_receipt |= !terminal && (is_resumed(&run) || (ready_since.is_some() && possibly_active));
+        // An older attempt without a terminal observation may still be doing the declared task.
+        possible_receipt |= ready_since.is_some() && !terminal;
         let saved = match &lock {
             Some(locked) => match record::read::<Step>(&locked.dir.join(STEP_FILE)) {
                 Ok(saved) => saved,
@@ -283,7 +273,7 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
         };
         let attempt = AttemptView {
             attempt: run.launch_attempt(),
-            dispatch_confirmed: dispatch_confirmed(&run),
+            dispatch_confirmed: run.launch.native().is_some(),
             executor: run.launch.target().executor(),
             id: run.id,
             name: run.name,

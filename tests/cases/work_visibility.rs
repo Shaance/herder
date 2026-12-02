@@ -98,6 +98,10 @@ fn linked_run_and_executor_confirmation_are_independent() {
     assert_eq!(linked["runs"][0]["dispatch_confirmed"], false);
     assert_eq!(linked["runs"][0]["observation"], json!({"state":"unknown","cause":"unconfirmed"}));
     assert_eq!(linked["next_action"], json!({"kind":"confirm","owner":null}));
+    let update = |expected| {
+        work(&f, &["update", id, "--attempt", "1", "--actor", "worker", "--step", "reviewing the candidate"], expected)
+    };
+    update(1);
 
     let run_dir = f.dir(id);
     let manifest = run_dir.join("run.json");
@@ -110,6 +114,8 @@ fn linked_run_and_executor_confirmation_are_independent() {
     assert_eq!(confirmed["runs"][0]["dispatch_confirmed"], true);
     assert_eq!(confirmed["runs"][0]["observation"]["state"], "running");
     assert_eq!(confirmed["next_action"], json!({"kind":"none","owner":null}));
+    update(0);
+    assert_eq!(work(&f, &show, 0)["data"]["runs"][0]["step"]["text"], "reviewing the candidate");
     assert_eq!(fs::read(&manifest).unwrap(), before);
     assert_eq!(fs::metadata(&manifest).unwrap().modified().unwrap(), modified);
 
@@ -222,11 +228,13 @@ fn work_distinguishes_current_unconfirmed_and_previous_attempt_activity() {
     assert!(run["progress"]["age_seconds"].is_null());
 
     fs::write(run_dir.join("run.pid"), "43211").unwrap();
-    fs::write(run_dir.join("events2.jsonl"), "{\"type\":\"thread.started\",\"thread_id\":\"native-1\"}\n").unwrap();
     fs::write(f.skills.join("status"), "state=alive pid=43211\nverdict: RUNNING\n").unwrap();
+    update("2", "--step", "waiting for the new attempt", 1);
+    fs::write(run_dir.join("events2.jsonl"), "{\"type\":\"thread.started\",\"thread_id\":\"native-1\"}\n").unwrap();
+    let blocker = update("2", "--blocked", "waiting for a test result", 0);
+    assert_eq!(f.record(id)["launch"]["state"], "pending_resume");
     let status_before = f.call(&["status", "--repo", ".", id], 0);
     let list_before = f.call(&["ls", "--repo", ".", "--goal", goal], 0);
-    let blocker = update("2", "--blocked", "waiting for a test result", 0);
     update("2", "--step", "checking the new candidate", 0);
     let current = &work(&f, &show, 0)["data"]["runs"][0];
     assert_eq!(current["step"]["attempt"], 2);
@@ -311,6 +319,32 @@ fn incomplete_run_manifest_conceals_a_receipt_but_an_optional_step_does_not() {
 }
 
 #[test]
+fn old_dispatch_receipt_remains_possible_under_an_exclusive_lock() {
+    let f = work_fixture();
+    let goal = "release";
+    let dispatch = f.dispatch("codex", &["--goal", goal], 0);
+    let id = dispatch["data"]["run_id"].as_str().unwrap();
+    let dir = f.dir(id);
+    let mut run = f.record(id);
+    run["created_at"] = json!("2000-01-01T00:00:00Z");
+    fs::write(dir.join("run.json"), run.to_string()).unwrap();
+    work(&f, &["assign", goal, "--task", "check the candidate", "--owner", "coordinator"], 0);
+
+    let lock = fs::OpenOptions::new().read(true).write(true).open(dir.join("run.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let uninspected = &work(&f, &["show", goal], 0)["data"];
+    assert_eq!(uninspected["runs"][0]["id"], id);
+    assert!(uninspected["runs"][0]["observation"].is_null());
+    assert_eq!(uninspected["next_action"], json!({"kind":"inspect","owner":null}));
+    lock.unlock().unwrap();
+
+    lock.try_lock_shared().unwrap();
+    let refreshed = &work(&f, &["show", goal], 0)["data"];
+    assert_eq!(refreshed["runs"][0]["observation"]["state"], "running");
+    assert_eq!(refreshed["next_action"], uninspected["next_action"]);
+}
+
+#[test]
 fn compact_work_history_keeps_the_old_link_and_counts_omissions() {
     let f = work_fixture();
     let goal = "release";
@@ -359,8 +393,10 @@ fn compact_work_history_keeps_recent_native_observations_at_the_probe_limit() {
     let goal = "release";
     let dispatch = f.dispatch("codex", &["--goal", goal], 0);
     let original = dispatch["data"]["run_id"].as_str().unwrap();
-    let template = f.record(original);
+    let mut template = f.record(original);
     assert_eq!(template["launch"]["state"], "launched");
+    template["created_at"] = json!("2000-01-01T00:00:00Z");
+    fs::write(f.dir(original).join("run.json"), template.to_string()).unwrap();
     f.status("exited", "COMPLETED");
 
     for index in 1..=25 {
@@ -376,9 +412,11 @@ fn compact_work_history_keeps_recent_native_observations_at_the_probe_limit() {
         }
     }
 
+    work(&f, &["assign", goal, "--task", "check the candidate", "--owner", "coordinator"], 0);
     let result = work(&f, &["show", goal], 0);
     let data = &result["data"];
     let rows = data["runs"].as_array().unwrap();
+    assert_eq!(data["next_action"], json!({"kind":"inspect","owner":null}));
     assert_eq!(rows.len(), 12, "{result}");
     for (row, index) in rows.iter().zip((14..=25).rev()) {
         assert_eq!(row["id"], format!("{original}-{index:02}"));
@@ -386,4 +424,18 @@ fn compact_work_history_keeps_recent_native_observations_at_the_probe_limit() {
     }
     assert_eq!(data["history"], json!({"terminal":0,"uninspected":14}));
     assert_eq!(data["incomplete"], false);
+
+    let newest = f.dir(&format!("{original}-25"));
+    let lock = fs::OpenOptions::new().write(true).open(newest.join("run.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let result = work(&f, &["show", goal], 0);
+    let data = &result["data"];
+    let rows = data["runs"].as_array().unwrap();
+    assert_eq!(data["next_action"], json!({"kind":"inspect","owner":null}));
+    assert_eq!(rows.len(), 12, "{result}");
+    for (row, index) in rows.iter().zip((13..=24).rev()) {
+        assert_eq!(row["id"], format!("{original}-{index:02}"));
+        assert_eq!(row["observation"]["state"], "finished", "{row}");
+    }
+    assert_eq!(data["history"], json!({"terminal":0,"uninspected":14}));
 }
