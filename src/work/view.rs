@@ -203,6 +203,8 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
             Ok(_) => continue,
             Err(_) => {
                 incomplete = true;
+                // The unreadable manifest may hold this assignment's dispatch receipt.
+                possible_receipt |= ready_since.is_some();
                 continue;
             }
         };
@@ -234,7 +236,7 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
                 Ok(None) => continue,
                 Err(_) => {
                     incomplete = true;
-                    possible_receipt |= is_resumed(&preview);
+                    possible_receipt |= ready_since.is_some();
                     continue;
                 }
             }
@@ -252,9 +254,9 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
         };
         let state = observation.as_ref().map(|status| status.state);
         let terminal = matches!(state, Some(State::Finished | State::Failed | State::Stopped));
-        let active = matches!(state, Some(State::Starting | State::Running | State::Blocked));
-        // An older live attempt might still be doing the declared task.
-        possible_receipt |= !terminal && (is_resumed(&run) || (ready_since.is_some() && active));
+        let possibly_active = matches!(state, Some(State::Starting | State::Running | State::Blocked | State::Unknown));
+        // An older attempt may still be doing the declared task, even when its PID is inaccessible.
+        possible_receipt |= !terminal && (is_resumed(&run) || (ready_since.is_some() && possibly_active));
         let saved = match &lock {
             Some(locked) => match record::read::<Step>(&locked.dir.join(STEP_FILE)) {
                 Ok(saved) => saved,

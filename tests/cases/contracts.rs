@@ -948,17 +948,23 @@ echo native-1 > "$3/conversation-id"
 echo "RUN_DIR=$3 PID={pid} CONVERSATION_ID=native-1""#
         ),
     );
-    let launch = f.dispatch("agy", &["--model", AGY_MODEL], 0);
+    let launch = f.dispatch("agy", &["--model", AGY_MODEL, "--goal", "release"], 0);
     let id = launch["data"]["run_id"].as_str().unwrap();
     let dir = f.dir(id);
     fs::write(dir.join("events.jsonl"), AGY_SUCCESS).unwrap();
-    f.executable(&f.bin.join("ps"), "exit 1");
+    f.executable(&f.bin.join("ps"), "echo 'ps: permission denied' >&2\nexit 1");
 
     let status = || Fixture::call_with(f.cmd().env_remove("HERDER_SKILLS_DIR"), &["status", id], 0);
     let observed = status();
     let observation = &observed["data"]["observation"];
     assert_eq!(observation["state"], "unknown", "{observed}");
     assert_eq!(observation["cause"], "unrecognized_status");
+    assert!(!dir.join("final.md").exists());
+
+    let work =
+        Fixture::call_with(f.cmd().env_remove("HERDER_SKILLS_DIR"), &["work", "show", "release", "--repo", "."], 0);
+    assert_eq!(work["data"]["runs"][0]["id"], id);
+    assert_eq!(work["data"]["runs"][0]["observation"], json!({"state":"unknown","cause":"query_failed"}));
     assert!(!dir.join("final.md").exists());
 
     f.executable(&f.bin.join("ps"), "echo unrelated-process");

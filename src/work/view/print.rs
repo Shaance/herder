@@ -93,7 +93,7 @@ impl fmt::Display for Response {
                     writeln!(out, "Full history • herder ls --goal GOAL --repo PATH")?;
                 }
                 if view.incomplete {
-                    writeln!(out, "Some run records could not be read")?;
+                    writeln!(out, "Some run records or step notes could not be read")?;
                 }
                 Ok(())
             }

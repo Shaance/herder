@@ -165,6 +165,9 @@ impl ScriptExecutor {
             text.lines().find_map(|line| line.strip_prefix("verdict: ").and_then(|v| v.split_whitespace().next()));
         let state = match (field(&text, "state")?, verdict) {
             ("alive", _) => State::Running,
+            ("unknown", _) if matches!(source, ScriptSource::Passive) => {
+                return Ok((Observation::unknown(UnknownCause::QueryFailed, text), identity));
+            }
             ("exited", Some("COMPLETED")) => State::Finished,
             ("exited", Some("STOPPED")) => State::Stopped,
             // DIED is a missing executor result, which is expected after TERM.

@@ -9,11 +9,16 @@ FINAL="$RUN_DIR/final.md"
 
 PID=$(cat "$RUN_DIR/run.pid" 2>/dev/null || true)
 STATE=exited
-if [[ "$PID" =~ ^[1-9][0-9]*$ ]] && kill -0 "$PID" 2>/dev/null; then
-	if ! ARGS=$(ps -p "$PID" -o args= 2>/dev/null); then
+if [[ "$PID" =~ ^[1-9][0-9]*$ ]]; then
+	if kill -0 "$PID" 2>/dev/null; then
+		if ! ARGS=$(ps -p "$PID" -o args= 2>/dev/null) || [[ -z "$ARGS" ]]; then
+			STATE=unknown
+		elif [[ " $ARGS " == *" $RUN_DIR/agy.log "* ]]; then
+			STATE=alive
+		fi
+	elif ! perl -e 'exit(kill(0, $ARGV[0]) == 0 && $!{ESRCH} ? 0 : 1)' "$PID"; then
+		# Signal zero can fail because a sandbox denies access to a live worker.
 		STATE=unknown
-	elif [[ " $ARGS " == *" $RUN_DIR/agy.log "* ]]; then
-		STATE=alive
 	fi
 fi
 
@@ -29,7 +34,7 @@ if [[ "$STATE" == alive ]]; then
 	echo "verdict: RUNNING"
 	exit 0
 elif [[ "$STATE" == unknown ]]; then
-	echo "verdict: UNKNOWN (ps failed to read process arguments)"
+	echo "verdict: UNKNOWN (worker process could not be inspected)"
 	exit 0
 fi
 

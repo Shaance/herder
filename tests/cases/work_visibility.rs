@@ -268,6 +268,49 @@ fn native_blocked_state_and_unavailable_executor_evidence_stay_distinct() {
 }
 
 #[test]
+fn incomplete_run_manifest_conceals_a_receipt_but_an_optional_step_does_not() {
+    let f = work_fixture();
+    let goal = "release";
+    let show = ["show", goal];
+    let dispatch = f.dispatch("codex", &["--goal", goal], 0);
+    let id = dispatch["data"]["run_id"].as_str().unwrap();
+    let run_dir = f.dir(id);
+    let manifest = run_dir.join("run.json");
+    let mut run = f.record(id);
+    run["created_at"] = json!("2000-01-01T00:00:00Z");
+    fs::write(&manifest, run.to_string()).unwrap();
+    work(&f, &["update", id, "--attempt", "1", "--actor", "worker", "--step", "reviewing the candidate"], 0);
+    f.status("exited", "COMPLETED");
+    work(&f, &["assign", goal, "--task", "check the next candidate", "--owner", "coordinator"], 0);
+
+    let before = &work(&f, &show, 0)["data"];
+    let dispatch_next = json!({"kind":"dispatch","owner":"coordinator"});
+    assert_eq!(before["incomplete"], false);
+    assert_eq!(before["next_action"], dispatch_next);
+    assert_eq!(before["runs"][0]["previous_step"]["text"], "reviewing the candidate");
+
+    let step = run_dir.join("work-step.json");
+    fs::write(&step, "{").unwrap();
+    let optional_corrupt = &work(&f, &show, 0)["data"];
+    assert_eq!(optional_corrupt["incomplete"], true);
+    assert_eq!(optional_corrupt["next_action"], dispatch_next);
+    assert_eq!(optional_corrupt["runs"][0]["observation"]["state"], "finished");
+    assert!(optional_corrupt["runs"][0]["previous_step"].is_null());
+    fs::remove_file(step).unwrap();
+
+    for contents in [Some("{"), None] {
+        match contents {
+            Some(contents) => fs::write(&manifest, contents).unwrap(),
+            None => fs::remove_file(&manifest).unwrap(),
+        }
+        let receipt_unknown = &work(&f, &show, 0)["data"];
+        assert_eq!(receipt_unknown["incomplete"], true);
+        assert_eq!(receipt_unknown["runs"], json!([]));
+        assert_eq!(receipt_unknown["next_action"], json!({"kind":"inspect","owner":null}));
+    }
+}
+
+#[test]
 fn compact_work_history_keeps_the_old_link_and_counts_omissions() {
     let f = work_fixture();
     let goal = "release";

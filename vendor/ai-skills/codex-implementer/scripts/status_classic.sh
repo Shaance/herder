@@ -31,11 +31,18 @@ for EVENTS in "$RUN_DIR"/events*.jsonl; do
 	fi
 done
 
-if [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null \
-	&& [[ " $(ps -p "$PID" -o args= 2>/dev/null) " == *" $RUN_DIR/final${SUFFIX}.md "* ]]; then
-	STATE=alive
-else
-	STATE=exited
+STATE=exited
+if [[ "$PID" =~ ^[1-9][0-9]*$ ]]; then
+	if kill -0 "$PID" 2>/dev/null; then
+		if ! ARGS=$(ps -p "$PID" -o args= 2>/dev/null) || [[ -z "$ARGS" ]]; then
+			STATE=unknown
+		elif [[ " $ARGS " == *" $RUN_DIR/final${SUFFIX}.md "* ]]; then
+			STATE=alive
+		fi
+	elif ! perl -e 'exit(kill(0, $ARGV[0]) == 0 && $!{ESRCH} ? 0 : 1)' "$PID"; then
+		# Signal zero can fail because a sandbox denies access to a live worker.
+		STATE=unknown
+	fi
 fi
 
 EV=$(wc -c <"$RUN_DIR/events${SUFFIX}.jsonl" 2>/dev/null || echo 0)
@@ -62,7 +69,9 @@ LAST_TURN=$(jq -Rrs 'split("\n")[:-1] | map(fromjson? | select(.type |
 
 echo "state=$STATE pid=${PID:-none} events_bytes=$EV stderr_bytes=$SE final=$FINAL last_event='$LAST_EVENT' stream_age_s=$AGE"
 [[ -n "$RUNNING" ]] && echo "running_command: $RUNNING"
-if [[ "$LAST_TURN" == turn.failed ]]; then
+if [[ "$STATE" == unknown ]]; then
+	echo "verdict: UNKNOWN (worker process could not be inspected)"
+elif [[ "$LAST_TURN" == turn.failed ]]; then
 	echo "verdict: FAILED — inspect the turn.failed event and stderr.log before retrying"
 elif [[ "$STATE" == alive && "$FINAL" == absent ]]; then
 	echo "verdict: RUNNING — do not kill; re-check growth before calling it stalled"

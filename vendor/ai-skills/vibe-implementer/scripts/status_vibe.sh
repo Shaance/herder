@@ -15,11 +15,18 @@ FINAL="$RUN_DIR/final${SUFFIX}.md"
 EXPECT=${VIBE_IMPLEMENTER_THINKING:-high}
 
 PID=$(cat "$RUN_DIR/run.pid" 2>/dev/null || echo "")
-if [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null \
-	&& [[ " $(ps -p "$PID" -o args= 2>/dev/null) " == *" $RUN_DIR/out${SUFFIX} "* ]]; then
-	STATE=alive
-else
-	STATE=exited
+STATE=exited
+if [[ "$PID" =~ ^[1-9][0-9]*$ ]]; then
+	if kill -0 "$PID" 2>/dev/null; then
+		if ! ARGS=$(ps -p "$PID" -o args= 2>/dev/null) || [[ -z "$ARGS" ]]; then
+			STATE=unknown
+		elif [[ " $ARGS " == *" $RUN_DIR/out${SUFFIX} "* ]]; then
+			STATE=alive
+		fi
+	elif ! perl -e 'exit(kill(0, $ARGV[0]) == 0 && $!{ESRCH} ? 0 : 1)' "$PID"; then
+		# Signal zero can fail because a sandbox denies access to a live worker.
+		STATE=unknown
+	fi
 fi
 EV=$(wc -c <"$EVENTS" 2>/dev/null | tr -d ' ' || echo 0)
 # Seconds since the stream last changed; one readout replaces two growth polls.
@@ -35,6 +42,9 @@ echo "state=$STATE pid=${PID:-none} session=$(cat "$RUN_DIR/session-id" 2>/dev/n
 
 if [[ "$STATE" == alive ]]; then
 	echo "verdict: RUNNING — do not kill; re-check stream growth before calling it stalled"
+	exit 0
+elif [[ "$STATE" == unknown ]]; then
+	echo "verdict: UNKNOWN (worker process could not be inspected)"
 	exit 0
 fi
 if [[ ! -s "$EXPORT" ]]; then

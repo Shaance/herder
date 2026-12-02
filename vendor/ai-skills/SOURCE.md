@@ -10,8 +10,9 @@ A `HERDER_SKILLS_DIR` override must provide them under `agy-review/scripts/`.
 
 Herder patches both the pinned Codex and Vibe status copies to support
 `HERDER_STATUS_READ_ONLY=1`, which skips identity-file and report writes.
-The native Agy adapter implements the same contract. Reapply these guards
-when refreshing from an upstream revision without passive status support.
+The native Agy adapter implements the same contract. The patched adapters
+also distinguish an inaccessible process from a confirmed absent PID.
+Preserve these changes when refreshing from upstream.
 For `work show`, a `HERDER_SKILLS_DIR` override must opt in by including a
 regular `.herder-passive-status-v1` marker and honoring passive status for
 each provided adapter. Without the marker, Herder uses its bundled adapters.
