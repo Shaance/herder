@@ -300,6 +300,7 @@ async fn work_status_reads_only_the_exact_goal_and_checkout() {
         empty,
         json!({
             "goal": GOAL, "repo": f.repo, "revision": 0, "assignment": null, "runs": [], "incomplete": false,
+            "history": {"terminal": 0, "uninspected": 0},
             "next_action": {"kind": "assign", "owner": null},
         })
     );
@@ -755,7 +756,7 @@ case "$2" in
     ls) printf '%s\n' '{"ok":false,"data":null,"error":"foreign-private unsupported option"}'; exit 2 ;;
     status) printf '%s\n' 'foreign-private malformed'; echo 'foreign-private diagnostics' >&2; exit 1 ;;
     report) printf '%s\n' '{"ok":false,"data":null,"error":"foreign-private corrupt state"}'; exit 1 ;;
-    work) printf '%s\n' '{"ok":true,"data":{"goal":"candidate","repo":"/foreign-private","revision":0,"assignment":null,"runs":[],"incomplete":false,"next_action":{"kind":"assign","owner":null}},"error":null}' ;;
+    work) printf '%s\n' '{"ok":true,"data":{"goal":"candidate","repo":"/foreign-private","revision":0,"assignment":null,"runs":[],"history":{"terminal":0,"uninspected":0},"incomplete":false,"next_action":{"kind":"assign","owner":null}},"error":null}' ;;
     wait)
         if [ "$3" = '--repo' ] && [ "$4" = "$PWD" ] && [ "$5" = '--timeout' ] && [ "$6" = '15' ] && [ "$7" = '--' ] && [ "$8" = 'blocked-run' ]; then
             printf '%s\n' '{"ok":false,"data":{"runs":[{"id":"blocked-run","attempt":2,"state":"blocked"}],"timed_out":false},"error":null}'

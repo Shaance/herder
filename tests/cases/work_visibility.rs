@@ -254,3 +254,46 @@ fn native_blocked_state_and_unavailable_executor_evidence_stay_distinct() {
     assert_eq!(unavailable["observation"]["cause"], "query_failed");
     assert!(unavailable["step"].is_null());
 }
+
+#[test]
+fn compact_work_history_keeps_the_old_link_and_counts_omissions() {
+    let f = work_fixture();
+    let goal = "release";
+    let dispatch = f.dispatch("codex", &["--goal", goal], 0);
+    let linked = dispatch["data"]["run_id"].as_str().unwrap();
+    work(&f, &["assign", goal, "--task", "check the candidate", "--owner", "coordinator"], 0);
+    work(&f, &["link", goal, "--revision", "1", "--run", linked, "--attempt", "1"], 0);
+    f.status("exited", "COMPLETED");
+
+    let template = f.record(linked);
+    let failed = json!({"state":"failed","target":{"executor":"codex"},"error":{"message":"launch failed","remediation":"retry"}});
+    for index in 1..=18 {
+        let id = format!("{linked}-{index:02}");
+        let mut run = template.clone();
+        run["id"] = json!(id);
+        run["name"] = json!(id);
+        match index {
+            1 => run["launch"] = json!({"state":"starting","target":{"executor":"codex"}}),
+            2 => run["launch"]["intent"]["state"] = json!("stopped"),
+            3 | 8 | 16 => run["launch"] = failed.clone(),
+            17 => {
+                run["launch"] = failed.clone();
+                run["goal"] = json!("unrelated goal");
+            }
+            18 => run["repo"] = json!(f.root.join("unrelated checkout")),
+            _ => {}
+        }
+        fs::create_dir(f.dir(&id)).unwrap();
+        fs::write(f.dir(&id).join("run.json"), run.to_string()).unwrap();
+    }
+
+    let shown = work(&f, &["show", goal], 0);
+    let data = &shown["data"];
+    let rows = data["runs"].as_array().unwrap();
+    assert_eq!(rows.len(), 12, "{shown}");
+    assert_eq!(rows[0]["id"], linked);
+    assert_eq!(rows[0]["observation"]["state"], "finished");
+    assert!(rows[1..].iter().all(|row| row["observation"].is_null()));
+    assert_eq!(data["history"], json!({"terminal":3,"uninspected":2}));
+    assert_eq!(data["incomplete"], false);
+}
