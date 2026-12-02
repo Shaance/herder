@@ -151,8 +151,9 @@ Wait also returns for blocked or failed runs; inspect `herder status module-comm
 
 ### Review with Antigravity CLI
 
-Put `agy` on PATH and set `"modelProvider": "gemini"` in
-`~/.gemini/antigravity-cli/settings.json` to use API-key mode.
+Put `agy` on PATH and configure authentication in Antigravity. For Google OAuth,
+run `agy` interactively once to sign in. Herder launches headless workers using
+the credentials available to Antigravity under the same OS user.
 
 ```sh
 herder dispatch --executor agy --mode review --model gemini-4-neon-high --brief /tmp/review.md --repo . --check true

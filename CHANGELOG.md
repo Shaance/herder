@@ -4,6 +4,9 @@ All notable changes to herder are listed here. herder follows [Semantic Versioni
 
 ## Unreleased
 
+## 0.10.0 (2026-12-02)
+
+- Antigravity workers use the credentials configured in Antigravity, including a saved Google sign-in. Run `agy` interactively once to sign in before dispatching headless workers.
 - Track the next assignment, its owner and attempt-specific progress with `herder work`. Agents can read the same checkout-scoped view through the `work_status` MCP tool.
 
 ## 0.9.0 (2026-12-01)

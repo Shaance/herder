@@ -121,9 +121,10 @@ instruction alone. Vibe runs with `--auto-approve`.
 
 ## Antigravity CLI reviews
 
-`herder doctor --executor agy` checks that `agy` is on PATH and that
-`~/.gemini/antigravity-cli/settings.json` sets `"modelProvider": "gemini"`
-for API-key mode. Choose the reasoning level in `--model`.
+`herder doctor --executor agy` checks the local executables. For Google OAuth,
+sign in once with interactive `agy` on the worker host under the same OS user.
+The headless worker uses Antigravity’s saved credentials. Choose the reasoning
+level in `--model`.
 
 ```sh
 herder dispatch --executor agy --mode review --model gemini-4-neon-high --brief /tmp/review.md --repo . --check true
