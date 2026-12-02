@@ -17,14 +17,10 @@ EXPECT=${VIBE_IMPLEMENTER_THINKING:-high}
 PID=$(cat "$RUN_DIR/run.pid" 2>/dev/null || echo "")
 STATE=exited
 if [[ "$PID" =~ ^[1-9][0-9]*$ ]]; then
-	if kill -0 "$PID" 2>/dev/null; then
-		if ! ARGS=$(ps -p "$PID" -o args= 2>/dev/null) || [[ -z "$ARGS" ]]; then
-			STATE=unknown
-		elif [[ " $ARGS " == *" $RUN_DIR/out${SUFFIX} "* ]]; then
-			STATE=alive
-		fi
-	elif ! perl -e 'exit(kill(0, $ARGV[0]) == 0 && $!{ESRCH} ? 0 : 1)' "$PID"; then
-		# Signal zero can fail because a sandbox denies access to a live worker.
+	# A readable, different command means the PID no longer belongs to this run.
+	if ARGS=$(ps -p "$PID" -o args= 2>/dev/null) && [[ "$ARGS" == *[![:space:]]* ]]; then
+		[[ " $ARGS " == *" $RUN_DIR/out${SUFFIX} "* ]] && STATE=alive
+	elif ! perl -e 'exit(kill(0, $ARGV[0]) == 0 && $!{ESRCH} ? 0 : 1)' "$PID" 2>/dev/null; then
 		STATE=unknown
 	fi
 fi

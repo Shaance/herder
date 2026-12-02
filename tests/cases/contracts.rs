@@ -465,6 +465,60 @@ fn real_status_scripts_reject_recycled_pids() {
 }
 
 #[test]
+fn codex_status_preserves_saved_result_when_unrelated_pid_cannot_be_signaled() {
+    let (f, _) = setup();
+    // Signal zero checks access without affecting PID 1. Root environments use a controlled check.
+    let pid_one_denied = unsafe { libc::geteuid() != 0 && libc::kill(1, 0) == -1 }
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    let pid = if pid_one_denied { 1 } else { std::process::id() };
+    let shell_env = f.root.join("signal-zero-denied.sh");
+    if !pid_one_denied {
+        fs::write(&shell_env, "kill() { return 1; }\n").unwrap();
+    }
+
+    let dispatch = f.dispatch("codex", &["--goal", "release"], 0);
+    let id = dispatch["data"]["run_id"].as_str().unwrap();
+    let dir = f.dir(id);
+    let mut run = f.record(id);
+    run["launch"]["native"]["pid"] = json!(pid);
+    fs::write(dir.join("run.json"), run.to_string()).unwrap();
+    fs::write(dir.join("run.pid"), pid.to_string()).unwrap();
+    fs::write(dir.join("events.jsonl"), "{\"type\":\"turn.completed\"}\n").unwrap();
+    fs::write(dir.join("stderr.log"), "").unwrap();
+    fs::write(dir.join("final.md"), "saved result").unwrap();
+    let before = run_directory_snapshot(&dir);
+    let call = |args: &[&str]| {
+        let mut command = f.cmd();
+        command.env_remove("HERDER_SKILLS_DIR").env_remove("BASH_ENV");
+        if !pid_one_denied {
+            command.env("BASH_ENV", &shell_env);
+        }
+        Fixture::call_with(&mut command, args, 0)
+    };
+
+    let native_args_readable = pid_one_denied
+        && Command::new("/bin/ps").args(["-p", "1", "-o", "args="]).output().is_ok_and(|output| {
+            output.status.success() && output.stdout.iter().any(|byte| !byte.is_ascii_whitespace())
+        });
+    if !native_args_readable {
+        f.executable(&f.bin.join("ps"), "echo /fixture/unrelated-process");
+    }
+    let shown = call(&["work", "show", "release", "--repo", "."]);
+    assert_eq!(shown["data"]["runs"][0]["observation"]["state"], "finished", "{shown}");
+    let status = call(&["status", id]);
+    assert_eq!(status["data"]["observation"]["state"], "finished", "{status}");
+    assert_eq!(run_directory_snapshot(&dir), before);
+
+    f.executable(&f.bin.join("ps"), "echo 'ps: permission denied' >&2\nexit 1");
+    let shown = call(&["work", "show", "release", "--repo", "."]);
+    assert_eq!(shown["data"]["runs"][0]["observation"], json!({"state":"unknown","cause":"query_failed"}));
+    let status = call(&["status", id]);
+    assert_eq!(status["data"]["observation"]["state"], "unknown", "{status}");
+    assert_eq!(status["data"]["observation"]["cause"], "unrecognized_status");
+    assert_eq!(run_directory_snapshot(&dir), before);
+}
+
+#[test]
 fn brief_lint_allows_review_questions_about_new_types() {
     let (f, skills) = setup();
     f.script(
