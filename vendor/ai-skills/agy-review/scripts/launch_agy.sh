@@ -29,16 +29,6 @@ cd "$REPO"
 command -v jq >/dev/null || { echo "error: jq is required" >&2; exit 1; }
 command -v agy >/dev/null || { echo "error: agy CLI not on PATH" >&2; exit 1; }
 
-SETTINGS=${HOME:-}/.gemini/antigravity-cli/settings.json
-# jq accepts non-JSON values such as NaN. Require a valid settings document.
-if [[ -z ${HOME:-} ]] || ! perl -MJSON::PP -0777 -e '
-	my $settings = decode_json(<STDIN>);
-	exit !(ref($settings) eq "HASH" && ($settings->{modelProvider} // "") eq "gemini");
-' 2>/dev/null <"$SETTINGS"; then
-	echo 'error: set "modelProvider": "gemini" in ~/.gemini/antigravity-cli/settings.json to use API-key mode' >&2
-	exit 1
-fi
-
 mkdir -p "$RUN_DIR"
 
 # Retain the PID across exec and give the detached worker its own session.

@@ -1027,52 +1027,13 @@ echo "RUN_DIR=$3 PID={pid} CONVERSATION_ID=native-1""#
 }
 
 #[test]
-fn agy_doctor_and_launcher_require_api_key_mode() {
+fn agy_doctor_accepts_a_host_without_api_key_settings() {
     let (f, _) = setup();
-    let home = f.root.join("agy-home");
-    let settings = home.join(AGY_SETTINGS);
-    fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    for config in [
-        None,
-        Some("{"),
-        Some(r#"{"modelProvider":"google"}"#),
-        Some(r#"{"modelProvider":"gemini"} {"modelProvider":"gemini"}"#),
-        Some(r#"{"modelProvider":"gemini","value":NaN}"#),
-        Some(r#"{"modelProvider":"gemini"}"#),
-    ] {
-        if let Some(config) = config {
-            fs::write(&settings, config).unwrap();
-        }
-        let healthy = config == Some(r#"{"modelProvider":"gemini"}"#);
-        let mut cmd = f.cmd();
-        cmd.env("HOME", &home).env_remove("GEMINI_API_KEY");
-        let result = Fixture::call_with(&mut cmd, &["doctor", "--executor", "agy"], i32::from(!healthy));
-        let checks = result["data"]["executors"][0]["checks"].as_array().unwrap();
-        let check = checks.iter().find(|check| check["item"] == json!(settings)).unwrap();
-        assert_eq!(check["ok"], healthy, "{result}");
-        if !healthy {
-            assert!(check["fix"].as_str().unwrap().contains(r#""modelProvider": "gemini""#));
-            let mut cmd = f.cmd();
-            cmd.env_remove("HERDER_SKILLS_DIR").env("HOME", &home);
-            let launch = Fixture::call_with(
-                &mut cmd,
-                &[
-                    "dispatch",
-                    "--executor",
-                    "agy",
-                    "--model",
-                    AGY_MODEL,
-                    "--repo",
-                    ".",
-                    "--brief",
-                    f.root.join("brief.md").to_str().unwrap(),
-                ],
-                1,
-            );
-            assert!(launch.to_string().contains("modelProvider"), "{launch}");
-            assert!(!f.dir(launch["data"]["run_id"].as_str().unwrap()).join("run.pid").exists());
-        }
-    }
+    let mut cmd = f.cmd();
+    cmd.env_remove("HERDER_SKILLS_DIR").env_remove("GEMINI_API_KEY");
+    let result = Fixture::call_with(&mut cmd, &["doctor", "--executor", "agy"], 0);
+    let checks = result["data"]["executors"][0]["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|check| check["item"] == "agy" && check["ok"] == true));
 }
 
 #[test]

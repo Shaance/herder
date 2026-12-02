@@ -28,8 +28,6 @@ mod work_visibility;
 #[path = "cases/workflow.rs"]
 mod workflow;
 
-const AGY_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
-
 struct Fixture {
     _temp: TempDir,
     root: PathBuf,
@@ -57,12 +55,9 @@ impl Fixture {
             root,
             _temp: temp,
         };
-        for dir in [&f.repo, &f.skills, &f.state, &f.bin] {
+        for dir in [&f.repo, &f.skills, &f.state, &f.bin, &f.root.join("fixture-home")] {
             fs::create_dir_all(dir).unwrap();
         }
-        let agy_settings = f.root.join("fixture-home").join(AGY_SETTINGS);
-        fs::create_dir_all(agy_settings.parent().unwrap()).unwrap();
-        fs::write(agy_settings, r#"{"modelProvider":"gemini"}"#).unwrap();
         f.git(&["init", "-q"]);
         f.git(&["commit", "--allow-empty", "-qm", "baseline"]);
         f.write("brief.md", "implement this task\n");
