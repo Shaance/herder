@@ -164,16 +164,18 @@ fn lock_attempt(
     goal: Option<&str>,
 ) -> Result<(LockedRun, crate::domain::Run)> {
     let id = store.observation_id(run, true)?;
+    let in_scope = |run: &crate::domain::Run| {
+        run.repo == repo
+            && run
+                .goal
+                .as_deref()
+                .is_some_and(|recorded| !recorded.trim().is_empty() && goal.is_none_or(|goal| goal == recorded))
+    };
     let preview = store.load_in_repo(&id, repo)?;
-    ensure!(
-        preview
-            .goal
-            .as_deref()
-            .is_some_and(|recorded| !recorded.trim().is_empty() && goal.is_none_or(|goal| goal == recorded)),
-        ScopedNotFound
-    );
+    ensure!(in_scope(&preview), ScopedNotFound);
     let locked = store.lock(&id)?;
     let run = locked.load()?;
+    ensure!(in_scope(&run), ScopedNotFound);
     let current = run.launch_attempt();
     ensure!(current == attempt, "attempt conflict: expected {attempt}, current attempt is {current}");
     Ok((locked, run))

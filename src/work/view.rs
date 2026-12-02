@@ -53,13 +53,21 @@ enum ActionKind {
     NoAction,
 }
 
-fn next_action(revision: u64, assignment: Option<&Assignment>, linked: Option<&AttemptView>) -> NextAction {
+fn next_action(
+    revision: u64,
+    assignment: Option<&Assignment>,
+    linked: Option<&AttemptView>,
+    possible_receipt: bool,
+) -> NextAction {
     use ActionKind::*;
     let action = |kind| NextAction { kind, owner: None };
     let Some(assignment) = assignment else {
         return action(if revision == 0 { Assign } else { NoAction });
     };
     let Some(link) = &assignment.link else {
+        if possible_receipt {
+            return action(Inspect);
+        }
         return NextAction { kind: Dispatch, owner: Some(assignment.owner.clone()) };
     };
     let Some(run) = linked else { return action(Inspect) };
@@ -163,7 +171,8 @@ pub(super) fn dispatch_confirmed(run: &Run) -> bool {
 pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Coordinator>) -> Result<View> {
     let Coordinator { revision, assignment } = record.unwrap_or(Coordinator { revision: 0, assignment: None });
     const MAX_DETAIL: usize = 12;
-    let mut attempts = Vec::new();
+    let mut sampled = Vec::new();
+    let mut uninspected = Vec::new();
     let mut recent_terminal = Vec::new();
     let mut history = History::default();
     let mut incomplete = false;
@@ -171,6 +180,13 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
     let mut ids = store.runs()?;
     ids.reverse();
     let linked_id = assignment.as_ref().and_then(|assignment| assignment.link.as_ref()).map(|link| &link.run_id);
+    let ready_since = assignment
+        .as_ref()
+        .filter(|assignment| assignment.link.is_none())
+        .map(|assignment| assignment.assigned_at.as_str());
+    // Resume retains the first launch's timestamp.
+    let is_resumed = |run: &Run| ready_since.is_some() && run.launch_attempt() > NonZeroU32::MIN;
+    let mut possible_receipt = false;
     if let Some(linked_id) = linked_id
         && let Some(index) = ids.iter().position(|id| id.as_ref().is_ok_and(|id| &id.to_string() == linked_id))
     {
@@ -191,19 +207,25 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
             }
         };
         let linked = linked_id.is_some_and(|id| id == &preview.id);
+        // A run may have finished before the coordinator could link its receipt.
+        possible_receipt |= ready_since.is_some_and(|ready| preview.created_at.as_str() >= ready);
         // Failed launches have no native identity to resume. Other recorded states
         // can be superseded or disagree with the executor and need an observation.
         let durable_failure = matches!(preview.launch, Launch::Failed { .. });
+        let can_probe =
+            !durable_failure && sampled.len() < MAX_DETAIL && probes < MAX_DETAIL && Instant::now() < deadline;
         if !linked {
-            if durable_failure && (recent_terminal.len() == MAX_DETAIL || attempts.len() == MAX_DETAIL) {
+            if durable_failure && (recent_terminal.len() == MAX_DETAIL || sampled.len() == MAX_DETAIL) {
                 history.terminal += 1;
                 continue;
             }
-            if !durable_failure && attempts.len() == MAX_DETAIL {
+            if !durable_failure && !can_probe && (sampled.len() == MAX_DETAIL || uninspected.len() == MAX_DETAIL) {
                 history.uninspected += 1;
+                possible_receipt |= is_resumed(&preview);
                 continue;
             }
         }
+        probes += usize::from(can_probe);
         let (lock, mut run) = if durable_failure {
             (None, preview)
         } else {
@@ -212,6 +234,7 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
                 Ok(None) => continue,
                 Err(_) => {
                     incomplete = true;
+                    possible_receipt |= is_resumed(&preview);
                     continue;
                 }
             }
@@ -219,19 +242,19 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
         let (observation, progress) = if durable_failure {
             (Some(Status { state: State::Failed, cause: None }), None)
         } else if let Some(locked) = &lock
-            && probes < MAX_DETAIL
-            && Instant::now() < deadline
+            && can_probe
         {
-            probes += 1;
             let observation = runs::observe_snapshot(&mut run, &locked.dir, deadline);
             let last = progress::last(&run, &observation, &locked.dir, true);
             (Some(Status { state: observation.state(), cause: observation.cause() }), Some(last))
         } else {
             (None, None)
         };
-        let terminal = observation
-            .as_ref()
-            .is_some_and(|status| matches!(status.state, State::Finished | State::Failed | State::Stopped));
+        let state = observation.as_ref().map(|status| status.state);
+        let terminal = matches!(state, Some(State::Finished | State::Failed | State::Stopped));
+        let active = matches!(state, Some(State::Starting | State::Running | State::Blocked));
+        // An older live attempt might still be doing the declared task.
+        possible_receipt |= !terminal && (is_resumed(&run) || (ready_since.is_some() && active));
         let saved = match &lock {
             Some(locked) => match record::read::<Step>(&locked.dir.join(STEP_FILE)) {
                 Ok(saved) => saved,
@@ -268,24 +291,25 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
             step,
             previous_step,
         };
-        if !linked && terminal {
-            if recent_terminal.len() < MAX_DETAIL {
-                recent_terminal.push(attempt);
-            } else {
-                history.terminal += 1;
-            }
+        if linked || (!durable_failure && attempt.observation.is_some()) {
+            sampled.push(attempt);
+        } else if durable_failure {
+            recent_terminal.push(attempt);
         } else {
-            attempts.push(attempt);
+            uninspected.push(attempt);
         }
     }
-    let terminal_slots = MAX_DETAIL - attempts.len();
+    let uninspected_slots = MAX_DETAIL - sampled.len();
+    history.uninspected += uninspected.len().saturating_sub(uninspected_slots);
+    sampled.extend(uninspected.into_iter().take(uninspected_slots));
+    let terminal_slots = MAX_DETAIL - sampled.len();
     history.terminal += recent_terminal.len().saturating_sub(terminal_slots);
-    attempts.extend(recent_terminal.into_iter().take(terminal_slots));
+    sampled.extend(recent_terminal.into_iter().take(terminal_slots));
     let linked = assignment
         .as_ref()
         .and_then(|assignment| assignment.link.as_ref())
-        .and_then(|link| attempts.iter().find(|run| run.id == link.run_id));
-    let next_action = next_action(revision, assignment.as_ref(), linked);
+        .and_then(|link| sampled.iter().find(|run| run.id == link.run_id));
+    let next_action = next_action(revision, assignment.as_ref(), linked, possible_receipt);
     let assignment = assignment.map(|assignment| {
         let link_status = assignment.link.as_ref().map(|link| match linked {
             Some(run) if run.attempt == link.attempt => "current",
@@ -296,5 +320,5 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
             assignment.link.as_ref().and_then(|link| elapsed(&assignment.assigned_at, Some(&link.linked_at)));
         AssignmentView { assignment, link_status, ready_to_link_seconds }
     });
-    Ok(View { goal, repo, revision, assignment, runs: attempts, history, incomplete, next_action })
+    Ok(View { goal, repo, revision, assignment, runs: sampled, history, incomplete, next_action })
 }

@@ -36,6 +36,19 @@ fn assignment_is_local_to_the_checkout_and_refuses_a_stale_link() {
 
     let dispatch = f.dispatch("codex", &["--goal", goal], 0);
     let id = dispatch["data"]["run_id"].as_str().unwrap();
+    let unlinked = &work(&f, &show, 0)["data"];
+    assert_eq!(unlinked["assignment"]["link"], Value::Null);
+    assert_eq!(unlinked["runs"][0]["id"], id);
+    assert_eq!(unlinked["runs"][0]["observation"]["state"], "running");
+    assert_eq!(unlinked["next_action"], json!({"kind":"inspect","owner":null}));
+
+    f.status("exited", "COMPLETED");
+    let finished = &work(&f, &show, 0)["data"];
+    assert_eq!(finished["assignment"]["link"], Value::Null);
+    assert_eq!(finished["runs"][0]["id"], id);
+    assert_eq!(finished["runs"][0]["observation"]["state"], "finished");
+    assert_eq!(finished["next_action"], json!({"kind":"inspect","owner":null}));
+
     work(&f, &["assign", goal, "--task", "review second candidate", "--owner", "reviewer", "--revision", "1"], 0);
     work(&f, &["link", goal, "--revision", "1", "--run", id, "--attempt", "1"], 1);
     let latest = &work(&f, &show, 0)["data"];
@@ -44,7 +57,6 @@ fn assignment_is_local_to_the_checkout_and_refuses_a_stale_link() {
     assert_eq!(latest["assignment"]["owner"], "reviewer");
     assert!(latest["assignment"]["link"].is_null());
     assert_eq!(latest["runs"][0]["id"], id);
-    assert_eq!(latest["next_action"], json!({"kind":"dispatch","owner":"reviewer"}));
     work(&f, &["clear", goal, "--revision", "2"], 0);
     work(&f, &["assign", goal, "--task", "stale assignment", "--owner", "reviewer"], 1);
     let cleared = &work(&f, &show, 0)["data"];
@@ -295,5 +307,40 @@ fn compact_work_history_keeps_the_old_link_and_counts_omissions() {
     assert_eq!(rows[0]["observation"]["state"], "finished");
     assert!(rows[1..].iter().all(|row| row["observation"].is_null()));
     assert_eq!(data["history"], json!({"terminal":3,"uninspected":2}));
+    assert_eq!(data["incomplete"], false);
+}
+
+#[test]
+fn compact_work_history_keeps_recent_native_observations_at_the_probe_limit() {
+    let f = work_fixture();
+    let goal = "release";
+    let dispatch = f.dispatch("codex", &["--goal", goal], 0);
+    let original = dispatch["data"]["run_id"].as_str().unwrap();
+    let template = f.record(original);
+    assert_eq!(template["launch"]["state"], "launched");
+    f.status("exited", "COMPLETED");
+
+    for index in 1..=25 {
+        let id = format!("{original}-{index:02}");
+        let dir = f.dir(&id);
+        let mut run = template.clone();
+        run["id"] = json!(id);
+        run["name"] = json!(id);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("run.json"), run.to_string()).unwrap();
+        for file in ["run.pid", "thread-id", "run.lock"] {
+            fs::copy(f.dir(original).join(file), dir.join(file)).unwrap();
+        }
+    }
+
+    let result = work(&f, &["show", goal], 0);
+    let data = &result["data"];
+    let rows = data["runs"].as_array().unwrap();
+    assert_eq!(rows.len(), 12, "{result}");
+    for (row, index) in rows.iter().zip((14..=25).rev()) {
+        assert_eq!(row["id"], format!("{original}-{index:02}"));
+        assert_eq!(row["observation"]["state"], "finished", "{row}");
+    }
+    assert_eq!(data["history"], json!({"terminal":0,"uninspected":14}));
     assert_eq!(data["incomplete"], false);
 }

@@ -36,7 +36,14 @@ impl fmt::Display for Response {
                     }
                     None => writeln!(out, "Next: unassigned")?,
                 }
-                write!(out, "Next action • {}", view.next_action.kind.label())?;
+                let label = if matches!(view.next_action.kind, ActionKind::Inspect)
+                    && view.assignment.as_ref().is_some_and(|declared| declared.assignment.link.is_none())
+                {
+                    "Inspect existing attempts before dispatching"
+                } else {
+                    view.next_action.kind.label()
+                };
+                write!(out, "Next action • {label}")?;
                 if let Some(owner) = &view.next_action.owner {
                     write!(out, " • {}", owner.escape_debug())?;
                 }
