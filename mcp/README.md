@@ -1,6 +1,6 @@
 # Local Herder MCP companion
 
-`herder-mcp` lets a coding agent commission a read-only Codex review, wait for the worker, and read its report over stdio. The operator can also enable implementation with an independent acceptance check. The host sets the checkout, Herder executable, model, and reasoning effort. Clients configured with the same checkout and Herder state directory can share run IDs.
+`herder-mcp` lets a coding agent commission a read-only Codex review, inspect a goal, wait for the worker, and read its report over stdio. The operator can also enable implementation with an independent acceptance check. The host sets the checkout, Herder executable, model, and reasoning effort. Clients configured with the same checkout and Herder state directory can share run IDs.
 
 ## Install
 
@@ -95,6 +95,7 @@ Call `checkout` when starting in a new worktree. Compare its `repo` with the res
 
 - `delegate` takes a coordination goal, fresh run name, task, acceptance criteria, and optional constraints. It launches one sandboxed Codex review and uses Codex quota. The coordinator needs permission to spend quota for the goal. Save the run ID even if the launch reports an error.
 - `status` takes a run ID, or the original goal and name together after a lost reply. It returns the observed attempt, worker state, and evidence. An ambiguous or incomplete lookup lists known candidate IDs for inspection.
+- `work_status` takes the exact `goal` and returns the next action, assignment, linked attempt, worker states, and last observed progress in the configured checkout. A declared blocker can say who or what is needed. `previous_step` describes historical work. The response includes up to 12 detailed runs, and `history` counts omitted terminal and uninspected runs. The assignment is null before the first assignment and after a clear. `incomplete` means some records could not be read. Use `report` for report text and the Herder CLI's `work` commands to make updates.
 - `wait` takes a run ID and an optional `timeout_seconds` from 1 to 30 (default 15). It returns the attempt and worker state. On `timed_out`, you can call it again with the same run ID. On `settled`, inspect the state and read any available report, including when the worker failed. If the configured Herder executable stalls, the companion allows two additional seconds for its response before returning `herder_unavailable`.
 - `report` takes a run ID and returns any available text with the attempt that owns it, including partial reports from failed workers. `observed_attempt` appears when a pending resume belongs to a different attempt. A missing report is a normal result.
 

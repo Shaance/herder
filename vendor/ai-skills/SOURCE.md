@@ -8,6 +8,17 @@ Six scripts come from ai-skills commit `535591b9094145df94baeb8fa92bf6faba2ebfc8
 The `agy-review` scripts originate in herder and have no ai-skills copy.
 A `HERDER_SKILLS_DIR` override must provide them under `agy-review/scripts/`.
 
+Herder patches both the pinned Codex and Vibe status copies to support
+`HERDER_STATUS_READ_ONLY=1`, which skips identity-file and report writes.
+The native Agy adapter implements the same contract. The patched adapters
+read process arguments before falling back to a signal-zero absence check.
+If arguments are unavailable and the optional Perl check cannot confirm
+absence, status remains unknown. Preserve these changes when refreshing from
+upstream.
+For `work show`, a `HERDER_SKILLS_DIR` override must opt in by including a
+regular `.herder-passive-status-v1` marker and honoring passive status for
+each provided adapter. Without the marker, Herder uses its bundled adapters.
+
 To refresh, copy the scripts from their chosen ai-skills revisions into the mirrored
 directories, retain executable mode 0755, update the recorded revisions, and run the tests.
 These files are distributed under herder's MIT OR Apache-2.0 license.

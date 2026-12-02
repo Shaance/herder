@@ -58,6 +58,13 @@ struct StatusArgs {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct WorkStatusArgs {
+    /// Exact coordination goal label in the configured checkout.
+    goal: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ReportArgs {
     /// Canonical Herder run ID returned by delegate or status.
     run_id: String,
@@ -154,6 +161,15 @@ impl McpServer {
     async fn status(&self, Parameters(args): Parameters<StatusArgs>) -> CallToolResult {
         let companion = self.companion.clone();
         run_cli(move || companion.read_status(args)).await
+    }
+
+    #[tool(
+        description = "Read one exact goal in the configured checkout. Returns the next action, coordinator assignment, linked run, worker states, and observed progress. Declared blockers can name what is needed. Previous worker steps are historical. An empty run list is normal before any work is recorded. This tool launches no worker.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn work_status(&self, Parameters(args): Parameters<WorkStatusArgs>) -> CallToolResult {
+        let companion = self.companion.clone();
+        run_cli(move || companion.read_work_status(&args.goal)).await
     }
 
     #[tool(

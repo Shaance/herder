@@ -38,6 +38,27 @@ Pass `--repo ROOT` to `status`, `report`, or `wait` to observe an exact run ID i
 
 `herder status <run> --tail <N>` shows the current launch attempt's last N event-stream lines, where N is 1 to 1000. Lines are capped at 500 characters each. JSON adds `data.tail`. Missing streams and Claude's lack of a herder-recorded stream are explained without changing status or exit codes.
 
+## Goal work visibility
+
+A goal label and a canonical checkout identify one current assignment. Individual runs keep their own optional step or blocker. The coordinator can move on to a new assignment while other workers report progress on theirs.
+
+```sh
+herder work show release --repo .
+herder work assign release --repo . --owner coordinator --task 'Verify the installation'
+# Dispatch a worker in the same checkout with --goal release.
+# Substitute the returned run ID, attempt and assignment revision.
+herder work link release --repo . --revision "$revision" --run "$run_id" --attempt "$attempt"
+herder work update "$run_id" --repo . --attempt "$attempt" --actor tester --step 'Running the clean install'
+herder work update "$run_id" --repo . --attempt "$attempt" --actor tester --blocked 'Waiting for test package' --needs packager
+herder work show release --repo . --json
+```
+
+Start at revision zero. Use the displayed revision to replace, link, or clear the assignment. Repeating the same link after a lost acknowledgement preserves its first timestamp. After a conflict, read the current task and owner before deciding what to change. `work clear GOAL --repo PATH --revision N` records that the coordinator has cleared the assignment. It preserves the revision and leaves workers under their existing lifecycle owners.
+
+The view suggests a next action. For an assignment without a link, check for the original dispatch receipt before dispatching. Use a stable `--request-id` if the dispatch may be retried. A resumed run keeps its original link pinned to the earlier attempt until the coordinator reconciles the newer attempt. Unknown or unavailable evidence calls for inspection. Step text, its actor, and the person named by `--needs` are supplied by callers. The view distinguishes current, unconfirmed and historical declarations. A declaration has no authority to stop a worker or verify its output.
+
+`ready_to_link_seconds` measures from the assignment declaration to the recorded link. Dispatch may have happened earlier. An open blocker has an observed start; a later step can close the declared interval. When an endpoint is unknown the view leaves the duration unavailable. The view samples executor status on demand within a bounded refresh budget. Quiet or unrefreshed work may still be running. The view keeps the linked attempt first and shows up to 12 detailed rows. It counts omitted terminal and uninspected runs separately. For an unlinked assignment, an uninspected run keeps the suggested action at `inspect`, even if it is an older attempt omitted from a long history. Use `ls --goal GOAL --repo PATH` for full history and ordinary `status`, `report`, and `verify` for detailed inspection or recovery.
+
 ## Wait
 
 `herder wait <run>...` polls every five seconds and returns when any run settles; `--all` waits for every listed run. Finished, failed, stopped and blocked count as settled. When the wait condition is met, the command exits 0 if every settled run at return is finished and 1 if any is failed, stopped or blocked. An unknown observation can clear during polling and does not itself end the wait. Without `--all`, a settled run can satisfy the wait while another remains unknown. If the wait condition is not met at timeout, the command exits 1. The default timeout is 3600 seconds. Human output shows state changes; final human and JSON output includes every run's ID, name, state and current report path.

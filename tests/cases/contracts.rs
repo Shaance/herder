@@ -1,6 +1,7 @@
 use super::durability::wait_file;
 use super::*;
 use std::{
+    collections::BTreeMap,
     thread,
     time::{Duration, Instant},
 };
@@ -340,22 +341,108 @@ fn bundled_status_requires_jq_before_touching_executor_evidence() {
     }
 }
 
+fn run_directory_snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut snapshot = BTreeMap::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let contents = if entry.file_type().unwrap().is_dir() {
+                directories.push(path.clone());
+                None
+            } else {
+                Some(fs::read(&path).unwrap())
+            };
+            snapshot.insert(path.strip_prefix(root).unwrap().to_owned(), contents);
+        }
+    }
+    snapshot
+}
+
 #[test]
 fn real_codex_status_recovers_late_identity() {
     let (f, skills) = setup();
     fs::write(f.skills.join("gate"), "").unwrap();
-    let id = f.launch("codex");
+    let dispatch = f.dispatch("codex", &["--goal", "release"], 0);
+    let id = dispatch["data"]["run_id"].as_str().unwrap();
     fs::write(
-        f.dir(&id).join("events.jsonl"),
+        f.dir(id).join("events.jsonl"),
         "{\"type\":\"thread.started\",\"thread_id\":\"late-thread\"}\n{\"type\":\"turn.completed\"}\n",
     )
     .unwrap();
-    fs::write(f.dir(&id).join("stderr.log"), "").unwrap();
-    fs::write(f.dir(&id).join("final.md"), "report").unwrap();
-    let (code, status) = call(&f, &skills, &["status", &id]);
+    fs::write(f.dir(id).join("stderr.log"), "").unwrap();
+    fs::write(f.dir(id).join("final.md"), "report").unwrap();
+    let before = run_directory_snapshot(&f.dir(id));
+
+    let work =
+        Fixture::call_with(f.cmd().env_remove("HERDER_SKILLS_DIR"), &["work", "show", "release", "--repo", "."], 0);
+    assert_eq!(work["data"]["runs"][0]["id"], id);
+    assert_eq!(work["data"]["runs"][0]["dispatch_confirmed"], false);
+    assert_eq!(work["data"]["runs"][0]["observation"], json!({"state":"unknown","cause":"unconfirmed"}));
+    assert!(!f.dir(id).join("thread-id").exists());
+    assert_eq!(run_directory_snapshot(&f.dir(id)), before);
+
+    let (code, status) = call(&f, &skills, &["status", id]);
     assert_eq!(code, 0);
     assert_eq!(status["data"]["run"]["launch"]["native"]["thread_id"], "late-thread");
     assert_eq!(status["data"]["observation"]["state"], "finished");
+}
+
+#[test]
+fn work_show_does_not_materialize_executor_reports() {
+    for executor in ["vibe", "agy"] {
+        let (f, _) = setup();
+        let mut launch = vec!["--goal", "release"];
+        if executor == "agy" {
+            launch.extend(["--model", AGY_MODEL]);
+        }
+        let dispatch = f.dispatch(executor, &launch, 0);
+        let id = dispatch["data"]["run_id"].as_str().unwrap();
+        let dir = f.dir(id);
+        let report = dir.join("final.md");
+        if executor == "vibe" {
+            fs::create_dir_all(dir.join("out")).unwrap();
+            fs::write(
+                dir.join("out/export.json"),
+                r#"{"outcome":"finished","config":{"active_model":"stub","models":{"stub":{"name":"stub","thinking":"high"}}}}"#,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("events.jsonl"),
+                concat!(
+                    r#"{"type":"message","role":"assistant","content":[{"type":"text","text":"private report"}]}"#,
+                    "\n"
+                ),
+            )
+            .unwrap();
+        } else {
+            fs::write(
+                dir.join("events.jsonl"),
+                concat!(r#"{"event":"result","result":{"status":"SUCCESS","response":"private report"}}"#, "\n"),
+            )
+            .unwrap();
+        }
+
+        let before = run_directory_snapshot(&dir);
+        let call = |args: &[&str]| Fixture::call_with(f.cmd().env_remove("HERDER_SKILLS_DIR"), args, 0);
+        assert!(!report.exists());
+        let work = call(&["work", "show", "release", "--repo", "."]);
+        assert_eq!(work["data"]["runs"][0]["id"], id, "{executor}: {work}");
+        assert_eq!(work["data"]["runs"][0]["observation"]["state"], "finished", "{executor}: {work}");
+        assert!(!work.to_string().contains("private report"), "{executor}: {work}");
+        assert!(!report.exists(), "work show wrote a {executor} report");
+        assert_eq!(run_directory_snapshot(&dir), before, "work show changed the {executor} run directory");
+
+        let legacy_override = f.call(&["work", "show", "release", "--repo", "."], 0);
+        assert_eq!(legacy_override["data"]["runs"][0]["observation"]["state"], "finished", "{executor}");
+        assert!(!report.exists(), "work show let the {executor} override write a report");
+        assert_eq!(run_directory_snapshot(&dir), before, "work show changed the {executor} run directory");
+
+        let status = call(&["status", "--repo", ".", id]);
+        assert_eq!(status["data"]["observation"]["state"], "finished", "{executor}: {status}");
+        assert_eq!(fs::read_to_string(report).unwrap().trim_end(), "private report");
+    }
 }
 
 #[test]
@@ -375,6 +462,60 @@ fn real_status_scripts_reject_recycled_pids() {
         assert_eq!(code, 0);
         assert_ne!(status["data"]["observation"]["state"], "running", "{status}");
     }
+}
+
+#[test]
+fn codex_status_preserves_saved_result_when_unrelated_pid_cannot_be_signaled() {
+    let (f, _) = setup();
+    // Signal zero checks access without affecting PID 1. Root environments use a controlled check.
+    let pid_one_denied = unsafe { libc::geteuid() != 0 && libc::kill(1, 0) == -1 }
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    let pid = if pid_one_denied { 1 } else { std::process::id() };
+    let shell_env = f.root.join("signal-zero-denied.sh");
+    if !pid_one_denied {
+        fs::write(&shell_env, "kill() { return 1; }\n").unwrap();
+    }
+
+    let dispatch = f.dispatch("codex", &["--goal", "release"], 0);
+    let id = dispatch["data"]["run_id"].as_str().unwrap();
+    let dir = f.dir(id);
+    let mut run = f.record(id);
+    run["launch"]["native"]["pid"] = json!(pid);
+    fs::write(dir.join("run.json"), run.to_string()).unwrap();
+    fs::write(dir.join("run.pid"), pid.to_string()).unwrap();
+    fs::write(dir.join("events.jsonl"), "{\"type\":\"turn.completed\"}\n").unwrap();
+    fs::write(dir.join("stderr.log"), "").unwrap();
+    fs::write(dir.join("final.md"), "saved result").unwrap();
+    let before = run_directory_snapshot(&dir);
+    let call = |args: &[&str]| {
+        let mut command = f.cmd();
+        command.env_remove("HERDER_SKILLS_DIR").env_remove("BASH_ENV");
+        if !pid_one_denied {
+            command.env("BASH_ENV", &shell_env);
+        }
+        Fixture::call_with(&mut command, args, 0)
+    };
+
+    let native_args_readable = pid_one_denied
+        && Command::new("/bin/ps").args(["-p", "1", "-o", "args="]).output().is_ok_and(|output| {
+            output.status.success() && output.stdout.iter().any(|byte| !byte.is_ascii_whitespace())
+        });
+    if !native_args_readable {
+        f.executable(&f.bin.join("ps"), "echo /fixture/unrelated-process");
+    }
+    let shown = call(&["work", "show", "release", "--repo", "."]);
+    assert_eq!(shown["data"]["runs"][0]["observation"]["state"], "finished", "{shown}");
+    let status = call(&["status", id]);
+    assert_eq!(status["data"]["observation"]["state"], "finished", "{status}");
+    assert_eq!(run_directory_snapshot(&dir), before);
+
+    f.executable(&f.bin.join("ps"), "echo 'ps: permission denied' >&2\nexit 1");
+    let shown = call(&["work", "show", "release", "--repo", "."]);
+    assert_eq!(shown["data"]["runs"][0]["observation"], json!({"state":"unknown","cause":"query_failed"}));
+    let status = call(&["status", id]);
+    assert_eq!(status["data"]["observation"]["state"], "unknown", "{status}");
+    assert_eq!(status["data"]["observation"]["cause"], "unrecognized_status");
+    assert_eq!(run_directory_snapshot(&dir), before);
 }
 
 #[test]
@@ -861,17 +1002,23 @@ echo native-1 > "$3/conversation-id"
 echo "RUN_DIR=$3 PID={pid} CONVERSATION_ID=native-1""#
         ),
     );
-    let launch = f.dispatch("agy", &["--model", AGY_MODEL], 0);
+    let launch = f.dispatch("agy", &["--model", AGY_MODEL, "--goal", "release"], 0);
     let id = launch["data"]["run_id"].as_str().unwrap();
     let dir = f.dir(id);
     fs::write(dir.join("events.jsonl"), AGY_SUCCESS).unwrap();
-    f.executable(&f.bin.join("ps"), "exit 1");
+    f.executable(&f.bin.join("ps"), "echo 'ps: permission denied' >&2\nexit 1");
 
     let status = || Fixture::call_with(f.cmd().env_remove("HERDER_SKILLS_DIR"), &["status", id], 0);
     let observed = status();
     let observation = &observed["data"]["observation"];
     assert_eq!(observation["state"], "unknown", "{observed}");
     assert_eq!(observation["cause"], "unrecognized_status");
+    assert!(!dir.join("final.md").exists());
+
+    let work =
+        Fixture::call_with(f.cmd().env_remove("HERDER_SKILLS_DIR"), &["work", "show", "release", "--repo", "."], 0);
+    assert_eq!(work["data"]["runs"][0]["id"], id);
+    assert_eq!(work["data"]["runs"][0]["observation"], json!({"state":"unknown","cause":"query_failed"}));
     assert!(!dir.join("final.md").exists());
 
     f.executable(&f.bin.join("ps"), "echo unrelated-process");

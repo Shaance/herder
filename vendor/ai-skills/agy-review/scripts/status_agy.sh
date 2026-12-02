@@ -9,15 +9,16 @@ FINAL="$RUN_DIR/final.md"
 
 PID=$(cat "$RUN_DIR/run.pid" 2>/dev/null || true)
 STATE=exited
-if [[ "$PID" =~ ^[1-9][0-9]*$ ]] && kill -0 "$PID" 2>/dev/null; then
-	if ! ARGS=$(ps -p "$PID" -o args= 2>/dev/null); then
+if [[ "$PID" =~ ^[1-9][0-9]*$ ]]; then
+	# A readable, different command means the PID no longer belongs to this run.
+	if ARGS=$(ps -p "$PID" -o args= 2>/dev/null) && [[ "$ARGS" == *[![:space:]]* ]]; then
+		[[ " $ARGS " == *" $RUN_DIR/agy.log "* ]] && STATE=alive
+	elif ! perl -e 'exit(kill(0, $ARGV[0]) == 0 && $!{ESRCH} ? 0 : 1)' "$PID" 2>/dev/null; then
 		STATE=unknown
-	elif [[ " $ARGS " == *" $RUN_DIR/agy.log "* ]]; then
-		STATE=alive
 	fi
 fi
 
-if [[ ! -s "$IDENTITY" ]]; then
+if [[ ${HERDER_STATUS_READ_ONLY:-} != 1 && ! -s "$IDENTITY" ]]; then
 	LATE_ID=$(head -n 1 "$EVENTS" 2>/dev/null \
 		| jq -r 'select(.event == "init") | .conversation_id | strings' 2>/dev/null || true)
 	[[ -z "$LATE_ID" ]] || printf '%s\n' "$LATE_ID" >"$IDENTITY"
@@ -29,7 +30,7 @@ if [[ "$STATE" == alive ]]; then
 	echo "verdict: RUNNING"
 	exit 0
 elif [[ "$STATE" == unknown ]]; then
-	echo "verdict: UNKNOWN (ps failed to read process arguments)"
+	echo "verdict: UNKNOWN (worker process could not be inspected)"
 	exit 0
 fi
 
@@ -59,9 +60,11 @@ ERROR*)
 	ERROR=${ERROR#$'\n'}
 	VERDICT="FAILED (${ERROR:-no error message})";;
 COMPLETED)
-	TEMP=$(mktemp "$FINAL.XXXXXX")
-	trap 'rm -f "$TEMP"' EXIT
-	jq -jr '.result.response' <<<"$LAST_LINE" >"$TEMP"
-	mv -f "$TEMP" "$FINAL";;
+	if [[ ${HERDER_STATUS_READ_ONLY:-} != 1 ]]; then
+		TEMP=$(mktemp "$FINAL.XXXXXX")
+		trap 'rm -f "$TEMP"' EXIT
+		jq -jr '.result.response' <<<"$LAST_LINE" >"$TEMP"
+		mv -f "$TEMP" "$FINAL"
+	fi;;
 esac
 echo "verdict: $VERDICT"

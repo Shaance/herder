@@ -17,6 +17,7 @@ mod scripts;
 mod store;
 mod verify;
 mod wait;
+mod work;
 mod writer_slot;
 use clap::{Args, Parser, Subcommand};
 use domain::Executor;
@@ -45,6 +46,9 @@ enum Action {
     #[cfg(target_os = "macos")]
     #[command(about = "Release finished Claude workers idle over an hour during macOS memory pressure")]
     ClaudePressureSweep,
+    /// Declare and observe work for a checkout and goal
+    #[command(subcommand)]
+    Work(work::Command),
     #[command(about = "Show the configured directory, Git checkout, and Herder state directory")]
     Context {
         /// Configured checkout directory

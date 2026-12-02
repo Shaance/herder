@@ -29,6 +29,7 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
         Ok((id, locked, run))
     };
     let (run, observation, detail, code) = match action {
+        Action::Work(command) => return crate::work::handle(&store, command),
         Action::ClaudeStopHook { dir } => {
             if let Err(error) = crate::claude::stop_hook(&dir) {
                 eprintln!("Claude report hook: {error:#}");
