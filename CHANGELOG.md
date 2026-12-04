@@ -4,6 +4,8 @@ All notable changes to herder are listed here. herder follows [Semantic Versioni
 
 ## Unreleased
 
+- Human `herder status` shows recorded automatic release evidence for the selected Claude attempt.
+
 ## 0.11.0 (2026-12-04)
 
 - Verification fails when a work order has authorized paths and there is no checkout change since dispatch, even if the configured checks would pass.
