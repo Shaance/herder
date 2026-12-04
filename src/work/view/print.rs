@@ -63,8 +63,8 @@ impl fmt::Display for Response {
                         state
                     )?;
                     if let Some(progress) = &run.progress {
-                        if let Some(age) = progress.age_seconds {
-                            writeln!(out, "  Last evidence: {} ({age}s ago)", progress.kind)?;
+                        if let Some(updated) = &progress.updated {
+                            writeln!(out, "  Last evidence: {} ({}s ago)", progress.kind, updated.age_seconds)?;
                         } else {
                             writeln!(out, "  Last evidence: {}", progress.kind)?;
                         }

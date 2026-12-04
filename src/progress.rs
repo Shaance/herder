@@ -16,12 +16,16 @@ use std::{
 pub struct Progress {
     pub attempt: NonZeroU32,
     pub kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub age_seconds: Option<u64>,
+    #[serde(flatten)]
+    pub updated: Option<Updated>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<UnknownCause>,
+}
+
+#[derive(Serialize)]
+pub struct Updated {
+    pub updated_at: String,
+    pub age_seconds: u64,
 }
 
 pub fn last(run: &Run, observation: &Observation, dir: &Path, refreshed: bool) -> Progress {
@@ -38,14 +42,11 @@ pub fn last(run: &Run, observation: &Observation, dir: &Path, refreshed: bool) -
     } else {
         stream(&dir.join(run.launch_events_name()), executor).unwrap_or(("no_progress_observed", None))
     };
-    let (updated_at, age_seconds) = modified
-        .filter(|time| *time >= SystemTime::UNIX_EPOCH)
-        .and_then(|time| {
-            let age = SystemTime::now().duration_since(time).ok()?;
-            Some((store::timestamp_at(time), age.as_secs()))
-        })
-        .map_or((None, None), |(stamp, age)| (Some(stamp), Some(age)));
-    Progress { attempt, kind, updated_at, age_seconds, cause: observation.cause() }
+    let updated = modified.filter(|time| *time >= SystemTime::UNIX_EPOCH).and_then(|time| {
+        let age = SystemTime::now().duration_since(time).ok()?;
+        Some(Updated { updated_at: store::timestamp_at(time), age_seconds: age.as_secs() })
+    });
+    Progress { attempt, kind, updated, cause: observation.cause() }
 }
 
 pub fn codex_turn_completed(path: &Path) -> bool {
@@ -121,4 +122,34 @@ fn stream(path: &Path, executor: Executor) -> Option<(&'static str, Option<Syste
         .last()
         .unwrap_or("event_stream_updated");
     Some((kind, events.modified))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serializes_timestamp_and_age_together_or_not_at_all() {
+        let attempt = NonZeroU32::new(2).unwrap();
+        let with = Progress {
+            attempt,
+            kind: "turn_started",
+            updated: Some(Updated { updated_at: "2026-01-02T03:04:05Z".into(), age_seconds: 7 }),
+            cause: Some(UnknownCause::Unconfirmed),
+        };
+        let without = Progress { attempt, kind: "no_progress_observed", updated: None, cause: None };
+        assert_eq!(
+            serde_json::to_string(&with).unwrap(),
+            r#"{"attempt":2,"kind":"turn_started","updated_at":"2026-01-02T03:04:05Z","age_seconds":7,"cause":"unconfirmed"}"#
+        );
+        assert_eq!(serde_json::to_string(&without).unwrap(), r#"{"attempt":2,"kind":"no_progress_observed"}"#);
+        assert_eq!(
+            serde_json::to_value(&without).unwrap(),
+            serde_json::json!({"attempt":2,"kind":"no_progress_observed"})
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(&with).unwrap(),
+            "{\n  \"attempt\": 2,\n  \"kind\": \"turn_started\",\n  \"updated_at\": \"2026-01-02T03:04:05Z\",\n  \"age_seconds\": 7,\n  \"cause\": \"unconfirmed\"\n}"
+        );
+    }
 }

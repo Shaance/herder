@@ -192,8 +192,8 @@ fn human(output: &Output) {
                 if let Some(progress) = &run.progress {
                     let label = progress.kind.replace('_', " ");
                     eprint!("{} attempt {}: {label}", run.id.escape_debug(), progress.attempt);
-                    if let (Some(at), Some(age)) = (&progress.updated_at, progress.age_seconds) {
-                        eprint!(" (evidence updated {at}, {age}s ago)");
+                    if let Some(updated) = &progress.updated {
+                        eprint!(" (evidence updated {}, {}s ago)", updated.updated_at, updated.age_seconds);
                     }
                     if let Some(cause) = progress.cause {
                         eprint!(" ({})", cause.as_str());

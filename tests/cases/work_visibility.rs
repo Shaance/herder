@@ -225,7 +225,8 @@ fn work_distinguishes_current_unconfirmed_and_previous_attempt_activity() {
     assert_eq!(run["previous_step"]["freshness"], "historical");
     assert_eq!(run["progress"]["attempt"], 2);
     assert_eq!(run["progress"]["kind"], "no_progress_observed");
-    assert!(run["progress"]["age_seconds"].is_null());
+    assert!(run["progress"].get("age_seconds").is_none(), "{run}");
+    assert!(run["progress"].get("updated_at").is_none(), "{run}");
 
     fs::write(run_dir.join("run.pid"), "43211").unwrap();
     fs::write(f.skills.join("status"), "state=alive pid=43211\nverdict: RUNNING\n").unwrap();
