@@ -73,42 +73,45 @@ impl Companion {
                 "scope": null, "host_check": null, "verdict": null,
             }));
         }
-        let data: Verification = reply.decode()?;
-        ensure!(data.run_id == id, CLI_PROTOCOL_ERROR);
-        let message = match data.outcome {
-            VerificationOutcome::Pending => {
-                Some("Verification is pending. Check the run's status before trying again".into())
-            }
-            VerificationOutcome::Superseded => {
-                let reason = data.message.as_deref().unwrap_or("the attempt changed during verification");
-                let mut reason = reason.chars();
-                let first = reason.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-                Some(format!("{first}{}. Check status before verifying again", reason.as_str()))
-            }
-            VerificationOutcome::Unverified => {
-                Some("This run has no accepted completion evidence to verify. Inspect status and report".into())
-            }
-            VerificationOutcome::Verified if matches!(data.verdict, Some(Verdict::Fail)) => {
-                let reason = match data.host_check.as_ref().map(|check| check.exit_code) {
-                    None => "The initial Git path audit failed, so Herder skipped the host check".into(),
-                    Some(Some(0)) => "The Git path audit failed after the host check passed".into(),
-                    Some(Some(code)) => format!("The host check exited with status {code}"),
-                    Some(None) => "The host check did not return an exit status".into(),
-                };
-                Some(format!(
-                    "{reason}. For details, run `herder status {id} --json` locally using the Herder executable shown by checkout and the same Herder state directory"
-                ))
-            }
-            VerificationOutcome::Verified => None,
-        };
+        let Verification { run_id, attempt, state, outcome } = reply.decode()?;
+        ensure!(run_id == id, CLI_PROTOCOL_ERROR);
         let mut result = json!({
-            "outcome": data.outcome, "run_id": data.run_id, "attempt": data.attempt, "state": data.state,
-            "message": message, "scope": data.scope.map(Check::projection), "host_check": data.host_check.map(Check::projection),
-            "verdict": data.verdict,
+            "run_id": run_id, "attempt": attempt, "state": state, "scope": null, "host_check": null, "verdict": null,
         });
-        if let Some(verified_at) = data.verified_at {
-            result["verified_at"] = json!(verified_at);
-        }
+        let (outcome, message) = match outcome {
+            VerificationOutcome::Pending => {
+                ("pending", Some("Verification is pending. Check the run's status before trying again".into()))
+            }
+            VerificationOutcome::Superseded { message } => {
+                let mut reason = message.chars();
+                let first = reason.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+                ("superseded", Some(format!("{first}{}. Check status before verifying again", reason.as_str())))
+            }
+            VerificationOutcome::Unverified => (
+                "unverified",
+                Some("This run has no accepted completion evidence to verify. Inspect status and report".into()),
+            ),
+            VerificationOutcome::Verified { scope, host_check, verdict, verified_at } => {
+                let message = matches!(verdict, Verdict::Fail).then(|| {
+                    let reason = match host_check.as_ref().map(|check| check.exit_code) {
+                        None => "The initial Git path audit failed, so Herder skipped the host check".into(),
+                        Some(Some(0)) => "The Git path audit failed after the host check passed".into(),
+                        Some(Some(code)) => format!("The host check exited with status {code}"),
+                        Some(None) => "The host check did not return an exit status".into(),
+                    };
+                    format!(
+                        "{reason}. For details, run `herder status {id} --json` locally using the Herder executable shown by checkout and the same Herder state directory"
+                    )
+                });
+                result["scope"] = scope.projection();
+                result["host_check"] = json!(host_check.map(Check::projection));
+                result["verdict"] = json!(verdict);
+                result["verified_at"] = json!(verified_at);
+                ("verified", message)
+            }
+        };
+        result["outcome"] = json!(outcome);
+        result["message"] = json!(message);
         Ok(result)
     }
 }
@@ -141,24 +144,20 @@ fn implementation_brief(args: &ImplementArgs) -> String {
 
 #[derive(Deserialize)]
 struct Verification {
-    outcome: VerificationOutcome,
     run_id: String,
     attempt: NonZeroU32,
     state: WorkerState,
-    message: Option<String>,
-    scope: Option<Check>,
-    host_check: Option<Check>,
-    verdict: Option<Verdict>,
-    verified_at: Option<String>,
+    #[serde(flatten)]
+    outcome: VerificationOutcome,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
 enum VerificationOutcome {
     Pending,
-    Superseded,
+    Superseded { message: String },
     Unverified,
-    Verified,
+    Verified { scope: Check, host_check: Option<Check>, verdict: Verdict, verified_at: String },
 }
 
 #[derive(Deserialize, Serialize)]
