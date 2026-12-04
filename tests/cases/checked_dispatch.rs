@@ -17,10 +17,13 @@ fn completed_codex(f: &Fixture) {
 fn checked_dispatch_requires_a_checkout_change_with_allowed_paths() {
     let write_file = "mkdir src\nprintf 'checkout change' > src/local.txt\n";
     let commit_file = "git add src/local.txt\ngit -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false commit -qm change\n";
-    for (case, script, exit_code, verdict, status) in [
-        ("unchanged", String::new(), 1, "fail", ""),
-        ("untracked", write_file.to_owned(), 0, "pass", "?? src/"),
-        ("committed", format!("{write_file}{commit_file}"), 0, "pass", ""),
+    let implement = ["--path", "src/", "--check", "true"];
+    let review = ["--mode", "review", "--check", "true"];
+    for (case, args, script, exit_code, verdict, status) in [
+        ("unchanged", implement, String::new(), 1, "fail", ""),
+        ("untracked", implement, write_file.to_owned(), 0, "pass", "?? src/"),
+        ("committed", implement, format!("{write_file}{commit_file}"), 0, "pass", ""),
+        ("read-only review", review, String::new(), 0, "pass", ""),
     ] {
         let f = Fixture::new();
         completed_codex(&f);
@@ -28,7 +31,7 @@ fn checked_dispatch_requires_a_checkout_change_with_allowed_paths() {
         let body = fs::read_to_string(&launcher).unwrap();
         fs::write(launcher, format!("{body}{script}")).unwrap();
         f.status("exited", "COMPLETED");
-        let result = f.dispatch("codex", &["--path", "src/", "--check", "true"], exit_code);
+        let result = f.dispatch("codex", &args, exit_code);
         let data = &result["data"];
         let verification = &data["verification"];
         assert_eq!(verification["scope"]["exit_code"], exit_code, "{case}");
