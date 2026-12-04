@@ -19,6 +19,8 @@ use std::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+pub(crate) mod receipt;
+
 // Job control is profile-wide. The recorded checkout can be gone while a worker still lives.
 const JOB_CONTROL_DIR: &str = "/";
 
@@ -70,7 +72,14 @@ pub fn after_report(dir: &Path, attempt: NonZeroU32, inode: u64, session: &str, 
                     match candidate.listed_worker(&live, Some(deadline)) {
                         Ok(ListedWorker::Gone) => return Ok(()),
                         Ok(ListedWorker::Idle) => {
-                            if candidate.release(&store, &id, &live, None, || Ok(true))? {
+                            if candidate.release(
+                                &store,
+                                &id,
+                                &live,
+                                (None, receipt::Source::AfterReport),
+                                || Ok(true),
+                                receipt::Observation::publish,
+                            )? {
                                 return Ok(());
                             }
                         }
@@ -200,11 +209,13 @@ impl<'a> Candidate<'a> {
         store: &Store,
         id: &RunId,
         live: &Live,
-        cutoff: Option<u128>,
+        policy: (Option<u128>, receipt::Source),
         allowed: impl FnOnce() -> Result<bool>,
+        record: impl FnOnce(receipt::Observation),
     ) -> Result<bool> {
         let dir = store.dir(id);
-        let Some(_lifecycle) = try_lock_lifecycle(&dir)? else { return Ok(false) };
+        let Some(lifecycle) = try_lock_lifecycle(&dir)? else { return Ok(false) };
+        let (cutoff, source) = policy;
         let run = store.load(id)?;
         let Some(current) = Candidate::new(&run, &dir) else { return Ok(false) };
         if current.run.attempt != self.run.attempt
@@ -225,9 +236,28 @@ impl<'a> Candidate<'a> {
             return Ok(false);
         }
         // An ambiguous failure here may already have sent stop. Do not retry it.
-        process::query(command(self.profile).current_dir(JOB_CONTROL_DIR).args(["stop", self.id]), None)?;
-        super::wait_for_exit(self.id, live.pid)?;
-        Ok(true)
+        let (result, outcome) = receipt::observe(
+            || {
+                process::query(command(self.profile).current_dir(JOB_CONTROL_DIR).args(["stop", self.id]), None)
+                    .map(drop)
+            },
+            || super::wait_for_exit(self.id, live.pid),
+        );
+        drop(lifecycle);
+        if self.id.len() <= receipt::MAX_NATIVE_ID_BYTES {
+            record(receipt::Observation::new(
+                receipt::Request {
+                    dir,
+                    run_id: run.id,
+                    attempt: run.attempt,
+                    source,
+                    native_id: self.id.to_owned(),
+                    pid: live.pid,
+                },
+                outcome,
+            ));
+        }
+        result
     }
 }
 
@@ -292,6 +322,8 @@ fn sweep(store: &Store, now: SystemTime, mut pressured: impl FnMut() -> Result<b
     };
     let mut released = 0;
     let mut failures = vec![];
+    let mut observations = Vec::new();
+    const MAX_RECEIPTS_PER_SWEEP: usize = 32;
     let mut pressure_active = true;
     for id in store.runs()?.into_iter().flatten() {
         let dir = store.dir(&id);
@@ -302,10 +334,21 @@ fn sweep(store: &Store, now: SystemTime, mut pressured: impl FnMut() -> Result<b
             if !matches!(candidate.listed_worker(&live, None)?, ListedWorker::Idle) {
                 return Ok(false);
             }
-            candidate.release(store, &id, &live, Some(cutoff), || {
-                pressure_active = pressured()?;
-                Ok(pressure_active)
-            })
+            candidate.release(
+                store,
+                &id,
+                &live,
+                (Some(cutoff), receipt::Source::PressureSweep),
+                || {
+                    pressure_active = pressured()?;
+                    Ok(pressure_active)
+                },
+                |observation| {
+                    if observations.len() < MAX_RECEIPTS_PER_SWEEP {
+                        observations.push(observation);
+                    }
+                },
+            )
         })();
         match result {
             Ok(true) => released += 1,
@@ -315,6 +358,9 @@ fn sweep(store: &Store, now: SystemTime, mut pressured: impl FnMut() -> Result<b
         if !pressure_active {
             break;
         }
+    }
+    for observation in observations {
+        observation.publish();
     }
     if !failures.is_empty() {
         bail!("Released {released} Claude workers. Sweep could not finish some checks:\n{}", failures.join("\n"));
