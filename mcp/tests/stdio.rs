@@ -880,6 +880,54 @@ async fn malformed_observation_reports_a_protocol_error_not_an_older_cli() {
 }
 
 #[tokio::test]
+async fn incomplete_verification_reports_a_protocol_error_not_a_pass() {
+    let mut f = Fixture::new();
+    f.herder = f.repo.with_file_name("verify-herder");
+    fs::write(
+        &f.herder,
+        "#!/bin/sh\ncase \"$2\" in\n  verify) cat \"$HERDER_STATE_DIR/verify.json\" ;;\n  *) exit 2 ;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&f.herder, fs::Permissions::from_mode(0o755)).unwrap();
+    let check = f.repo.with_file_name("host-check");
+    fs::write(&check, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&check, fs::Permissions::from_mode(0o755)).unwrap();
+    let id = "verify-run";
+    let passing = json!({
+        "outcome": "verified", "run_id": id, "attempt": 1, "state": "finished", "message": null,
+        "scope": {"exit_code": 0}, "host_check": {"exit_code": 0}, "verdict": "pass", "verified_at": "2026-01-01T00:00:00Z",
+    });
+    let mut missing_verdict = passing.clone();
+    missing_verdict.as_object_mut().unwrap().remove("verdict");
+    let superseded_without_message = json!({
+        "outcome": "superseded", "run_id": id, "attempt": 1, "state": "finished",
+        "scope": null, "host_check": null, "verdict": null, "verified_at": null,
+    });
+    let (client, _) = f
+        .connect_with(&f.repo, "success", &["--write-check".as_ref(), check.as_os_str(), "--write-path=src".as_ref()])
+        .await;
+    let write_reply = |data: &Value| {
+        fs::write(f.state.join("verify.json"), json!({"ok": true, "data": data, "error": null}).to_string()).unwrap();
+    };
+    write_reply(&passing);
+    let control = response(&client, "verify", json!({"run_id": id})).await;
+    assert_eq!((&control["outcome"], &control["verdict"]), (&json!("verified"), &json!("pass")), "{control}");
+    for data in [missing_verdict, superseded_without_message] {
+        write_reply(&data);
+        let result = call(&client, "verify", json!({"run_id": id})).await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            result.structured_content.unwrap(),
+            json!({
+                "outcome": "herder_unavailable",
+                "error": "Herder returned an invalid JSON response. Check that Herder and herder-mcp are compatible",
+            })
+        );
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn dispatch_returns_rejection_or_recorded_failure_and_partial_report() {
     let f = Fixture::new();
     let (client, _) = f.connect(&f.repo, "fail").await;

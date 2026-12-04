@@ -4,6 +4,8 @@ All notable changes to herder are listed here. herder follows [Semantic Versioni
 
 ## Unreleased
 
+- The MCP `verify` tool reports a protocol error instead of a pass when the CLI's verified reply lacks a verdict.
+
 ## 0.11.0 (2026-12-04)
 
 - Verification fails when a work order has authorized paths and there is no checkout change since dispatch, even if the configured checks would pass.
