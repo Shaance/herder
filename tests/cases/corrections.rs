@@ -214,6 +214,7 @@ fn scope_excludes_only_unchanged_dispatch_dirty_contents() {
     assert_eq!(snapshot.as_object().unwrap().len(), 4);
     assert_eq!(snapshot["deleted"], Value::Null);
     f.status("exited", "COMPLETED");
+    f.write_repo("src/worker.rs", "worker edit");
     let result = f.call(&["verify", &id, "--path", "src/"], 0);
     let scope = result["data"]["run"]["verifications"][0]["checks"][0]["output"].as_str().unwrap();
     assert!(
@@ -256,6 +257,7 @@ fn verify_refuses_live_workers_without_recording_checks() {
         assert_eq!(f.record(&id)["verifications"], json!([]));
         assert!(!f.repo.join("ran-check").exists());
     }
+    f.write_repo("src/worker.rs", "worker edit");
     for (state, expected) in [("done", "finished"), ("failed", "failed"), ("stopped", "stopped")] {
         f.agents("idle", state, "native-session");
         assert_eq!(f.call(&["verify", &id], 0)["data"]["observation"]["state"], expected);

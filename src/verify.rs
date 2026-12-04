@@ -167,6 +167,10 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
             "{} changed outside allowed paths ({allowed}) since {short_baseline}.\n{details}",
             violations.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ")
         );
+        anyhow::ensure!(
+            paths.is_empty() || files.len() > pre_existing.len(),
+            "no new changes under allowed paths ({allowed}) since {short_baseline}.\n{details}"
+        );
         Ok(format!("Allowed paths: {allowed}. Baseline: {short_baseline}.\n{details}"))
     })();
     let (exit_code, output) = match scope {

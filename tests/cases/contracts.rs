@@ -101,6 +101,7 @@ echo '{"type":"turn.completed"}'"#,
     assert_eq!(code, 0, "{report}");
     assert_eq!(report["data"]["observation"]["state"], "finished", "{report}");
     assert!(report["data"]["report"]["content"].as_str().unwrap().contains("stub report"));
+    f.write_repo("worker.txt", "worker edit");
     let (code, verified) = call(&["verify", id]);
     assert_eq!(code, 0, "{verified}");
     let check = &verified["data"]["run"]["verifications"][0]["checks"][1];
@@ -1134,6 +1135,7 @@ cat "$HERDER_STATE_DIR/../agy-events.jsonl""#,
         let result: Value = serde_json::from_str(AGY_SUCCESS.lines().last().unwrap()).unwrap();
         assert_eq!(call(&["report", id], 0)["data"]["report"]["content"], result["result"]["response"]);
         if mode == "direct" {
+            f.write_repo("src/worker.rs", "worker edit");
             call(&["verify", id, "--path", "src/"], 0);
         }
     }

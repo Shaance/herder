@@ -69,7 +69,9 @@ Use the checkout-bound `work_status` MCP tool or `herder work show GOAL --repo P
    ```
 
    Exit 0 and `data.verification.verdict == "pass"` confirm verification for the
-   dispatched attempt. Use ordinary dispatch, wait and explicit verify on older installs.
+   dispatched attempt. With `--path`, a pass requires a new Git-visible change
+   within the authorized paths. Use checked dispatch without `--path` to verify
+   read-only reviews. Use ordinary dispatch, wait and explicit verify on older installs.
 
    Vibe/Codex resume replays the recorded model and extra arguments after `--`.
    Codex also replays the requested effort.
@@ -88,9 +90,9 @@ Use the checkout-bound `work_status` MCP tool or `herder work show GOAL --repo P
    lists every run and report path. Current versions add safe last-evidence
    diagnostics at timeout. Example: `herder wait run-id --timeout 60`.
    When Rex is available, `--pane` opens a pane. A Claude pane can lose its live worker when Herder releases it. Run `claude attach <native-id>` again to reopen that session, or use `herder resume` to send the next work order. Vibe/Codex panes use `herder wait` and close on exit. Read `herder report`.
-5. Inspect the actual changes and the attempt's recorded verdict. If checked
-   dispatch was unavailable, or the run resumed, run `herder verify` with scope
-   paths and coordinator-chosen checks for the current attempt.
+5. Inspect the actual changes and the attempt's recorded verdict. For implementation,
+   if checked dispatch was unavailable or the run resumed, run `herder verify` with
+   scope paths and coordinator-chosen checks for the current attempt.
    After rebasing, use `herder verify <run> --baseline <new-upstream-rev>` to replace
    the recorded scope baseline. Invalid commit revisions leave the run unchanged.
    A protected `--accept-with` run keeps its original baseline.
