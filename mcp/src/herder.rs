@@ -107,12 +107,12 @@ struct Run {
     attempt: NonZeroU32,
 }
 
+// The CLI reply decodes with `Option` so an older CLI gets a version diagnostic after the reply otherwise validates.
 #[derive(Deserialize)]
-struct ObservedRun {
+struct ObservedRun<Attempt = NonZeroU32> {
     run: Run,
     observation: Observation,
-    // Optional only so an older CLI gets a version diagnostic after the reply otherwise validates.
-    observed_attempt: Option<NonZeroU32>,
+    observed_attempt: Attempt,
     report: Option<Report>,
 }
 
@@ -291,10 +291,8 @@ impl Companion {
             "outcome": outcome, "message": message, "run_id": entry.run.id,
             "attempt": entry.run.attempt, "observation": entry.observation, "report": content,
         });
-        if let Some(observed) = entry.observed_attempt
-            && observed != entry.run.attempt
-        {
-            result["observed_attempt"] = json!(observed);
+        if entry.observed_attempt != entry.run.attempt {
+            result["observed_attempt"] = json!(entry.observed_attempt);
         }
         Ok(result)
     }
@@ -302,12 +300,12 @@ impl Companion {
     fn read_run(&self, action: &str, id: &str) -> Result<ObservedRun> {
         let reply = self.observe_exact_run(action, id, &[])?;
         let ok = reply.ok;
-        let entry: ObservedRun = reply.decode()?;
-        ensure!(entry.run.id == id && entry.run.repo == self.repo, CLI_PROTOCOL_ERROR);
-        ensure!(entry.observed_attempt.is_some(), CLI_OBSERVED_ATTEMPT_MISSING);
-        let missing_report = matches!(entry.report, Some(Report::Missing { .. }));
+        let ObservedRun::<Option<_>> { run, observation, observed_attempt, report } = reply.decode()?;
+        ensure!(run.id == id && run.repo == self.repo, CLI_PROTOCOL_ERROR);
+        let observed_attempt = observed_attempt.context(CLI_OBSERVED_ATTEMPT_MISSING)?;
+        let missing_report = matches!(report, Some(Report::Missing { .. }));
         ensure!(ok || (action == "report" && missing_report), CLI_PROTOCOL_ERROR);
-        Ok(entry)
+        Ok(ObservedRun { run, observation, observed_attempt, report })
     }
 
     fn observe_exact_run(&self, action: &str, id: &str, flags: &[&OsStr]) -> Result<Envelope> {
@@ -339,7 +337,7 @@ impl Companion {
             match entry {
                 ListEntry::Readable { run, observation, observed_attempt } => {
                     ensure!(run.run.repo == self.repo, CLI_PROTOCOL_ERROR);
-                    ensure!(observed_attempt.is_some(), CLI_OBSERVED_ATTEMPT_MISSING);
+                    let observed_attempt = observed_attempt.context(CLI_OBSERVED_ATTEMPT_MISSING)?;
                     if run.name == name {
                         lookup.matches.push(ObservedRun { run: run.run, observation, observed_attempt, report: None });
                     }
