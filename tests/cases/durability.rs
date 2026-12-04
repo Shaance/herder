@@ -335,6 +335,7 @@ fn a3_verify_reloads_after_concurrent_resume_without_lost_updates() {
     let f = Fixture::new();
     let id = f.launch("codex");
     f.status("exited", "COMPLETED");
+    f.write_repo("src/worker.rs", "worker edit");
     let mut verify = f
         .cmd()
         .args([

@@ -86,6 +86,37 @@ fn external_check(f: &Fixture) -> PathBuf {
 }
 
 #[test]
+fn protected_verification_without_changes_skips_host_check_and_releases_writer() {
+    let f = Fixture::new();
+    let check = external_check(&f);
+    let check_path = check.to_str().unwrap();
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let dispatch = |key| {
+        f.dispatch(
+            "codex",
+            &["--request-id", key, "--accept-with", check_path, "--expected-head", &head, "--path", "src"],
+            0,
+        )
+    };
+    let first = dispatch("first");
+    let id = first["data"]["run_id"].as_str().unwrap();
+    f.status("exited", "COMPLETED");
+    fs::write(f.dir(id).join("events.jsonl"), "{\"type\":\"turn.completed\"}\n").unwrap();
+
+    let result = f.call(&["verify", "--repo", ".", "--accept-with", check_path, "--path", "src", "--", id], 1);
+    let receipt = &result["data"];
+    assert_eq!(receipt["verdict"], "fail");
+    assert_eq!(receipt["scope"]["exit_code"], 1);
+    assert!(receipt["scope"]["output"].as_str().unwrap().starts_with("no new changes"));
+    assert_eq!(receipt["host_check"], Value::Null);
+    assert!(!f.state.join("host-check-ran").exists());
+    assert_eq!(f.record(id)["protected_verification"]["verdict"], "fail");
+    let next = dispatch("second");
+    assert_eq!(next["data"]["run"]["launch"]["state"], "launched");
+    assert_ne!(next["data"]["run_id"], id);
+}
+
+#[test]
 fn protected_verification_replays_immutable_receipt_and_remains_separate_from_generic_history() {
     let f = Fixture::new();
     let check = external_check(&f);
@@ -253,6 +284,7 @@ fn protected_owner_fences_new_work_and_checker_changes_are_in_the_saved_verdict(
     let awaiting_verify = dispatch("second", 1);
     assert_eq!(awaiting_verify["run_id"], first);
     assert!(awaiting_verify["message"].as_str().unwrap().contains("verify the finished"));
+    f.write_repo("src/worker.rs", "worker edit");
     f.call(&["verify", first, "--check", "true"], 0);
     let status = || {
         let output = f.cmd().args(["status", first]).output().unwrap();
@@ -281,6 +313,7 @@ fn protected_owner_fences_new_work_and_checker_changes_are_in_the_saved_verdict(
             .contains("private-host-output")
     );
     fs::remove_file(f.repo.join("outside.txt")).unwrap();
+    fs::remove_file(f.repo.join("src/worker.rs")).unwrap();
     let second = dispatch("second", 0);
     let second = second["run_id"].as_str().unwrap();
     assert_ne!(first, second);

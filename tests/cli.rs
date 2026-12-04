@@ -257,6 +257,11 @@ echo "RUN_DIR=$1 PID=$pid {key}=native-1""#
     fn write(&self, name: &str, body: &str) {
         fs::write(self.root.join(name), body).unwrap();
     }
+    fn write_repo(&self, name: &str, body: &str) {
+        let path = self.repo.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
     fn agents(&self, status: &str, state: &str, session: &str) {
         fs::write(
             self.skills.join("agents.json"),
@@ -671,6 +676,7 @@ fn claude_resume_stops_idle_and_wakes_same_identity() {
     assert_eq!(f.call(&["report", id], 0)["data"]["report"]["content"], "attempt 2\n");
     assert_eq!(f.call(&["status", id], 0)["data"]["observation"]["state"], "finished");
     f.call(&["wait", id, "--timeout", "1"], 0);
+    f.write_repo("src/worker.rs", "worker edit");
     f.call(&["verify", id, "--path", "src/"], 0);
     f.call(&["resume", id, "--brief", brief.to_str().unwrap(), "--request-id", "delta"], 0);
     assert_eq!(f.record(id)["attempt"], 2);
@@ -1251,6 +1257,7 @@ fn verification_records_scope_and_each_check_without_changing_lifecycle() {
         let f = Fixture::new();
         let dispatch = f.dispatch("vibe", &["--path", "src/"], 0);
         let id = dispatch["data"]["run_id"].as_str().unwrap();
+        f.write_repo("src/worker.rs", "worker edit");
         if mode == "scope-fail" {
             fs::write(f.skills.join(mode), "").unwrap();
         }
@@ -1278,6 +1285,7 @@ fn verification_records_scope_and_each_check_without_changing_lifecycle() {
     let id = f.launch("codex");
     f.status("exited", "COMPLETED");
     f.call(&["verify", &id], 2);
+    f.write_repo("tests/worker.rs", "worker edit");
     f.call(&["verify", &id, "--path", "tests/"], 0);
 }
 
@@ -1959,6 +1967,7 @@ fn human_lists_and_status_show_run_facts() {
         }
         if executor != "claude" {
             f.status("exited", "COMPLETED");
+            f.write_repo("src/worker.rs", "worker edit");
             f.call(&["verify", &id, "--path", "src/"], 0);
             f.status("exited", "COMPLETED");
             let out = f.cmd().args(["resume", &id, "--brief"]).arg(f.root.join("brief.md")).output().unwrap();
@@ -1987,6 +1996,7 @@ fn human_actions_and_multiline_evidence() {
         format!("{id}\tworker\\nname\tpolish\tcodex\trunning\t1\t-\t-\ncodex: 1 runs (running 1)\n")
     );
     f.status("exited", "COMPLETED");
+    f.write_repo("src/worker.rs", "worker edit");
     let check = "echo first; echo second; exit 1";
     for (args, code, expected) in [
         (vec!["verify", &id], 2, "verify requires --path when none were recorded at dispatch\n".to_owned()),
@@ -2083,6 +2093,7 @@ fn terminal_lists_and_verification_honor_no_color() {
     assert!(broken.contains("run.json") && broken.ends_with("  -"), "{uncolored:?}");
     assert!(run(&["ls"], Some("")).1.contains("\x1b[32mfinished\x1b[0m"));
 
+    f.write_repo("src/worker.rs", "worker edit");
     let (code, colored) = run(&["verify", &id, "--check", "echo problem; exit 7"], None);
     assert_eq!(code, Some(1));
     assert!(colored.contains("\x1b[31mFAIL\x1b[0m  terminal  attempt 1"), "{colored:?}");

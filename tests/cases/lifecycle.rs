@@ -29,6 +29,7 @@ fn a5_current_attempt_does_not_inherit_previous_verdict() {
     let f = Fixture::new();
     let id = f.launch("codex");
     f.status("exited", "COMPLETED");
+    f.write_repo("src/worker.rs", "worker edit");
     f.call(&["verify", &id, "--path", "src/"], 0);
     f.status("exited", "COMPLETED");
     f.call(&["resume", &id, "--brief", f.root.join("brief.md").to_str().unwrap()], 0);
@@ -206,6 +207,7 @@ printf '%s\n' "$2""#,
     wait_for(&f.state.join("exit-checked"));
     let before_resume = f.record(id)["launch"]["native"].clone();
     let wait = f.cmd().args(["wait", id, "--timeout", "1"]).output().unwrap();
+    f.write_repo("src/worker.rs", "worker edit");
     let verify = f.cmd().args(["verify", id, "--path", "src/", "--check", "true"]).output().unwrap();
     let status = f.call(&["status", id], 0);
     let reported = f.call(&["report", id], 0);

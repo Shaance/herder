@@ -4,6 +4,8 @@ All notable changes to herder are listed here. herder follows [Semantic Versioni
 
 ## Unreleased
 
+- Verification fails when a work order has authorized paths and there is no checkout change since dispatch, even if the configured checks would pass.
+
 ## 0.10.0 (2026-12-02)
 
 - Antigravity workers use the credentials configured in Antigravity, including a saved Google sign-in. Run `agy` interactively once to sign in before dispatching headless workers.

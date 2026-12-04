@@ -255,6 +255,7 @@ fn verify_reuses_latest_checks_from_the_run_or_same_goal_and_repo() {
     let unrelated = launch("unrelated");
     let foreign = launch("shared");
     f.status("exited", "COMPLETED");
+    f.write_repo("src/worker.rs", "worker edit");
     let scope_only = f.call(&["verify", &target], 0);
     let scope_only = &scope_only["data"]["run"]["verifications"][0];
     assert_eq!(scope_only["checks"].as_array().unwrap().len(), 2);
@@ -289,6 +290,7 @@ fn verify_reuses_latest_checks_from_the_run_or_same_goal_and_repo() {
     let recorded = &recorded["data"]["run"]["verifications"][0]["checks"];
     assert_eq!(checks, recorded);
     let peer = launch("shared");
+    f.write_repo("src/worker.rs", "peer edit");
     let out = f.cmd().args(["verify", &peer]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8(out.stdout).unwrap().lines().any(|line| line == format!("checks: reused from {target}")));
@@ -326,6 +328,7 @@ fn verify_reuses_user_collector_from_same_run() {
     f.executable(&f.bin.join("collect_evidence.sh"), r#"echo ran >> "$HERDER_STATE_DIR/check-marker""#);
     let id = f.launch("codex");
     f.status("exited", "COMPLETED");
+    f.write_repo("src/worker.rs", "worker edit");
     f.call(&["verify", &id, "--path", "src/", "--check", "printf older"], 0);
     f.call(&["verify", &id, "--path", "src/", "--check", "collect_evidence.sh"], 0);
     let reused = f.call(&["verify", &id, "--path", "src/"], 0);
@@ -347,6 +350,7 @@ fn verify_reuses_user_collector_from_same_goal() {
     let source = launch();
     let target = launch();
     f.status("exited", "COMPLETED");
+    f.write_repo("src/worker.rs", "worker edit");
     f.call(
         &[
             "verify",
@@ -479,6 +483,7 @@ fn names_resolve_once_for_run_commands_and_ids_take_precedence() {
     fs::write(f.dir(id).join("final.md"), "review").unwrap();
     assert_eq!(f.call(&["report", "review worker"], 0)["data"]["report"]["content"], "review");
     f.status("exited", "COMPLETED");
+    f.write_repo("src/worker.rs", "worker edit");
     f.call(&["verify", "review worker", "--path", "src/"], 0);
     f.status("alive", "RUNNING");
     fs::write(f.skills.join("ps"), format!("codex -o {}\n", f.dir(id).join("final.md").display())).unwrap();
@@ -520,6 +525,72 @@ fn names_resolve_once_for_run_commands_and_ids_take_precedence() {
 }
 
 #[test]
+fn verify_requires_new_changes_beyond_dispatch_dirty_paths() {
+    let f = Fixture::new();
+    fs::create_dir(f.repo.join("src")).unwrap();
+    fs::write(f.repo.join("src/local.txt"), "user edit").unwrap();
+    fs::write(f.repo.join("outside.txt"), "other user edit").unwrap();
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+    let args = ["verify", &id, "--path", "src/"];
+    let failed = f.call(&args, 1);
+    let verification = &failed["data"]["run"]["verifications"][0];
+    assert_eq!(verification["verdict"], "fail");
+    assert_eq!(verification["checks"][0]["exit_code"], 1);
+    let output = verification["checks"][0]["output"].as_str().unwrap();
+    assert!(output.starts_with("no new changes under allowed paths"), "{output}");
+    assert!(output.contains("Pre-existing and unchanged: outside.txt, src/local.txt."), "{output}");
+
+    fs::write(f.repo.join("src/local.txt"), "worker edit").unwrap();
+    let passed = f.call(&args, 0);
+    assert_eq!(passed["data"]["run"]["verifications"][1]["verdict"], "pass");
+}
+
+#[test]
+fn verify_passes_after_committing_unstaged_dispatch_edit() {
+    let f = Fixture::new();
+    let path = "src/local.txt";
+    f.write_repo(path, "original\n");
+    f.git(&["add", path]);
+    f.git(&["commit", "-qm", "track local file"]);
+    f.write_repo(path, "dirty at dispatch\n");
+    assert_eq!(f.git(&["diff", "--name-only"]), path);
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+    f.git(&["add", path]);
+    f.git(&["commit", "-qm", "commit dispatch edit"]);
+    assert_eq!(f.git(&["status", "--short"]), "");
+    f.call(&["verify", &id, "--path", "src/"], 0);
+}
+
+#[test]
+fn verify_passes_after_deleting_untracked_dispatch_file() {
+    let f = Fixture::new();
+    let path = "src/local.txt";
+    f.write_repo(path, "untracked at dispatch\n");
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+    fs::remove_file(f.repo.join(path)).unwrap();
+    assert_eq!(f.git(&["status", "--short"]), "");
+    f.call(&["verify", &id, "--path", "src/"], 0);
+}
+
+#[test]
+fn verify_passes_after_restoring_unstaged_dispatch_edit() {
+    let f = Fixture::new();
+    let path = "src/local.txt";
+    f.write_repo(path, "original\n");
+    f.git(&["add", path]);
+    f.git(&["commit", "-qm", "track local file"]);
+    f.write_repo(path, "dirty at dispatch\n");
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+    f.write_repo(path, "original\n");
+    assert_eq!(f.git(&["status", "--short"]), "");
+    f.call(&["verify", &id, "--path", "src/"], 0);
+}
+
+#[test]
 fn scope_allows_unchanged_dirty_path_with_literal_replacement_character() {
     let f = Fixture::new();
     let name = "local-�.txt";
@@ -533,6 +604,7 @@ fn scope_allows_unchanged_dirty_path_with_literal_replacement_character() {
     let id = dispatch["data"]["run_id"].as_str().unwrap();
 
     f.status("exited", "COMPLETED");
+    f.write_repo("src/worker.rs", "worker edit");
     let result = f.call(&["verify", id], 0);
     let scope = result["data"]["run"]["verifications"][0]["checks"][0]["output"].as_str().unwrap();
     assert!(scope.contains(&format!("Pre-existing and unchanged: {name}.")), "{scope}");
@@ -725,6 +797,7 @@ fn scope_uses_working_copy_only_for_old_dispatch_snapshot() {
     f.git(&["add", "local.txt"]);
     fs::write(&file, "user edit\n").unwrap();
     f.status("exited", "COMPLETED");
+    f.write_repo("src/worker.rs", "worker edit");
     let result = f.call(&["verify", &id, "--path", "src/"], 0);
     let scope = result["data"]["run"]["verifications"][0]["checks"][0]["output"].as_str().unwrap();
     assert!(scope.contains("Pre-existing and unchanged: local.txt."), "{scope}");

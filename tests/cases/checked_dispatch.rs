@@ -14,6 +14,45 @@ fn completed_codex(f: &Fixture) {
 }
 
 #[test]
+fn checked_dispatch_requires_a_checkout_change_with_allowed_paths() {
+    let write_file = "mkdir src\nprintf 'checkout change' > src/local.txt\n";
+    let commit_file = "git add src/local.txt\ngit -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false commit -qm change\n";
+    let implement = ["--path", "src/", "--check", "true"];
+    let review = ["--mode", "review", "--check", "true"];
+    for (case, args, script, exit_code, verdict, status) in [
+        ("unchanged", implement, String::new(), 1, "fail", ""),
+        ("untracked", implement, write_file.to_owned(), 0, "pass", "?? src/"),
+        ("committed", implement, format!("{write_file}{commit_file}"), 0, "pass", ""),
+        ("read-only review", review, String::new(), 0, "pass", ""),
+    ] {
+        let f = Fixture::new();
+        completed_codex(&f);
+        let launcher = stub_body(&f.skills.join("codex-implementer/scripts/launch_classic.sh"));
+        let body = fs::read_to_string(&launcher).unwrap();
+        fs::write(launcher, format!("{body}{script}")).unwrap();
+        f.status("exited", "COMPLETED");
+        let result = f.dispatch("codex", &args, exit_code);
+        let data = &result["data"];
+        let verification = &data["verification"];
+        assert_eq!(verification["scope"]["exit_code"], exit_code, "{case}");
+        assert_eq!(verification["verdict"], verdict, "{case}");
+        assert_eq!(f.record(data["run_id"].as_str().unwrap())["verifications"][0]["verdict"], verdict, "{case}");
+        assert_eq!(f.git(&["status", "--short"]), status, "{case}");
+        if exit_code == 1 {
+            let baseline = f.git(&["rev-parse", "--short=7", "HEAD"]);
+            assert_eq!(
+                verification["scope"]["output"],
+                format!(
+                    "no new changes under allowed paths (src/) since {baseline}.\nChanged files: none.\nPre-existing and unchanged: none."
+                )
+            );
+            assert_eq!(verification["commands"][1]["command"], "true");
+            assert_eq!(verification["commands"][1]["exit_code"], 0);
+        }
+    }
+}
+
+#[test]
 fn finished_dispatch_runs_ordered_checks_in_repo_with_closed_stdin() {
     for executor in ["codex", "vibe", "claude"] {
         let f = Fixture::new();
