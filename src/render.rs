@@ -245,6 +245,12 @@ fn human(output: &Output) {
                     dir.display(),
                     dir.join(run.report_name()).display()
                 );
+                if matches!(run.launch.target().executor(), crate::domain::Executor::Claude) {
+                    println!("automatic release evidence:");
+                    for line in crate::claude::release::receipt::historical_lines(dir, &run.id, run.launch_attempt()) {
+                        println!("  {line}");
+                    }
+                }
                 let latest = run.verifications.iter().rfind(|v| v.attempt == run.attempt);
                 if run.accept_with.is_some() {
                     if let Some(receipt) = &run.protected_verification {

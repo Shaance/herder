@@ -48,12 +48,39 @@ pub fn checked_bytes_until(cmd: &mut Command, deadline: Option<Instant>) -> Resu
     Ok(stdout)
 }
 
+#[derive(Debug)]
+pub struct QueryExit {
+    pub code: Option<i32>,
+    output: String,
+}
+
+impl std::fmt::Display for QueryExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit {:?}: {}", self.code, self.output)
+    }
+}
+
+impl std::error::Error for QueryExit {}
+
+#[derive(Debug)]
+pub struct QueryTimeout(String);
+
+impl std::fmt::Display for QueryTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "executor query timed out: {}", self.0)
+    }
+}
+
+impl std::error::Error for QueryTimeout {}
+
 pub fn query(cmd: &mut Command, deadline: Option<Instant>) -> Result<(String, String)> {
     let limit = Instant::now() + EXECUTOR_QUERY_TIMEOUT;
     let (status, stdout, stderr) = bounded_output(cmd, deadline.map_or(limit, |end| end.min(limit)))?;
-    let status = status.ok_or_else(|| anyhow::anyhow!("executor query timed out: {stdout}{stderr}"))?;
-    ensure!(status.success(), "exit {:?}: {stdout}{stderr}", status.code());
-    Ok((stdout, stderr))
+    match status {
+        Some(status) if status.success() => Ok((stdout, stderr)),
+        Some(status) => Err(QueryExit { code: status.code(), output: stdout + &stderr }.into()),
+        None => Err(QueryTimeout(stdout + &stderr).into()),
+    }
 }
 
 pub fn bounded_output(cmd: &mut Command, deadline: Instant) -> Result<(Option<ExitStatus>, String, String)> {

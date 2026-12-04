@@ -148,6 +148,24 @@ launchctl print "$service/dev.shaance.herder-claude-pressure"
 
 Use `launchctl print "$service/dev.shaance.herder-claude-pressure"` to check the last exit status and read `StandardErrorPath` if the sweep failed. Use `launchctl bootout "$service/dev.shaance.herder-claude-pressure"` to unload the job. The report-triggered release works independently of launchd.
 
+### Automatic release evidence
+
+Run `herder status RUN` and look under **automatic release evidence**.
+For the displayed Claude attempt, it can show whether a report-triggered
+release or a pressure sweep requested a stop, the acknowledgement, and
+whether Herder observed the requested PID absent. A failed request can
+still have been delivered. The receipt cannot identify which worker
+generation stopped or whether a worker is live now. Use the ordinary status
+observation for current evidence. To continue the same run, use
+`herder resume RUN --brief BRIEF`. Resume checks the recorded session and its
+current state independently of this history.
+
+The owner-private receipt keeps up to four entries per attempt, so the
+history is a lower bound. Missing or unreadable history leaves issuance
+and outcome unknown. The history section omits raw worker identifiers
+and provider diagnostics. `herder status RUN --json` keeps its existing
+schema, including `observed_attempt`, without embedding these receipts.
+
 ## Stop
 
 Stop requires a running or blocked worker with a matching recorded identity. Claude uses `claude stop`; Vibe and Codex receive TERM only after the PID's command matches the run. Stop waits briefly for exit. If exit is not confirmed, it reports `stop sent` with exit 0; use status to confirm.

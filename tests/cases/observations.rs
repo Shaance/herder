@@ -31,6 +31,59 @@ fn status_and_listing_identify_the_observed_attempt() {
 }
 
 #[test]
+fn human_claude_status_shows_bounded_release_evidence_for_the_observed_attempt() {
+    let f = Fixture::new();
+    let id = f.launch("claude");
+    let dir = f.dir(&id);
+    let human_status = || {
+        let output = f.cmd().args(["status", &id]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let original_json = f.call(&["status", &id], 0);
+    let entry = json!({
+        "version": 1, "run_id": id, "attempt": 1, "source": "pressure_sweep",
+        "requested_native_id": "receipt-private-worker", "requested_pid": 987654321,
+        "time": {"boot_session_uuid": null, "continuous_ns": null, "unix_ms": 1000},
+        "reply": {"state": "acknowledged"}, "postcondition": "requested_pid_absent_observed"
+    });
+    let receipt = tempfile::NamedTempFile::new_in(&dir).unwrap();
+    serde_json::to_writer(receipt.as_file(), &[&entry; 4]).unwrap();
+    let receipt_path = dir.join("release-receipt-1.json");
+    receipt.persist(&receipt_path).unwrap();
+    let original_receipt = fs::read(&receipt_path).unwrap();
+
+    let status = human_status();
+    assert!(status.lines().any(|line| line == "attempt: 1"), "{status}");
+    assert_eq!(
+        status.lines().filter(|line| *line == "  pressure sweep: acknowledged; requested PID absence observed").count(),
+        4,
+        "{status}"
+    );
+    assert!(status.contains("receipt limit reached; later dispatches may be unrecorded"));
+    assert!(status.contains("historical record; coverage: lower bound"));
+    assert!(status.contains("generation stopped: unknown; current liveness: unknown"));
+    assert!(!status.contains("receipt-private-worker") && !status.contains("987654321"));
+    assert_eq!(f.call(&["status", &id], 0), original_json);
+
+    // A pending resume chooses the new attempt even before run.attempt advances.
+    let mut record = f.record(&id);
+    record["launch"] =
+        json!({"state":"pending_resume", "previous":record["launch"]["native"], "attempt":2, "error":null});
+    fs::write(dir.join("run.json"), record.to_string()).unwrap();
+    let status = human_status();
+    assert!(status.lines().any(|line| line == "attempt: 2"), "{status}");
+    assert!(status.contains("automatic release evidence:"));
+    assert!(status.contains("no historical release evidence; issuance and outcome unknown"));
+    assert!(!status.contains("pressure sweep:") && !status.contains("receipt limit reached"));
+    let json = f.call(&["status", &id], 0);
+    assert_eq!(json["data"]["observed_attempt"], 2);
+    assert_eq!(json["data"]["run"]["attempt"], 1);
+    assert_eq!(fs::read(&receipt_path).unwrap(), original_receipt);
+}
+
+#[test]
 fn scoped_observations_reject_foreign_and_noncanonical_ids_before_probing() {
     let mut f = Fixture::new();
     let checkout = f.repo.clone();
