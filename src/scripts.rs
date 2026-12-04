@@ -313,7 +313,13 @@ pub fn confirm(native: &ScriptNative, dir: &Path) -> Result<()> {
     );
     Ok(())
 }
-fn confirm_stop(native: &ScriptNative, run: &Run, dir: &Path, pid: i32) -> Result<Option<ProcessIdentity>> {
+fn confirm_stop(
+    native: &ScriptNative,
+    suffix: &str,
+    report_name: &str,
+    dir: &Path,
+    pid: i32,
+) -> Result<Option<ProcessIdentity>> {
     confirm(native, dir)?;
     let (code, args) = output(Command::new("ps").env("LC_ALL", "C").env("TZ", "UTC0").args([
         "-p",
@@ -330,9 +336,9 @@ fn confirm_stop(native: &ScriptNative, run: &Run, dir: &Path, pid: i32) -> Resul
         return Ok(None);
     }
     let marker = match native {
-        ScriptNative::Vibe { .. } => dir.join(format!("out{}", run.suffix())),
+        ScriptNative::Vibe { .. } => dir.join(format!("out{suffix}")),
         ScriptNative::Agy { .. } => dir.join("agy.log"),
-        ScriptNative::Codex { .. } => dir.join(run.report_name()),
+        ScriptNative::Codex { .. } => dir.join(report_name),
     };
     ensure!(
         format!("{} ", args.trim()).contains(&format!(" {} ", marker.display())),
@@ -388,55 +394,48 @@ fn signal(name: &str, pids: &[i32], deadline: Option<Instant>) -> Result<()> {
 }
 
 pub fn stop(run: &mut Run, store: &LockedRun) -> Result<bool> {
-    let Launch::Launched { native: Native::Script(native), intent } = &run.launch else {
+    let (suffix, report_name) = (run.suffix(), run.report_name());
+    let Launch::Launched { native: Native::Script(native), intent } = &mut run.launch else {
         anyhow::bail!("no recorded identity")
     };
     let (pid, _) = native.process();
     let pid = i32::try_from(pid.get())?;
-    let prior = match intent {
-        Intent::StopSent { worker: Some(worker), descendants } => Some((worker, descendants)),
-        _ => None,
-    };
-    let confirmed = if prior.is_none() {
-        let Some(worker) = confirm_stop(native, run, &store.dir, pid)? else { return Ok(false) };
-        Some(worker)
-    } else {
-        None
-    };
-    let rows = snapshot(None)?;
-    let worker = rows.iter().find(|row| row.identity.pid == pid);
-    if let Some(confirmed) = &confirmed {
-        let Some(worker) = worker else { return Ok(false) };
-        ensure!(worker.identity == *confirmed, "pid {pid} start time changed; refusing TERM");
-    }
-    let mut worker = worker.filter(|row| prior.is_none_or(|(prior, _)| row.identity == *prior));
-    if let Some(row) = worker {
-        ensure!(row.pgid == pid, "pid {pid} is not its own process group; refusing TERM");
-        if prior.is_some() {
-            if let Some(confirmed) = confirm_stop(native, run, &store.dir, pid)? {
-                ensure!(row.identity == confirmed, "pid {pid} start time changed; refusing TERM");
-            } else {
-                worker = None;
+    let (signal_worker, descendants) = match intent {
+        Intent::StopSent { worker: Some(prior), descendants } => {
+            let rows = snapshot(None)?;
+            let mut worker = rows.iter().find(|row| row.identity.pid == pid).filter(|row| row.identity == *prior);
+            if let Some(row) = worker {
+                ensure!(row.pgid == pid, "pid {pid} is not its own process group; refusing TERM");
+                if let Some(confirmed) = confirm_stop(native, &suffix, &report_name, &store.dir, pid)? {
+                    ensure!(row.identity == confirmed, "pid {pid} start time changed; refusing TERM");
+                } else {
+                    worker = None;
+                }
             }
+            (worker.is_some(), descendants.clone())
         }
-    }
-    let descendants = if let Some((_, descendants)) = prior {
-        descendants.clone()
-    } else {
-        let mut descendants = Vec::new();
-        let mut parents = vec![pid];
-        while let Some(parent) = parents.pop() {
-            for row in rows.iter().filter(|row| row.ppid == parent) {
-                parents.push(row.identity.pid);
-                descendants.push(row.identity.clone());
+        _ => {
+            let Some(confirmed) = confirm_stop(native, &suffix, &report_name, &store.dir, pid)? else {
+                return Ok(false);
+            };
+            let rows = snapshot(None)?;
+            let Some(worker) = rows.iter().find(|row| row.identity.pid == pid) else { return Ok(false) };
+            ensure!(worker.identity == confirmed, "pid {pid} start time changed; refusing TERM");
+            ensure!(worker.pgid == pid, "pid {pid} is not its own process group; refusing TERM");
+            let mut descendants = Vec::new();
+            let mut parents = vec![pid];
+            while let Some(parent) = parents.pop() {
+                for row in rows.iter().filter(|row| row.ppid == parent) {
+                    parents.push(row.identity.pid);
+                    descendants.push(row.identity.clone());
+                }
             }
+            *intent = Intent::StopSent { worker: Some(confirmed), descendants: descendants.clone() };
+            store.save(run)?;
+            (true, descendants)
         }
-        let Launch::Launched { intent, .. } = &mut run.launch else { unreachable!() };
-        *intent = Intent::StopSent { worker: confirmed, descendants: descendants.clone() };
-        store.save(run)?;
-        descendants
     };
-    if worker.is_some() {
+    if signal_worker {
         signal("-TERM", &[-pid], None)?;
     }
     if !descendants.is_empty() {
@@ -447,7 +446,7 @@ pub fn stop(run: &mut Run, store: &LockedRun) -> Result<bool> {
             .collect();
         signal("-TERM", &groups.iter().map(|group| -group).collect::<Vec<_>>(), None)?;
         let individuals: Vec<_> = living(&snapshot(None)?, &descendants)
-            .filter(|row| !groups.contains(&row.pgid) && (worker.is_none() || row.pgid != pid))
+            .filter(|row| !groups.contains(&row.pgid) && (!signal_worker || row.pgid != pid))
             .map(|row| row.identity.pid)
             .collect();
         signal("-TERM", &individuals, None)?;
