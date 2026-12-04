@@ -1,7 +1,7 @@
 use crate::{
     domain::{
-        Executor, Intent, Launch, LaunchPhase, Native, Observation, ProcessIdentity, Run, State, Target, UnknownCause,
-        UnknownError,
+        Executor, Intent, Launch, LaunchPhase, Native, Observation, ProcessIdentity, Run, ScriptNative, State, Target,
+        UnknownCause, UnknownError,
     },
     process::{Script, ScriptSource, on_path, output, query, script, script_from},
     store::LockedRun,
@@ -35,7 +35,7 @@ pub struct ScriptExecutor {
     receipt_key: &'static str,
     launch_separator: Option<&'static str>,
     numbered_status: bool,
-    native: fn(String, NonZeroU32) -> Native,
+    native: fn(String, NonZeroU32) -> ScriptNative,
 }
 impl ScriptExecutor {
     pub const VIBE: Self = Self {
@@ -46,7 +46,7 @@ impl ScriptExecutor {
         receipt_key: "SESSION_ID",
         launch_separator: Some("--"),
         numbered_status: true,
-        native: |session_id, pid| Native::Vibe { session_id, pid },
+        native: |session_id, pid| ScriptNative::Vibe { session_id, pid },
     };
     pub const CODEX: Self = Self {
         launch_script: Script::LaunchClassic,
@@ -56,7 +56,7 @@ impl ScriptExecutor {
         receipt_key: "THREAD_ID",
         launch_separator: None,
         numbered_status: false,
-        native: |thread_id, pid| Native::Codex { thread_id, pid },
+        native: |thread_id, pid| ScriptNative::Codex { thread_id, pid },
     };
     pub const AGY: Self = Self {
         launch_script: Script::LaunchAgy,
@@ -66,7 +66,7 @@ impl ScriptExecutor {
         receipt_key: "CONVERSATION_ID",
         launch_separator: None,
         numbered_status: false,
-        native: |conversation_id, pid| Native::Agy { conversation_id, pid },
+        native: |conversation_id, pid| ScriptNative::Agy { conversation_id, pid },
     };
     pub fn for_executor(executor: Executor) -> Option<Self> {
         match executor {
@@ -76,21 +76,28 @@ impl ScriptExecutor {
             Executor::Agy => Some(Self::AGY),
         }
     }
+    pub fn for_script(native: &ScriptNative) -> Self {
+        match native {
+            ScriptNative::Vibe { .. } => Self::VIBE,
+            ScriptNative::Codex { .. } => Self::CODEX,
+            ScriptNative::Agy { .. } => Self::AGY,
+        }
+    }
     pub fn status_args(&self, run: &Run) -> Option<String> {
         self.numbered_status
             .then(|| if run.launch_attempt().get() == 1 { String::new() } else { run.launch_attempt().to_string() })
     }
-    fn native(&self, pid: NonZeroU32, id: String) -> Result<Native> {
+    fn native(&self, pid: NonZeroU32, id: String) -> Result<ScriptNative> {
         ensure!(!id.is_empty() && !id.chars().any(char::is_whitespace), "invalid native id");
         Ok((self.native)(id, pid))
     }
-    fn read_identity(&self, dir: &Path) -> Result<Native> {
+    fn read_identity(&self, dir: &Path) -> Result<ScriptNative> {
         self.native(
             fs::read_to_string(dir.join(PID_FILE))?.trim().parse()?,
             fs::read_to_string(dir.join(self.identity_file))?.trim().into(),
         )
     }
-    pub fn launch(&self, run: &Run, dir: &Path, phase: LaunchPhase<'_>) -> Result<Option<Native>> {
+    pub fn launch(&self, run: &Run, dir: &Path, phase: LaunchPhase<'_, ScriptNative>) -> Result<Option<ScriptNative>> {
         let (mut cmd, suffix, previous) = match phase {
             LaunchPhase::Initial => {
                 let mut cmd = script(self.launch_script);
@@ -118,16 +125,14 @@ impl ScriptExecutor {
             return Ok(None);
         }
         ensure!(code == Some(0), "{text}");
-        if matches!(previous, Some(Native::Codex { .. })) {
+        if matches!(previous, Some(ScriptNative::Codex { .. })) {
             return Ok(None);
         }
         let native = self.native(field(&text, "PID")?.parse()?, field(&text, self.receipt_key)?.into())?;
         if let Some(old) = previous {
-            ensure!(
-                old.process().map(|(_, id)| id) == native.process().map(|(_, id)| id),
-                "resumed identity disagrees with record: {text}"
-            );
-            ensure!(old.process().map(|p| p.0) != native.process().map(|p| p.0), "resume returned the old pid: {text}");
+            let ((old_pid, old_id), (pid, id)) = (old.process(), native.process());
+            ensure!(old_id == id, "resumed identity disagrees with record: {text}");
+            ensure!(old_pid != pid, "resume returned the old pid: {text}");
         }
         Ok(Some(native))
     }
@@ -135,9 +140,10 @@ impl ScriptExecutor {
         &self,
         run: &Run,
         dir: &Path,
+        recorded: Option<&ScriptNative>,
         deadline: Option<Instant>,
         source: ScriptSource,
-    ) -> Result<(Observation, Result<Native>)> {
+    ) -> Result<(Observation, Result<ScriptNative>)> {
         require_status_tools(source)?;
         let status_dir = if matches!(source, ScriptSource::Configured) || source.override_dir().is_some() {
             dir.to_path_buf()
@@ -152,11 +158,11 @@ impl ScriptExecutor {
         }
         let (stdout, stderr) = query(command.arg(status_dir).args(self.status_args(run)), deadline)?;
         let text = stdout + &stderr;
-        let identity = run.launch.native().cloned().map_or_else(|| self.read_identity(dir), Ok);
+        let identity = recorded.cloned().map_or_else(|| self.read_identity(dir), Ok);
         if let Ok(native) = &identity {
             confirm(native, dir)?;
             ensure!(
-                field(&text, "pid")? == native.process().unwrap().0.to_string(),
+                field(&text, "pid")? == native.process().0.to_string(),
                 UnknownError(UnknownCause::IdentityMismatch, format!("status pid disagrees with record: {text}"))
             );
         }
@@ -222,7 +228,7 @@ impl ScriptExecutor {
         };
         // Older accepted attempts carry the adapter's successful receipt.
         let Some(native) = self.read_identity(dir).ok() else { return Ok(None) };
-        let (pid, native_id) = native.process().unwrap();
+        let (pid, native_id) = native.process();
         let key = self.receipt_key;
         let ending = format!(" PID={pid} {key}={native_id} SUFFIX={attempt}");
         Ok(log.lines().next().and_then(|line| line.strip_prefix("RUN_DIR=")?.strip_suffix(&ending)).map(PathBuf::from))
@@ -298,10 +304,8 @@ fn field<'a>(text: &'a str, key: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("missing {key}: {text}"))
 }
-pub fn confirm(native: &Native, dir: &Path) -> Result<()> {
-    let (executor, (pid, id)) = ScriptExecutor::for_executor(native.target().executor())
-        .zip(native.process())
-        .context("script identity required")?;
+pub fn confirm(native: &ScriptNative, dir: &Path) -> Result<()> {
+    let (executor, (pid, id)) = (ScriptExecutor::for_script(native), native.process());
     ensure!(
         fs::read_to_string(dir.join(PID_FILE))?.trim() == pid.to_string()
             && fs::read_to_string(dir.join(executor.identity_file))?.trim() == id,
@@ -309,7 +313,7 @@ pub fn confirm(native: &Native, dir: &Path) -> Result<()> {
     );
     Ok(())
 }
-fn confirm_stop(native: &Native, run: &Run, dir: &Path, pid: i32) -> Result<Option<ProcessIdentity>> {
+fn confirm_stop(native: &ScriptNative, run: &Run, dir: &Path, pid: i32) -> Result<Option<ProcessIdentity>> {
     confirm(native, dir)?;
     let (code, args) = output(Command::new("ps").env("LC_ALL", "C").env("TZ", "UTC0").args([
         "-p",
@@ -326,9 +330,9 @@ fn confirm_stop(native: &Native, run: &Run, dir: &Path, pid: i32) -> Result<Opti
         return Ok(None);
     }
     let marker = match native {
-        Native::Vibe { .. } => dir.join(format!("out{}", run.suffix())),
-        Native::Agy { .. } => dir.join("agy.log"),
-        _ => dir.join(run.report_name()),
+        ScriptNative::Vibe { .. } => dir.join(format!("out{}", run.suffix())),
+        ScriptNative::Agy { .. } => dir.join("agy.log"),
+        ScriptNative::Codex { .. } => dir.join(run.report_name()),
     };
     ensure!(
         format!("{} ", args.trim()).contains(&format!(" {} ", marker.display())),
@@ -384,8 +388,10 @@ fn signal(name: &str, pids: &[i32], deadline: Option<Instant>) -> Result<()> {
 }
 
 pub fn stop(run: &mut Run, store: &LockedRun) -> Result<bool> {
-    let Launch::Launched { native, intent } = &run.launch else { anyhow::bail!("no recorded identity") };
-    let (pid, _) = native.process().context("script identity required")?;
+    let Launch::Launched { native: Native::Script(native), intent } = &run.launch else {
+        anyhow::bail!("no recorded identity")
+    };
+    let (pid, _) = native.process();
     let pid = i32::try_from(pid.get())?;
     let prior = match intent {
         Intent::StopSent { worker: Some(worker), descendants } => Some((worker, descendants)),

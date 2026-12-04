@@ -1,6 +1,6 @@
 use super::{agents, command, try_lock_lifecycle};
 use crate::{
-    domain::{Intent, Launch, Native, Run},
+    domain::{ClaudeNative, Intent, Launch, Native, Run},
     process::{self, OSC7577_TOKEN},
     store::{self, RunId, Store},
 };
@@ -103,7 +103,7 @@ struct Candidate<'a> {
 impl<'a> Candidate<'a> {
     fn new(run: &'a Run, dir: &Path) -> Option<Self> {
         let Launch::Launched {
-            native: Native::Claude { id, session_id, profile },
+            native: Native::Claude(ClaudeNative { id, session_id, profile }),
             intent: Intent::Running | Intent::Unconfirmed { .. },
         } = &run.launch
         else {

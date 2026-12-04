@@ -12,10 +12,18 @@ use std::{
 
 pub fn launch(run: &mut Run, phase: LaunchPhase<'_>, store: &LockedRun) -> Result<()> {
     let target = run.launch.target();
-    let outcome = if let Some(executor) = ScriptExecutor::for_executor(target.executor()) {
-        executor.launch(run, &store.dir, phase)
-    } else {
-        claude::launch(run, target.profile(), phase, store).map(Some)
+    let outcome = match phase {
+        LaunchPhase::Initial => match ScriptExecutor::for_executor(target.executor()) {
+            Some(executor) => executor.launch(run, &store.dir, LaunchPhase::Initial).map(|n| n.map(Native::Script)),
+            None => claude::launch(run, target.profile(), LaunchPhase::Initial, store).map(|n| Some(Native::Claude(n))),
+        },
+        LaunchPhase::Resume { previous: Native::Script(previous), delta } => ScriptExecutor::for_script(previous)
+            .launch(run, &store.dir, LaunchPhase::Resume { previous, delta })
+            .map(|n| n.map(Native::Script)),
+        LaunchPhase::Resume { previous: Native::Claude(previous), delta } => {
+            claude::launch(run, previous.profile.as_deref(), LaunchPhase::Resume { previous, delta }, store)
+                .map(|n| Some(Native::Claude(n)))
+        }
     };
     let result = match outcome {
         Ok(Some(native)) => {
@@ -64,7 +72,7 @@ pub fn observe_until(
 }
 
 pub fn observe_snapshot(run: &mut Run, dir: &Path, deadline: Instant) -> Observation {
-    if matches!(run.launch, Launch::PendingResume { previous: Native::Claude { .. }, .. }) {
+    if matches!(run.launch, Launch::PendingResume { previous: Native::Claude(_), .. }) {
         // Claude's existing session can still describe the preceding attempt.
         return Observation::unknown(UnknownCause::Unconfirmed, "Claude resume is awaiting confirmation".into());
     }
@@ -117,20 +125,25 @@ fn observe_with_deadlines(
     }
     let result = (|| -> Result<Observation> {
         let dir = store.dir();
-        let target = run.launch.target();
-        let mut observed = match ScriptExecutor::for_executor(target.executor()) {
+        let script = match &run.launch {
+            Launch::Launched { native: Native::Script(native), .. } => {
+                Some((ScriptExecutor::for_script(native), Some(native)))
+            }
+            launch => ScriptExecutor::for_executor(launch.target().executor()).map(|executor| (executor, None)),
+        };
+        let mut observed = match script {
             None => {
-                let (observed, native) = claude::query(run, target.profile(), deadline)?;
+                let (observed, native) = claude::query(run, run.launch.target().profile(), deadline)?;
                 if matches!(run.launch, Launch::PendingResume { .. }) {
                     return Ok(observed);
                 }
                 if matches!(run.launch, Launch::Accepted { .. }) {
-                    run.confirm_identity(native);
+                    run.confirm_identity(Native::Claude(native));
                     store.save(run)?;
                 }
                 observed
             }
-            Some(executor) => {
+            Some((executor, recorded)) => {
                 let survivors = match &run.launch {
                     Launch::Launched { intent: Intent::StopSent { worker: Some(worker), descendants }, .. } => {
                         match scripts::stop_progress(worker, descendants, snapshot_deadline) {
@@ -141,7 +154,7 @@ fn observe_with_deadlines(
                     }
                     _ => None,
                 };
-                let queried = executor.query(run, dir, deadline, source);
+                let queried = executor.query(run, dir, recorded, deadline, source);
                 if let Some(survivors) = survivors {
                     return Ok(survivors);
                 }
@@ -164,18 +177,22 @@ fn observe_with_deadlines(
                     return Ok(observed);
                 }
                 let identity = match &run.launch {
-                    Launch::PendingResume { previous: Native::Codex { .. }, .. } => Some(identity?),
+                    Launch::PendingResume { previous: Native::Script(ScriptNative::Codex { .. }), .. } => {
+                        Some(identity?)
+                    }
                     _ => identity.ok(),
                 };
                 if matches!(run.launch, Launch::Starting { .. } | Launch::PendingResume { .. })
                     && let Some(native) = identity
                 {
-                    if let Launch::PendingResume { previous, .. } = &run.launch {
-                        let (pid, id) = native.process().unwrap();
-                        let (previous_pid, previous_id) = previous.process().unwrap();
+                    if let Launch::PendingResume { previous: Native::Script(previous), .. } = &run.launch {
+                        let (pid, id) = native.process();
+                        let (previous_pid, previous_id) = previous.process();
                         let started = match previous {
-                            Native::Codex { thread_id, .. } => scripts::codex_resume_started(run, dir, thread_id, pid)?,
-                            _ => true,
+                            ScriptNative::Codex { thread_id, .. } => {
+                                scripts::codex_resume_started(run, dir, thread_id, pid)?
+                            }
+                            ScriptNative::Vibe { .. } | ScriptNative::Agy { .. } => true,
                         };
                         ensure!(
                             previous_id == id,
@@ -185,7 +202,7 @@ fn observe_with_deadlines(
                             previous_pid != pid,
                             UnknownError(UnknownCause::Unconfirmed, "resume pending; no new pid recorded".into())
                         );
-                        if let Native::Vibe { session_id, .. } = previous {
+                        if let ScriptNative::Vibe { session_id, .. } = previous {
                             scripts::check_vibe_resume_session(run, dir, session_id, pid)?;
                         }
                         if !started && observed.state() != State::Failed {
@@ -198,7 +215,7 @@ fn observe_with_deadlines(
                             });
                         }
                     }
-                    run.confirm_identity(native);
+                    run.confirm_identity(Native::Script(native));
                     store.save(run)?;
                 }
                 observed
@@ -228,22 +245,29 @@ fn observe_with_deadlines(
 pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
     let observed = observe(run, Some(store));
     ensure!(matches!(observed.state(), State::Running | State::Blocked), "cannot stop: {observed}");
-    let native = match &run.launch {
-        Launch::PendingResume { previous: native @ Native::Claude { .. }, .. } => native,
-        _ => run.launch.native().ok_or_else(|| anyhow::anyhow!("no recorded identity"))?,
-    };
-    let script_worker = !matches!(native, Native::Claude { .. });
-    if let Native::Claude { id, profile, .. } = native {
-        process::checked(claude::command(profile.as_deref()).current_dir(&run.repo).args(["stop", id]))?;
-        if let Launch::Launched { intent, .. } = &mut run.launch {
-            *intent = Intent::StopSent { worker: None, descendants: vec![] };
+    let script_worker = match &run.launch {
+        Launch::PendingResume { previous: Native::Claude(native), .. }
+        | Launch::Launched { native: Native::Claude(native), .. } => {
+            process::checked(
+                claude::command(native.profile.as_deref()).current_dir(&run.repo).args(["stop", &native.id]),
+            )?;
+            if let Launch::Launched { intent, .. } = &mut run.launch {
+                *intent = Intent::StopSent { worker: None, descendants: vec![] };
+            }
+            store.save(run)?;
+            false
         }
-        store.save(run)?;
-    } else if !scripts::stop(run, store)? {
-        let mut observed = observe(run, Some(store));
-        observed.prefix_evidence("Child processes could not be checked because the worker had already exited.\n");
-        return Ok(observed);
-    }
+        Launch::Launched { native: Native::Script(_), .. } => {
+            if !scripts::stop(run, store)? {
+                let mut observed = observe(run, Some(store));
+                observed
+                    .prefix_evidence("Child processes could not be checked because the worker had already exited.\n");
+                return Ok(observed);
+            }
+            true
+        }
+        _ => bail!("no recorded identity"),
+    };
     let deadline = Instant::now() + Duration::from_secs(2);
     let escalate_at = deadline - Duration::from_millis(500);
     let mut escalate = matches!(
@@ -307,7 +331,7 @@ pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &Loc
     ensure!(!contents.is_empty(), "delta brief missing or empty");
     let dir = &store.dir;
     let (native, attempt) = if let Launch::PendingResume { previous, attempt, error } = &run.launch
-        && (error.is_some() || matches!(previous, Native::Claude { .. }))
+        && (error.is_some() || matches!(previous, Native::Claude(_)))
     {
         let (previous, attempt) = (previous.clone(), *attempt);
         if request_id.is_some() && run.request_attempts.values().any(|a| *a == attempt) {
@@ -315,32 +339,34 @@ pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &Loc
                 "pending attempt {attempt} is reserved by another request id; resolve it with status first, or retry without --request-id to continue the same attempt"
             );
         }
-        let target = previous.target();
-        let (observed, identity) = match ScriptExecutor::for_executor(target.executor()) {
-            None => (claude::query(run, target.profile(), None)?.0, None),
-            Some(executor) => {
-                let (observed, identity) = executor.query(run, dir, None, ScriptSource::Configured)?;
-                (observed, Some(identity))
-            }
-        };
-        ensure!(
-            matches!(observed.state(), State::Finished | State::Failed | State::Stopped),
-            "cannot retry pending resume: {observed}"
-        );
-        if let Some(identity) = identity {
-            let recorded = identity?;
+        let settled = |observed: Observation| -> Result<()> {
             ensure!(
-                recorded.process().map(|(_, id)| id) == previous.process().map(|(_, id)| id),
-                UnknownError(UnknownCause::IdentityMismatch, "resume identity changed".into())
+                matches!(observed.state(), State::Finished | State::Failed | State::Stopped),
+                "cannot retry pending resume: {observed}"
             );
-            match &previous {
-                Native::Codex { thread_id, .. } => {
-                    scripts::codex_resume_started(run, dir, thread_id, recorded.process().unwrap().0)?;
+            Ok(())
+        };
+        match &previous {
+            Native::Claude(native) => settled(claude::query(run, native.profile.as_deref(), None)?.0)?,
+            Native::Script(native) => {
+                let (observed, identity) =
+                    ScriptExecutor::for_script(native).query(run, dir, None, None, ScriptSource::Configured)?;
+                settled(observed)?;
+                let recorded = identity?;
+                let (pid, id) = recorded.process();
+                ensure!(
+                    id == native.process().1,
+                    UnknownError(UnknownCause::IdentityMismatch, "resume identity changed".into())
+                );
+                match native {
+                    ScriptNative::Codex { thread_id, .. } => {
+                        scripts::codex_resume_started(run, dir, thread_id, pid)?;
+                    }
+                    ScriptNative::Vibe { session_id, .. } => {
+                        scripts::check_vibe_resume_session(run, dir, session_id, pid)?;
+                    }
+                    ScriptNative::Agy { .. } => {}
                 }
-                Native::Vibe { session_id, .. } => {
-                    scripts::check_vibe_resume_session(run, dir, session_id, recorded.process().unwrap().0)?;
-                }
-                Native::Claude { .. } | Native::Agy { .. } => {}
             }
         }
         (previous, attempt)
@@ -351,7 +377,7 @@ pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &Loc
             "cannot resume: {observed}"
         );
         let native = run.launch.native().ok_or_else(|| anyhow::anyhow!("no recorded identity to resume"))?;
-        if !matches!(native, Native::Claude { .. }) {
+        if let Native::Script(native) = native {
             scripts::confirm(native, dir)?;
         }
         (native.clone(), run.attempt.checked_add(1).ok_or_else(|| anyhow::anyhow!("attempt overflow"))?)
@@ -368,12 +394,15 @@ pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &Loc
         run.request_attempts.insert(id.to_owned(), attempt);
     }
     run.launch = Launch::PendingResume { previous: native.clone(), attempt, error: None };
-    run.resume_worker_dir = native.process().map(|_| dir.to_path_buf());
+    run.resume_worker_dir = match &native {
+        Native::Script(_) => Some(dir.to_path_buf()),
+        Native::Claude(_) => None,
+    };
     store.save(run)?;
     launch(run, LaunchPhase::Resume { previous: &native, delta: &delta }, store)?;
     let observed = observe(run, Some(store));
     // The stream can gain its opening event between the launch gate and observation.
-    if matches!(native, Native::Codex { .. })
+    if matches!(native, Native::Script(ScriptNative::Codex { .. }))
         && matches!(run.launch, Launch::PendingResume { .. })
         && matches!(observed.cause(), Some(UnknownCause::IdentityMismatch))
     {
@@ -391,7 +420,7 @@ pub fn pane(run: &Run, dir: &Path) -> Result<()> {
     cmd.args(["-b", &block, "--focus=false", "--shell=none", "--"]);
     match run.launch.target() {
         Target::Claude { .. } => {
-            let Some(Native::Claude { id, profile, .. }) = run.launch.native() else {
+            let Some(Native::Claude(ClaudeNative { id, profile, .. })) = run.launch.native() else {
                 bail!("pane requires native identity");
             };
             cmd.arg("env");
