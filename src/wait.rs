@@ -1,4 +1,4 @@
-use crate::domain::{Intent, Launch, Native, Observation, Run, State, Target, UnknownCause};
+use crate::domain::{ClaudeNative, Intent, Launch, Native, Observation, Run, State, Target, UnknownCause};
 use crate::output::{Output, WaitEntry};
 use crate::process::ScriptSource;
 use crate::runs;
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 enum WaitRegistration {
     Script { _resume: crate::program_resume::Resume },
     AwaitingClaude(crate::program_resume::Terminal),
-    Claude { resume: crate::program_resume::Resume, repo: PathBuf, native: Native },
+    Claude { resume: crate::program_resume::Resume, repo: PathBuf, native: ClaudeNative },
 }
 
 fn update_claude_registration(
@@ -22,7 +22,7 @@ fn update_claude_registration(
 ) {
     let confirmed = match &run.launch {
         Launch::Launched {
-            native: native @ Native::Claude { id, session_id, .. },
+            native: Native::Claude(native @ ClaudeNative { id, session_id, .. }),
             intent: Intent::Running | Intent::Unconfirmed { .. },
         } if !id.is_empty() && !session_id.is_empty() => Some(native),
         _ => None,

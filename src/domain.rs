@@ -46,35 +46,75 @@ impl Target {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// The persisted shape of `Native`; run.json and stdout keep this flat form.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "executor", rename_all = "snake_case")]
-pub enum Native {
+enum NativeRecord {
     Claude { id: String, session_id: String, profile: Option<PathBuf> },
     Vibe { session_id: String, pid: NonZeroU32 },
     Codex { thread_id: String, pid: NonZeroU32 },
     Agy { conversation_id: String, pid: NonZeroU32 },
 }
-impl Native {
-    pub fn target(&self) -> Target {
-        match self {
-            Self::Claude { profile, .. } => Target::Claude { profile: profile.clone() },
-            Self::Vibe { .. } => Target::Vibe,
-            Self::Codex { .. } => Target::Codex,
-            Self::Agy { .. } => Target::Agy,
-        }
-    }
-    pub fn process(&self) -> Option<(NonZeroU32, &str)> {
-        match self {
-            Self::Vibe { session_id, pid } => Some((*pid, session_id)),
-            Self::Codex { thread_id, pid } => Some((*pid, thread_id)),
-            Self::Agy { conversation_id, pid } => Some((*pid, conversation_id)),
-            _ => None,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "NativeRecord", into = "NativeRecord")]
+pub enum Native {
+    Claude(ClaudeNative),
+    Script(ScriptNative),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeNative {
+    pub id: String,
+    pub session_id: String,
+    pub profile: Option<PathBuf>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScriptNative {
+    Vibe { session_id: String, pid: NonZeroU32 },
+    Codex { thread_id: String, pid: NonZeroU32 },
+    Agy { conversation_id: String, pid: NonZeroU32 },
+}
+impl From<NativeRecord> for Native {
+    fn from(record: NativeRecord) -> Self {
+        match record {
+            NativeRecord::Claude { id, session_id, profile } => Self::Claude(ClaudeNative { id, session_id, profile }),
+            NativeRecord::Vibe { session_id, pid } => Self::Script(ScriptNative::Vibe { session_id, pid }),
+            NativeRecord::Codex { thread_id, pid } => Self::Script(ScriptNative::Codex { thread_id, pid }),
+            NativeRecord::Agy { conversation_id, pid } => Self::Script(ScriptNative::Agy { conversation_id, pid }),
         }
     }
 }
-pub enum LaunchPhase<'a> {
+impl From<Native> for NativeRecord {
+    fn from(native: Native) -> Self {
+        match native {
+            Native::Claude(ClaudeNative { id, session_id, profile }) => Self::Claude { id, session_id, profile },
+            Native::Script(ScriptNative::Vibe { session_id, pid }) => Self::Vibe { session_id, pid },
+            Native::Script(ScriptNative::Codex { thread_id, pid }) => Self::Codex { thread_id, pid },
+            Native::Script(ScriptNative::Agy { conversation_id, pid }) => Self::Agy { conversation_id, pid },
+        }
+    }
+}
+impl Native {
+    pub fn target(&self) -> Target {
+        match self {
+            Self::Claude(native) => Target::Claude { profile: native.profile.clone() },
+            Self::Script(ScriptNative::Vibe { .. }) => Target::Vibe,
+            Self::Script(ScriptNative::Codex { .. }) => Target::Codex,
+            Self::Script(ScriptNative::Agy { .. }) => Target::Agy,
+        }
+    }
+}
+impl ScriptNative {
+    pub fn process(&self) -> (NonZeroU32, &str) {
+        match self {
+            Self::Vibe { session_id, pid } => (*pid, session_id),
+            Self::Codex { thread_id, pid } => (*pid, thread_id),
+            Self::Agy { conversation_id, pid } => (*pid, conversation_id),
+        }
+    }
+}
+pub enum LaunchPhase<'a, N = Native> {
     Initial,
-    Resume { previous: &'a Native, delta: &'a std::path::Path },
+    Resume { previous: &'a N, delta: &'a std::path::Path },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LaunchError {
@@ -364,5 +404,28 @@ pub fn reconcile(recorded: State, observed: Observation) -> Observation {
             if recorded == State::Starting { UnknownCause::Unconfirmed } else { UnknownCause::RecordDisagrees },
             format!("recorded={recorded:?}; executor={:?}: {}", observed.state, observed.evidence),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_keeps_the_flat_run_json_shape() {
+        let cases = [
+            (r#"{"executor":"claude","id":"a1b2","session_id":"s-1","profile":"/p"}"#, true),
+            (r#"{"executor":"claude","id":"a1b2","session_id":"s-1","profile":null}"#, true),
+            (r#"{"executor":"vibe","session_id":"s-2","pid":41}"#, false),
+            (r#"{"executor":"codex","thread_id":"t-3","pid":42}"#, false),
+            (r#"{"executor":"agy","conversation_id":"c-4","pid":43}"#, false),
+        ];
+        for (native, claude) in cases {
+            let launch = format!(r#"{{"state":"launched","native":{native},"intent":{{"state":"running"}}}}"#);
+            let parsed: Launch = serde_json::from_str(&launch).unwrap();
+            let Launch::Launched { native: parsed_native, .. } = &parsed else { panic!("{launch}") };
+            assert_eq!(matches!(parsed_native, Native::Claude(_)), claude, "{native}");
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), launch);
+        }
     }
 }

@@ -1,5 +1,7 @@
 use crate::{
-    domain::{Executor, Launch, LaunchPhase, Native, Observation, Run, State, UnknownCause, UnknownError},
+    domain::{
+        ClaudeNative, Executor, Launch, LaunchPhase, Native, Observation, Run, State, UnknownCause, UnknownError,
+    },
     process::{self, output},
     store::{self, LockedRun, RunId, Store},
 };
@@ -65,8 +67,8 @@ pub fn stop_hook(dir: &Path) -> Result<()> {
         let run = store::load(dir)?;
         let session = match &run.launch {
             Launch::Launched { native, .. } | Launch::PendingResume { previous: native, .. } => match native {
-                Native::Claude { session_id, .. } => Some(session_id),
-                _ => return Ok(()),
+                Native::Claude(ClaudeNative { session_id, .. }) => Some(session_id),
+                Native::Script(_) => return Ok(()),
             },
             _ => None,
         };
@@ -91,7 +93,12 @@ pub fn stop_hook(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn launch(run: &mut Run, profile: Option<&Path>, phase: LaunchPhase<'_>, store: &LockedRun) -> Result<Native> {
+pub fn launch(
+    run: &mut Run,
+    profile: Option<&Path>,
+    phase: LaunchPhase<'_, ClaudeNative>,
+    store: &LockedRun,
+) -> Result<ClaudeNative> {
     let dir = &store.dir;
     let report = dir.join(run.launch_report_name());
     let (previous, brief) = match phase {
@@ -101,7 +108,7 @@ pub fn launch(run: &mut Run, profile: Option<&Path>, phase: LaunchPhase<'_>, sto
     let prompt = format!("{}\n\nYour last reply is your final report.\n", fs::read_to_string(brief)?);
     let mut cmd = command(profile);
     cmd.current_dir(&run.repo).arg("--bg");
-    if let Some(Native::Claude { id, session_id, .. }) = previous {
+    if let Some(ClaudeNative { id, session_id, .. }) = previous {
         let (_, a) = identity(run, previous, profile, None)?;
         ensure!(
             matches!(a.state.as_str(), "done" | "failed" | "stopped" | "exited"),
@@ -152,7 +159,7 @@ pub fn launch(run: &mut Run, profile: Option<&Path>, phase: LaunchPhase<'_>, sto
         .and_then(|l| l.split('·').nth(1))
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(Native::Claude { id, .. }) = previous {
+    if let Some(ClaudeNative { id, .. }) = previous {
         let notices: Vec<_> = text
             .lines()
             .filter(|l| l.starts_with("note:"))
@@ -202,7 +209,7 @@ pub fn launch(run: &mut Run, profile: Option<&Path>, phase: LaunchPhase<'_>, sto
     loop {
         let (native, a) = identity(run, confirmed.as_ref(), profile, None)?;
         if matches!(run.launch, Launch::Accepted { .. }) {
-            run.confirm_identity(native.clone());
+            run.confirm_identity(Native::Claude(native.clone()));
         }
         let started = if previous.is_some() {
             a.status.as_deref() == Some("busy")
@@ -271,17 +278,21 @@ fn wait_for_exit(id: &str, pid: u32) -> Result<()> {
 // Find the accepted or recorded agent; once the full identity is recorded, every lookup must match it.
 fn identity(
     run: &Run,
-    previous: Option<&Native>,
+    previous: Option<&ClaudeNative>,
     profile: Option<&Path>,
     deadline: Option<Instant>,
-) -> Result<(Native, Agent)> {
+) -> Result<(ClaudeNative, Agent)> {
     let recorded = match (previous, &run.launch) {
         (Some(native), _)
-        | (None, Launch::Launched { native, .. } | Launch::PendingResume { previous: native, .. }) => Some(native),
+        | (
+            None,
+            Launch::Launched { native: Native::Claude(native), .. }
+            | Launch::PendingResume { previous: Native::Claude(native), .. },
+        ) => Some(native),
         _ => None,
     };
     let (id, profile, session) = match (recorded, &run.launch) {
-        (Some(Native::Claude { id, session_id, profile }), _) => (id, profile, Some(session_id)),
+        (Some(ClaudeNative { id, session_id, profile }), _) => (id, profile, Some(session_id)),
         (_, Launch::Accepted { id, profile, .. }) => (id, profile, None),
         _ => {
             process::query(command(profile).current_dir(&run.repo).args(["agents", "--json", "--all"]), deadline)?;
@@ -307,10 +318,10 @@ fn identity(
             )
         )
     );
-    let native = Native::Claude { id: id.clone(), session_id: a.session_id.clone(), profile: profile.clone() };
+    let native = ClaudeNative { id: id.clone(), session_id: a.session_id.clone(), profile: profile.clone() };
     Ok((native, a))
 }
-pub fn query(run: &Run, profile: Option<&Path>, deadline: Option<Instant>) -> Result<(Observation, Native)> {
+pub fn query(run: &Run, profile: Option<&Path>, deadline: Option<Instant>) -> Result<(Observation, ClaudeNative)> {
     let (native, a) = identity(run, None, profile, deadline)?;
     let Agent { id, session_id, status, state, .. } = a;
     let evidence = format!("id={id} session={session_id} status={} state={state}", status.as_deref().unwrap_or("none"));
