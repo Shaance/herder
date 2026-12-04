@@ -131,6 +131,7 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
             ]),
             deadline,
         )?;
+        let has_committed_changes = !listing.is_empty();
         files.extend(path_listing(&listing)?.split('\0').filter(|s| !s.is_empty()).map(str::to_owned));
         let mut staged_changes = std::collections::BTreeSet::new();
         if let Some(snapshot) = &run.dispatch_staged {
@@ -167,10 +168,19 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
             "{} changed outside allowed paths ({allowed}) since {short_baseline}.\n{details}",
             violations.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ")
         );
-        anyhow::ensure!(
-            paths.is_empty() || files.len() > pre_existing.len(),
-            "no new changes under allowed paths ({allowed}) since {short_baseline}.\n{details}"
-        );
+        if !paths.is_empty() && !has_committed_changes && files.len() == pre_existing.len() {
+            let mut changed_since_dispatch = false;
+            for (path, hash) in &run.dispatch_dirty {
+                if !files.contains(path) && &content_hash(&run.repo, path, deadline)? != hash {
+                    changed_since_dispatch = true;
+                    break;
+                }
+            }
+            anyhow::ensure!(
+                changed_since_dispatch,
+                "no new changes under allowed paths ({allowed}) since {short_baseline}.\n{details}"
+            );
+        }
         Ok(format!("Allowed paths: {allowed}. Baseline: {short_baseline}.\n{details}"))
     })();
     let (exit_code, output) = match scope {

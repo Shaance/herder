@@ -221,7 +221,10 @@ struct DispatchArgs {
     profile: Option<PathBuf>,
     #[arg(long, help = "Show worker in Rex. Vibe, Codex and Agy panes use herder wait")]
     pane: bool,
-    #[arg(long = "path", help = "Allowed prefix for the post-run Git change audit (repeatable)")]
+    #[arg(
+        long = "path",
+        help = "Allowed prefix for the post-run Git change audit (repeatable). Verification with paths also requires a checkout change since dispatch."
+    )]
     paths: Vec<String>,
     /// Reserve one initial dispatch per checkout and request ID
     #[arg(long)]

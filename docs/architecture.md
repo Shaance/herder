@@ -121,7 +121,7 @@ diff lists it. An older herder that rewrites the record drops the staged
 snapshot, so later checks compare contents only. Every other changed
 path must fall under an authorized `--path`; verification uses dispatch paths
 unless paths are supplied to `verify`. When those effective paths are nonempty,
-scope requires at least one change beyond the unchanged dispatch-dirty paths.
+scope also requires a checkout change since dispatch.
 A missing baseline fails scope checking.
 `--baseline` validates and records a replacement commit for work after a rebase.
 

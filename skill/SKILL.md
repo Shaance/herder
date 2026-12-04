@@ -69,9 +69,9 @@ Use the checkout-bound `work_status` MCP tool or `herder work show GOAL --repo P
    ```
 
    Exit 0 and `data.verification.verdict == "pass"` confirm verification for the
-   dispatched attempt. With `--path`, a pass requires a new Git-visible change
-   within the authorized paths. Use checked dispatch without `--path` to verify
-   read-only reviews. Use ordinary dispatch, wait and explicit verify on older installs.
+   dispatched attempt. With `--path`, a pass requires a checkout change since
+   dispatch. Use checked dispatch without `--path` to verify read-only reviews.
+   Use ordinary dispatch, wait and explicit verify on older installs.
 
    Vibe/Codex resume replays the recorded model and extra arguments after `--`.
    Codex also replays the requested effort.

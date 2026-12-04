@@ -4,7 +4,7 @@ All notable changes to herder are listed here. herder follows [Semantic Versioni
 
 ## Unreleased
 
-- Verification fails when a work order with authorized paths delivers no new Git-visible changes, even if the configured checks would pass.
+- Verification fails when a work order has authorized paths and there is no checkout change since dispatch, even if the configured checks would pass.
 
 ## 0.10.0 (2026-12-02)
 

@@ -547,6 +547,50 @@ fn verify_requires_new_changes_beyond_dispatch_dirty_paths() {
 }
 
 #[test]
+fn verify_passes_after_committing_unstaged_dispatch_edit() {
+    let f = Fixture::new();
+    let path = "src/local.txt";
+    f.write_repo(path, "original\n");
+    f.git(&["add", path]);
+    f.git(&["commit", "-qm", "track local file"]);
+    f.write_repo(path, "dirty at dispatch\n");
+    assert_eq!(f.git(&["diff", "--name-only"]), path);
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+    f.git(&["add", path]);
+    f.git(&["commit", "-qm", "commit dispatch edit"]);
+    assert_eq!(f.git(&["status", "--short"]), "");
+    f.call(&["verify", &id, "--path", "src/"], 0);
+}
+
+#[test]
+fn verify_passes_after_deleting_untracked_dispatch_file() {
+    let f = Fixture::new();
+    let path = "src/local.txt";
+    f.write_repo(path, "untracked at dispatch\n");
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+    fs::remove_file(f.repo.join(path)).unwrap();
+    assert_eq!(f.git(&["status", "--short"]), "");
+    f.call(&["verify", &id, "--path", "src/"], 0);
+}
+
+#[test]
+fn verify_passes_after_restoring_unstaged_dispatch_edit() {
+    let f = Fixture::new();
+    let path = "src/local.txt";
+    f.write_repo(path, "original\n");
+    f.git(&["add", path]);
+    f.git(&["commit", "-qm", "track local file"]);
+    f.write_repo(path, "dirty at dispatch\n");
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+    f.write_repo(path, "original\n");
+    assert_eq!(f.git(&["status", "--short"]), "");
+    f.call(&["verify", &id, "--path", "src/"], 0);
+}
+
+#[test]
 fn scope_allows_unchanged_dirty_path_with_literal_replacement_character() {
     let f = Fixture::new();
     let name = "local-�.txt";

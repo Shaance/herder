@@ -101,10 +101,11 @@ echo '{"type":"turn.completed"}'"#,
     assert_eq!(code, 0, "{report}");
     assert_eq!(report["data"]["observation"]["state"], "finished", "{report}");
     assert!(report["data"]["report"]["content"].as_str().unwrap().contains("stub report"));
-    f.write_repo("worker.txt", "worker edit");
     let (code, verified) = call(&["verify", id]);
-    assert_eq!(code, 0, "{verified}");
-    let check = &verified["data"]["run"]["verifications"][0]["checks"][1];
+    assert_eq!(code, 1, "{verified}");
+    let checks = &verified["data"]["run"]["verifications"][0]["checks"];
+    assert!(checks[0]["output"].as_str().unwrap().starts_with("no new changes"), "{verified}");
+    let check = &checks[1];
     assert_eq!(check["command"], "collect_evidence.sh");
     assert_eq!(check["exit_code"], 0);
     assert!(check["output"].as_str().unwrap().contains("worktree status"));

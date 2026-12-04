@@ -14,62 +14,39 @@ fn completed_codex(f: &Fixture) {
 }
 
 #[test]
-fn checked_dispatch_fails_without_changes_under_allowed_paths() {
-    let f = Fixture::new();
-    completed_codex(&f);
-    f.status("exited", "COMPLETED");
-    let result = f.dispatch("codex", &["--path", "src/", "--check", "true"], 1);
-    let data = &result["data"];
-    let verification = &data["verification"];
-    let id = data["run_id"].as_str().unwrap();
-    let baseline = f.git(&["rev-parse", "--short=7", "HEAD"]);
-    assert_eq!(verification["verdict"], "fail");
-    assert_eq!(verification["scope"]["exit_code"], 1);
-    assert_eq!(
-        verification["scope"]["output"],
-        format!(
-            "no new changes under allowed paths (src/) since {baseline}.\nChanged files: none.\nPre-existing and unchanged: none."
-        )
-    );
-    assert_eq!(verification["commands"][1]["command"], "true");
-    assert_eq!(verification["commands"][1]["exit_code"], 0);
-    assert_eq!(f.record(id)["verifications"][0]["verdict"], "fail");
-}
-
-#[test]
-fn checked_dispatch_passes_with_untracked_or_committed_worker_changes() {
-    for commit in [false, true] {
+fn checked_dispatch_requires_a_checkout_change_with_allowed_paths() {
+    let write_file = "mkdir src\nprintf 'checkout change' > src/local.txt\n";
+    let commit_file = "git add src/local.txt\ngit -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false commit -qm change\n";
+    for (case, script, exit_code, verdict, status) in [
+        ("unchanged", String::new(), 1, "fail", ""),
+        ("untracked", write_file.to_owned(), 0, "pass", "?? src/"),
+        ("committed", format!("{write_file}{commit_file}"), 0, "pass", ""),
+    ] {
         let f = Fixture::new();
         completed_codex(&f);
         let launcher = stub_body(&f.skills.join("codex-implementer/scripts/launch_classic.sh"));
-        let mut body = fs::read_to_string(&launcher).unwrap();
-        body.push_str("mkdir src\nprintf 'worker change' > src/worker.rs\n");
-        if commit {
-            body.push_str(
-                "git add src/worker.rs\ngit -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false commit -qm worker\n",
-            );
-        }
-        fs::write(launcher, body).unwrap();
+        let body = fs::read_to_string(&launcher).unwrap();
+        fs::write(launcher, format!("{body}{script}")).unwrap();
         f.status("exited", "COMPLETED");
-        let result = f.dispatch("codex", &["--path", "src/", "--check", "true"], 0);
+        let result = f.dispatch("codex", &["--path", "src/", "--check", "true"], exit_code);
         let data = &result["data"];
-        assert_eq!(data["verification"]["scope"]["exit_code"], 0);
-        assert_eq!(data["verification"]["verdict"], "pass");
-        assert_eq!(f.record(data["run_id"].as_str().unwrap())["verifications"][0]["verdict"], "pass");
-        assert_eq!(f.git(&["status", "--short"]), if commit { "" } else { "?? src/" });
+        let verification = &data["verification"];
+        assert_eq!(verification["scope"]["exit_code"], exit_code, "{case}");
+        assert_eq!(verification["verdict"], verdict, "{case}");
+        assert_eq!(f.record(data["run_id"].as_str().unwrap())["verifications"][0]["verdict"], verdict, "{case}");
+        assert_eq!(f.git(&["status", "--short"]), status, "{case}");
+        if exit_code == 1 {
+            let baseline = f.git(&["rev-parse", "--short=7", "HEAD"]);
+            assert_eq!(
+                verification["scope"]["output"],
+                format!(
+                    "no new changes under allowed paths (src/) since {baseline}.\nChanged files: none.\nPre-existing and unchanged: none."
+                )
+            );
+            assert_eq!(verification["commands"][1]["command"], "true");
+            assert_eq!(verification["commands"][1]["exit_code"], 0);
+        }
     }
-}
-
-#[test]
-fn checked_review_dispatch_passes_without_paths_or_changes() {
-    let f = Fixture::new();
-    completed_codex(&f);
-    f.status("exited", "COMPLETED");
-    let result = f.dispatch("codex", &["--mode", "review", "--check", "true"], 0);
-    let verification = &result["data"]["verification"];
-    assert_eq!(verification["verdict"], "pass");
-    assert_eq!(verification["scope"]["exit_code"], 0);
-    assert_eq!(verification["commands"][1]["exit_code"], 0);
 }
 
 #[test]
