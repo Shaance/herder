@@ -248,9 +248,7 @@ pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
     let script_worker = match &run.launch {
         Launch::PendingResume { previous: Native::Claude(native), .. }
         | Launch::Launched { native: Native::Claude(native), .. } => {
-            process::checked(
-                claude::command(native.profile.as_deref()).current_dir(&run.repo).args(["stop", &native.id]),
-            )?;
+            claude::stop(native.profile.as_deref(), &native.id)?;
             if let Launch::Launched { intent, .. } = &mut run.launch {
                 *intent = Intent::StopSent { worker: None, descendants: vec![] };
             }

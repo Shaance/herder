@@ -156,3 +156,32 @@ fn context_reports_configured_directory_and_git_checkout_without_retargeting() {
     assert_eq!(no_git["data"], Value::Null);
     assert!(no_git["error"].as_str().unwrap().starts_with("run Git"));
 }
+
+#[test]
+fn claude_job_control_survives_a_deleted_checkout() {
+    let f = Fixture::new();
+    let id = f.launch("claude");
+    f.agents("idle", "done", "native-session");
+    fs::write(f.dir(&id).join("final.md"), "finished work").unwrap();
+    fs::remove_dir_all(&f.repo).unwrap();
+    let elsewhere = || {
+        let mut cmd = f.cmd();
+        cmd.current_dir(&f.root);
+        cmd
+    };
+    let call = |args: &[&str], expected| Fixture::call_with(&mut elsewhere(), args, expected);
+
+    assert_eq!(call(&["status", &id], 0)["data"]["observation"]["state"], "finished");
+    assert_eq!(call(&["ls"], 0)["data"]["runs"][0]["observation"]["state"], "finished");
+    let report = call(&["report", &id], 0);
+    assert_eq!(report["data"]["observation"]["state"], "finished", "{report}");
+    assert_eq!(report["data"]["report"]["content"], "finished work");
+    assert_eq!(call(&["wait", &id, "--timeout", "1"], 0)["data"]["runs"][0]["state"], "finished");
+
+    f.agents("busy", "working", "native-session");
+    assert_eq!(call(&["stop", &id], 0)["data"]["observation"]["state"], "stopped");
+    assert_eq!(fs::read_to_string(f.state.join("stop-args")).unwrap(), "stop\nabc123\n");
+    let cwds = fs::read_to_string(f.state.join("job-control-cwd")).unwrap();
+    assert!(cwds.contains("agents /\n") && cwds.contains("stop /\n"), "{cwds}");
+    assert!(cwds.lines().all(|line| line == "agents /" || line == "stop /"), "{cwds}");
+}

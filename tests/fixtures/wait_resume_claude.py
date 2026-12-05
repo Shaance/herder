@@ -134,7 +134,7 @@ for args in ([run], [name], ['--run-dir', directory]):
     before = len(calls())
     with monitor(*args) as (_, until):
         assert_argv(until(b'\trunning'))
-        assert calls()[before:] == [f"{native['profile']}\t{repo}\tagents --json --all"]
+        assert calls()[before:] == [f"{native['profile']}\t/\tagents --json --all"]
 
 for changes in (dict(sessionId='different-session'), dict(cwd=directory), dict(id='other')):
     listing(**changes)
@@ -158,7 +158,7 @@ with monitor(run) as (_, until):
     listing()
     assert_argv(until(b'\trunning'))
     assert json.loads(record_path.read_text())['launch']['native'] == dict(native, profile=None)
-    assert calls()[-1] == f'unset\t{repo}\tagents --json --all'
+    assert calls()[-1] == 'unset\t/\tagents --json --all'
 
 save_launch(launch)
 before = len(calls())

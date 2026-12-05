@@ -160,6 +160,7 @@ case "$1" in
   fi
   echo 'backgrounded · abc123 · worker';;
 agents)
+  echo "agents $(pwd)" >> "$HERDER_STATE_DIR/job-control-cwd"
   if test -f "$HERDER_SKILLS_DIR/waking"; then
     rm "$HERDER_SKILLS_DIR/waking"
     touch "$HERDER_SKILLS_DIR/awake"
@@ -172,6 +173,7 @@ agents)
   if test -f "$HERDER_SKILLS_DIR/agents-stderr"; then cat "$HERDER_SKILLS_DIR/agents-stderr" >&2; fi
   cat "$HERDER_SKILLS_DIR/agents.json";;
 stop)
+  echo "stop $(pwd)" >> "$HERDER_STATE_DIR/job-control-cwd"
   printf '%s\n' "${CLAUDE_CONFIG_DIR:-none}" > "$HERDER_STATE_DIR/stop-profile"
   printf '%s\n' "$@" > "$HERDER_STATE_DIR/stop-args"
   echo "$2" >> "$HERDER_STATE_DIR/stops"

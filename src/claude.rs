@@ -19,7 +19,7 @@ use std::{
 
 pub mod release;
 
-pub fn command(profile: Option<&Path>) -> Command {
+fn command(profile: Option<&Path>) -> Command {
     let mut cmd = Command::new("claude");
     if let Some(p) = profile {
         cmd.env("CLAUDE_CONFIG_DIR", p);
@@ -27,6 +27,17 @@ pub fn command(profile: Option<&Path>) -> Command {
         cmd.env_remove("CLAUDE_CONFIG_DIR");
     }
     cmd
+}
+// Job control is profile-wide. The recorded checkout can be gone while a worker still lives.
+const JOB_CONTROL_DIR: &str = "/";
+fn job_control(profile: Option<&Path>) -> Command {
+    let mut cmd = command(profile);
+    cmd.current_dir(JOB_CONTROL_DIR);
+    cmd
+}
+pub fn stop(profile: Option<&Path>, id: &str) -> Result<()> {
+    process::checked(job_control(profile).args(["stop", id]))?;
+    Ok(())
 }
 // `claude agents` also lists interactive sessions, which carry no short id; only background ones are workers.
 #[derive(Deserialize)]
@@ -46,8 +57,8 @@ struct Agent {
     pid: Option<u32>,
     state: String,
 }
-fn agents(profile: Option<&Path>, repo: &Path, deadline: Option<Instant>) -> Result<Vec<Agent>> {
-    let (stdout, _) = process::query(command(profile).current_dir(repo).args(["agents", "--json", "--all"]), deadline)?;
+fn agents(profile: Option<&Path>, deadline: Option<Instant>) -> Result<Vec<Agent>> {
+    let (stdout, _) = process::query(job_control(profile).args(["agents", "--json", "--all"]), deadline)?;
     let listed: Vec<Listed> = serde_json::from_str(&stdout)?;
     Ok(listed.into_iter().filter_map(|l| if let Listed::Background(a) = l { Some(a) } else { None }).collect())
 }
@@ -115,7 +126,7 @@ pub fn launch(
             "cannot resume active Claude session"
         );
         if a.status.is_some() {
-            process::checked(command(profile).current_dir(&run.repo).args(["stop", id]))?;
+            stop(profile, id)?;
         }
         if let Some(pid) = a.pid {
             wait_for_exit(id, pid)?;
@@ -179,7 +190,7 @@ pub fn launch(
         }
         let mut failures = Vec::new();
         for copy_id in &copies {
-            if let Err(e) = process::checked(command(profile).current_dir(&run.repo).args(["stop", copy_id])) {
+            if let Err(e) = stop(profile, copy_id) {
                 failures.push(format!("{copy_id}: {e}"));
             }
         }
@@ -295,14 +306,14 @@ fn identity(
         (Some(ClaudeNative { id, session_id, profile }), _) => (id, profile, Some(session_id)),
         (_, Launch::Accepted { id, profile, .. }) => (id, profile, None),
         _ => {
-            process::query(command(profile).current_dir(&run.repo).args(["agents", "--json", "--all"]), deadline)?;
+            process::query(job_control(profile).args(["agents", "--json", "--all"]), deadline)?;
             bail!(UnknownError(
                 UnknownCause::IdentityMismatch,
                 "no recorded Claude identity; inspect launch facts before attaching".into()
             ));
         }
     };
-    let a = agents(profile.as_deref(), &run.repo, deadline)?.into_iter().find(|a| &a.id == id).ok_or_else(|| {
+    let a = agents(profile.as_deref(), deadline)?.into_iter().find(|a| &a.id == id).ok_or_else(|| {
         UnknownError(UnknownCause::IdentityMismatch, format!("recorded Claude id {id} absent from agents"))
     })?;
     ensure!(
