@@ -1,6 +1,6 @@
 # Architecture
 
-herder is a Rust CLI for a coordinator running Claude, Vibe or Codex workers.
+herder is a Rust CLI for a coordinator running Claude, Vibe, Codex, or Antigravity (`agy`) workers.
 It launches and tracks workers, reads their reports, and records verification.
 The coordinator chooses the executor and model, reviews results, and handles
 approval and publication. See [`src/main.rs`](../src/main.rs) and
@@ -95,6 +95,11 @@ status and resume scripts, parses their evidence, and checks native identity.
 Vibe and Codex launch and resume clear inherited Rex session variables. Models
 and extra executor arguments are recorded and passed again on resume.
 
+`src/scripts.rs` also runs the Antigravity launch and status scripts. The launch
+script starts a background process and reads its conversation ID from the first
+JSON event. The status script reads the event stream and checks the process.
+Herder has no Antigravity resume adapter.
+
 Claude uses its CLI directly through [`src/claude.rs`](../src/claude.rs):
 `claude --bg` starts or resumes a session, `claude agents` supplies status,
 and `claude stop` stops it. The chosen profile is recorded and reused. Claude
@@ -107,7 +112,7 @@ scripts with executable `<owner>/scripts/<name>.sh` files. The override applies
 to both shared and executor scripts. Codex resume overrides must write the
 numbered `events<N>.jsonl` stream used to confirm the thread. `herder doctor`
 checks the required files and tools. In a Rex session, `--pane` adds a Claude
-attach pane or a Vibe/Codex wait pane. Rex is optional.
+attach pane or a wait pane for Vibe, Codex, or Antigravity. Rex is optional.
 
 ## Verification
 

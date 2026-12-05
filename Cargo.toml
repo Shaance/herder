@@ -2,7 +2,7 @@
 name = "herder"
 version = "0.11.0"
 edition = "2024"
-description = "Dispatch, track and verify agent workers (Claude, Vibe, Codex) from any coordinating agent"
+description = "Dispatch, track and verify coding agents from your terminal"
 repository = "https://github.com/Shaance/herder"
 readme = "README.md"
 exclude = ["/.github", "/docs/assets", "/docs/plans", "/packaging"]
