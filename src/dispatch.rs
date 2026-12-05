@@ -172,7 +172,7 @@ pub(crate) fn dispatch(
     let models = match models {
         Models::Single(model) => {
             if accept_with.is_some() {
-                crate::guard::require_external_state(&repo, &store.root)?;
+                crate::guard::require_external_state(&repo, store.root())?;
             }
             let target = resolve_target()?;
             let bytes = if handoff {
@@ -211,7 +211,7 @@ pub(crate) fn dispatch(
                 None
             };
             let accept_with = accept_with.as_deref().map(|path| crate::guard::host_check(&repo, path)).transpose()?;
-            lint_snapshot(&bytes, &mode, &repo, &store.root)?;
+            lint_snapshot(&bytes, &mode, &repo, store.root())?;
             let (id, mut locked, lifecycle, (mut baseline_commit, dispatch_dirty, dispatch_staged)) =
                 stage(&bytes, accept_with.is_some(), target.executor())?;
             let slot = accept_with.is_some().then(|| Slot::lock(store, &repo)).transpose()?;
@@ -265,7 +265,7 @@ pub(crate) fn dispatch(
     };
     let target = resolve_target()?;
     let bytes = read_unkeyed()?;
-    lint_snapshot(&bytes, &mode, &repo, &store.root)?;
+    lint_snapshot(&bytes, &mode, &repo, store.root())?;
     let (mut runs, mut code, mut error) = (vec![], 0, None);
     for model in models {
         let name = name.as_ref().map(|name| format!("{name}-{model}"));

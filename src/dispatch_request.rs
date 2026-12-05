@@ -44,7 +44,7 @@ impl DispatchRequest {
         let name = format!("{:x}.json", address.finalize());
         let mut digest = Sha256::new();
         serde_json::to_writer(&mut digest, payload)?;
-        Ok(Self { receipt: store.root.join("requests").join(name), payload_hash: format!("{:x}", digest.finalize()) })
+        Ok(Self { receipt: store.root().join("requests").join(name), payload_hash: format!("{:x}", digest.finalize()) })
     }
 
     pub fn existing(&self) -> Result<Option<String>> {
@@ -101,7 +101,7 @@ mod tests {
     #[test]
     fn concurrent_claims_choose_one_owner_and_survive_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store { root: dir.path().to_owned() };
+        let store = Store::at(dir.path().to_owned()).unwrap();
         let make = || DispatchRequest::new(&store, Path::new("/repo"), "review/42", &("high", "brief")).unwrap();
         let gate = Barrier::new(5);
         assert!(make().existing().unwrap().is_none());

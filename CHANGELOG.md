@@ -4,6 +4,7 @@ All notable changes to herder are listed here. herder follows [Semantic Versioni
 
 ## Unreleased
 
+- A state directory or doctor skills path that is not valid UTF-8 now fails with an operational error (exit 1) instead of crashing human or JSON output.
 - The MCP `verify` tool reports a protocol error instead of a pass when the CLI's verified reply lacks a verdict.
 - Observing or stopping a Claude run no longer fails after its repository or worktree directory has been deleted.
 

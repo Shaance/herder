@@ -1,5 +1,5 @@
 use crate::{domain::Run, process::home};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     env, fmt, fs,
     io::{ErrorKind, Read},
@@ -23,7 +23,7 @@ impl fmt::Display for RunId {
 }
 
 pub struct Store {
-    pub root: PathBuf,
+    root: String,
 }
 
 #[derive(Debug)]
@@ -79,13 +79,27 @@ impl Drop for LockedRun {
 }
 impl Store {
     pub fn new() -> Result<Self> {
-        Ok(Self {
-            root: std::path::absolute(
-                env::var_os("HERDER_STATE_DIR")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| home().join(".local/state/herder")),
-            )?,
-        })
+        Self::at(std::path::absolute(
+            env::var_os("HERDER_STATE_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state/herder")),
+        )?)
+    }
+    pub fn at(root: PathBuf) -> Result<Self> {
+        let root = root
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow!("Herder state directory path contains invalid UTF-8 characters"))?;
+        Ok(Self { root })
+    }
+    pub fn root(&self) -> &Path {
+        Path::new(&self.root)
+    }
+    pub fn root_text(&self) -> &str {
+        &self.root
+    }
+    /// Text path of `name` inside the run directory, joined like `Path::join`.
+    pub fn run_file(&self, id: &RunId, name: &str) -> String {
+        let separator = if self.root.ends_with('/') { "" } else { "/" };
+        format!("{}{separator}runs/{}/{name}", self.root, id.0)
     }
     pub fn from_run_dir(dir: &Path) -> Result<(Self, RunId)> {
         ensure!(dir.is_absolute(), "--run-dir must be an absolute path");
@@ -94,7 +108,7 @@ impl Store {
         let id = dir.file_name().and_then(|name| name.to_str()).and_then(RunId::parse);
         let root = dir.parent().filter(|path| path.file_name().is_some_and(|name| name == "runs"));
         match (id, root.and_then(Path::parent)) {
-            (Some(id), Some(root)) => Ok((Self { root: root.to_path_buf() }, id)),
+            (Some(id), Some(root)) => Ok((Self::at(root.to_path_buf())?, id)),
             _ => anyhow::bail!("--run-dir must name a directory under <state>/runs"),
         }
     }
@@ -177,7 +191,7 @@ impl Store {
             None
         };
         let lock =
-            LockedRun::try_acquire(self.dir(id), &self.root, create_lock).with_context(|| format!("run {id}"))?;
+            LockedRun::try_acquire(self.dir(id), self.root(), create_lock).with_context(|| format!("run {id}"))?;
         let run = match preview {
             Some(run) if lock.is_none() => run,
             _ => load()?,
@@ -185,10 +199,10 @@ impl Store {
         Ok(matches(&run).then_some((lock, run)))
     }
     pub fn dir(&self, id: &RunId) -> PathBuf {
-        self.root.join("runs").join(&id.0)
+        self.root().join("runs").join(&id.0)
     }
     pub fn create(&self) -> Result<(RunId, LockedRun)> {
-        fs::create_dir_all(self.root.join("runs"))?;
+        fs::create_dir_all(self.root().join("runs"))?;
         let mut random = fs::File::open("/dev/urandom")?;
         loop {
             let mut bytes = [0; 2];
@@ -203,7 +217,7 @@ impl Store {
     }
 
     fn stage(&self, id: &RunId) -> Result<Option<LockedRun>> {
-        let dir = self.root.join("runs").join(format!(".{id}.pending"));
+        let dir = self.root().join("runs").join(format!(".{id}.pending"));
         match fs::create_dir(&dir) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => return Ok(None),
@@ -218,7 +232,7 @@ impl Store {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        Ok(Some(LockedRun::try_acquire(dir, &self.root, true)?.context("new run is already locked")?))
+        Ok(Some(LockedRun::try_acquire(dir, self.root(), true)?.context("new run is already locked")?))
     }
     pub fn publish(&self, locked: &mut LockedRun, run: &Run, dir: &Path) -> Result<()> {
         locked.save(run)?;
@@ -246,7 +260,7 @@ impl Store {
         }
     }
     pub fn try_lock(&self, id: &RunId) -> Result<Option<LockedRun>> {
-        LockedRun::try_acquire(self.dir(id), &self.root, true).with_context(|| format!("run {id}"))
+        LockedRun::try_acquire(self.dir(id), self.root(), true).with_context(|| format!("run {id}"))
     }
     pub fn load(&self, id: &RunId) -> Result<Run> {
         load(&self.dir(id))
@@ -267,7 +281,7 @@ impl Store {
     }
 
     fn run_dirs(&self) -> Result<Option<fs::ReadDir>> {
-        match fs::read_dir(self.root.join("runs")) {
+        match fs::read_dir(self.root().join("runs")) {
             Ok(entries) => Ok(Some(entries)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).context("cannot read Herder runs directory"),
@@ -347,10 +361,10 @@ mod tests {
     #[test]
     fn staging_never_reuses_a_published_or_reserved_candidate() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Store { root: temp.path().into() };
+        let store = Store::at(temp.path().into()).unwrap();
         let id = RunId("20261126-163000-abcd".into());
         fs::create_dir_all(store.dir(&id)).unwrap();
-        let pending = store.root.join("runs/.20261126-163000-abcd.pending");
+        let pending = store.root().join("runs/.20261126-163000-abcd.pending");
         assert!(store.stage(&id).unwrap().is_none());
         assert!(!pending.exists());
         fs::remove_dir(store.dir(&id)).unwrap();

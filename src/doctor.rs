@@ -3,15 +3,18 @@ use crate::{
     process::{self, Script},
     scripts::ScriptExecutor,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow};
 use clap::ValueEnum;
 use serde::Serialize;
-use std::{path::PathBuf, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 #[derive(Serialize)]
 pub struct Doctor {
     pub executors: Vec<ExecutorChecks>,
-    pub claude_profile: Option<PathBuf>,
+    pub claude_profile: Option<String>,
     pub profile_resolution: &'static str,
     pub rex: CheckStatus,
 }
@@ -24,7 +27,7 @@ pub struct ExecutorChecks {
 
 #[derive(Serialize)]
 pub struct DoctorCheck {
-    pub item: PathBuf,
+    pub item: String,
     #[serde(flatten)]
     pub status: CheckStatus,
 }
@@ -51,13 +54,18 @@ impl Serialize for CheckStatus {
 }
 
 pub fn run(executor: Option<Executor>, profile: Option<PathBuf>) -> Result<(Doctor, i32)> {
-    let profile = process::profile(profile)?;
-    ensure!(
-        profile.as_ref().is_none_or(|path| path.to_str().is_some()),
-        "Claude profile path contains invalid UTF-8 characters"
-    );
+    let profile = process::profile(profile)?
+        .map(|path| {
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| anyhow!("Claude profile path contains invalid UTF-8 characters"))
+        })
+        .transpose()?;
+    let skills_dir = std::env::var_os("HERDER_SKILLS_DIR")
+        .map(|dir| dir.into_string().map_err(|_| anyhow!("HERDER_SKILLS_DIR contains invalid UTF-8 characters")))
+        .transpose()?;
+    let override_set = skills_dir.is_some();
     let mut executors = vec![];
-    let override_set = std::env::var_os("HERDER_SKILLS_DIR").is_some();
     for &e in executor.as_ref().map_or(Executor::value_variants(), std::slice::from_ref) {
         let name = e.as_str();
         let adapter = ScriptExecutor::for_executor(e);
@@ -73,16 +81,18 @@ pub fn run(executor: Option<Executor>, profile: Option<PathBuf>) -> Result<(Doct
             });
             checks.push(DoctorCheck { item: exe.into(), status });
         }
-        if override_set {
+        if let Some(dir) = &skills_dir {
             let mut scripts = vec![Script::CheckBrief, Script::CollectEvidence];
             if let Some(adapter) = adapter {
                 scripts.extend([adapter.launch_script, adapter.status_script]);
                 scripts.extend(adapter.resume_script);
             }
             for script in scripts {
-                let path = PathBuf::from(process::script(script).get_program());
-                let status = CheckStatus::from_probe(process::executable(&path), || {
-                    format!("restore executable {} or set HERDER_SKILLS_DIR to the skills directory", path.display())
+                // Joined like `Path::join`, so the item names the program `process::script` runs.
+                let separator = if dir.is_empty() || dir.ends_with('/') { "" } else { "/" };
+                let path = format!("{dir}{separator}{}", script.relative_path());
+                let status = CheckStatus::from_probe(process::executable(Path::new(&path)), || {
+                    format!("restore executable {path} or set HERDER_SKILLS_DIR to the skills directory")
                 });
                 checks.push(DoctorCheck { item: path, status });
             }

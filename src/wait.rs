@@ -128,15 +128,15 @@ pub(crate) fn wait(
                 && (state == State::Running || reported[index].is_some())
             {
                 let attempt = run.launch_attempt();
-                let path = dir.join(run.launch_report_name());
-                if store::nonempty_report_metadata(&path).is_none() {
+                let path = observed_store.run_file(id, &run.launch_report_name());
+                if store::nonempty_report_metadata(Path::new(&path)).is_none() {
                     reported[index] = None;
                 } else if refreshed
                     && state == State::Running
                     && reported[index] != Some(attempt)
-                    && store::report(&path).is_ok_and(|content| content.is_some_and(|text| !text.is_empty()))
+                    && store::report(Path::new(&path)).is_ok_and(|content| content.is_some_and(|text| !text.is_empty()))
                 {
-                    eprintln!("{id} attempt {attempt}: report available at {}", path.to_string_lossy().escape_debug());
+                    eprintln!("{id} attempt {attempt}: report available at {}", path.escape_debug());
                     reported[index] = Some(attempt);
                 }
             }
@@ -158,11 +158,12 @@ pub(crate) fn wait(
             (!met).then_some(if unknown { "unknown state at timeout: inspect run evidence" } else { "wait timed out" });
         let runs = data
             .into_iter()
-            .map(|(run, observation, dir, refreshed)| {
+            .zip(ids)
+            .map(|((run, observation, dir, refreshed), id)| {
                 let state = observation.state();
                 let progress = (!met && matches!(state, State::Starting | State::Running | State::Unknown))
                     .then(|| crate::progress::last(&run, &observation, &dir, refreshed));
-                let report_path = dir.join(run.report_name());
+                let report_path = observed_store.run_file(id, &run.report_name());
                 let attempt = repo.map(|_| run.launch_attempt());
                 WaitEntry { id: run.id, name: run.name, state, attempt, report_path, progress }
             })

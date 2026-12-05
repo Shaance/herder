@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::{io::IsTerminal, path::Path};
+use std::io::IsTerminal;
 
 pub fn emit(json_output: bool, result: Result<(Output, i32)>, failure_code: i32) -> ! {
     let (data, error, code) = match result {
@@ -113,12 +113,12 @@ fn human(output: &Output) {
         Output::Doctor(doctor) => {
             for executor in &doctor.executors {
                 for check in &executor.checks {
-                    let item = format!("{}: {}", executor.executor.as_str(), path_text(&check.item).escape_debug());
+                    let item = format!("{}: {}", executor.executor.as_str(), check.item.escape_debug());
                     print_check(&item, &check.status);
                 }
             }
             if doctor.executors.iter().any(|e| e.executor == Executor::Claude) {
-                let profile = doctor.claude_profile.as_deref().map(path_text).unwrap_or("none");
+                let profile = doctor.claude_profile.as_deref().unwrap_or("none");
                 println!("claude profile: {}", profile.escape_debug());
             }
             print_check("rex", &doctor.rex);
@@ -182,7 +182,7 @@ fn human(output: &Output) {
                     run.id.escape_debug(),
                     run.name.escape_debug().to_string().escape_debug(),
                     run.state.as_str(),
-                    path_text(&run.report_path).escape_debug()
+                    run.report_path.escape_debug()
                 );
             }
             if let Some(message) = message {
@@ -269,7 +269,7 @@ fn human(output: &Output) {
                 match tail {
                     Some(Tail::Unavailable(_, message) | Tail::NoStream(message)) => println!("{message}"),
                     Some(Tail::Lines(path, lines)) => {
-                        println!("tail: {}", path.display());
+                        println!("tail: {path}");
                         for line in lines {
                             println!("  {line}");
                         }
@@ -278,7 +278,7 @@ fn human(output: &Output) {
                 }
             }
             RunDetail::Report { path, content } => {
-                println!("{}", path_text(path));
+                println!("{path}");
                 if let Some(content) = content {
                     print!("{content}");
                 } else {
@@ -408,13 +408,6 @@ fn verification_text(name: &str, verification: &FreshVerification, color: bool) 
 
 pub fn wait_progress(run: &Run, state: State) {
     println!("{}\t{}\t{}", run.id, run.name.escape_debug(), state.as_str());
-}
-
-pub fn path_text(path: &Path) -> &str {
-    // Match Serde's Path serialization error before a typed output is returned.
-    path.to_str()
-        .ok_or_else(|| <serde_json::Error as serde::ser::Error>::custom("path contains invalid UTF-8 characters"))
-        .unwrap()
 }
 
 fn print_check(item: &str, status: &CheckStatus) {
