@@ -2,6 +2,72 @@
 
 This page describes the CLI's behavior and operational limits. For the run record and implementation design, see [architecture](architecture.md).
 
+## Set up your executor
+
+Install and sign in to the executor CLI on the machine where Herder runs. Run
+`herder doctor --executor <id>` to check local tools and adapters. Doctor does
+not launch a worker or verify your sign-in. Keep briefs outside the Git checkout
+so they do not count as worker changes.
+
+### Executor claude
+
+Install Claude Code (`claude`), sign in, and open it in the target checkout to
+approve workspace trust. For a first review, run `herder dispatch --executor
+claude --mode review --brief /tmp/review.md --repo .` with a [review brief](#paired-reviews).
+Claude relies on the brief's read-only instruction. See [profiles and resume](#claude-identity-profiles-and-resume)
+if you use more than one account or want to continue a run.
+
+### Executor codex
+
+Install and sign in to Codex (`codex`). For a first review, follow the
+[Codex review walkthrough](../README.md#get-a-read-only-codex-review-from-claude-code)
+or run `herder dispatch --executor codex --mode review --brief /tmp/review.md
+--repo .` with a [review brief](#paired-reviews). Herder runs Codex reviews in a
+read-only sandbox and supports [resuming the recorded session](#resume-retry-and-request-ids).
+
+### Executor vibe
+
+Install Mistral Vibe (`vibe`) and configure your account in Vibe. For a first
+review, run `herder dispatch --executor vibe --mode review --brief /tmp/review.md
+--repo .` with a [review brief](#paired-reviews). Vibe runs without interactive
+approval, so the brief's read-only instruction is the only constraint Herder
+adds for reviews. Herder supports [resuming the recorded session](#resume-retry-and-request-ids).
+
+### Executor agy
+
+Install Google's Antigravity CLI (`agy`). To use your Google account, run `agy`
+in a terminal and sign in as the same OS user who will run Herder. Antigravity
+reuses that sign-in for background runs; you do not need a Gemini API key with
+Google sign-in.
+
+Herder skips interactive permission prompts in both direct and review mode.
+Reviews use plan mode, which is not a read-only sandbox. `--check true` without
+`--path` audits Git-visible changes after the review; it cannot prevent writes.
+
+From the Git checkout you want reviewed:
+
+```sh
+brief=$(mktemp "${TMPDIR:-/tmp}/herder-agy-review.XXXXXX")
+cat > "$brief" <<'BRIEF'
+<task>Review the staged and unstaged diff for regressions and missing tests.</task>
+<action_safety>Read only. Do not edit files, commit, or push.</action_safety>
+<default_follow_through_policy>Report any blocker instead of changing the checkout.</default_follow_through_policy>
+<structured_output_contract>List findings with file and line references, or say none found.</structured_output_contract>
+BRIEF
+herder dispatch --executor agy --mode review --model gemini-4-neon-high \
+  --brief "$brief" --repo . --check true
+```
+
+Open the findings with `herder report <run-id>` using the ID from dispatch. If
+Antigravity reports an authentication error, reopen `agy` on the worker machine,
+sign in, and dispatch again.
+
+Use `--executor agy` with `dispatch` or `handoff`. Pass an Antigravity model slug with `--model` and choose the reasoning level in
+the slug. Herder rejects `--effort` and arguments after `--` for `agy`. To
+continue an Antigravity run, dispatch a new run with the relevant context in its
+brief. `herder resume` does not reopen the agent session. A supported terminal
+can still [restore the wait view](#terminal-resume) for the recorded run.
+
 ## JSON output and exit codes
 
 Every command accepts `--json` and returns an envelope: `{ "ok": boolean, "data": object|null, "error": string|null }`. Operational findings, including failed launches, verification failures, missing reports and doctor gaps, remain in `data`; invocation errors use `error`. Exit codes are 0 for success, 1 for operational failure and 2 for usage error. No herder command prompts. Use `herder <command> --help` for flags and examples.
@@ -12,7 +78,7 @@ Single-run replies (`status`, `report`, `stop`, `resume` and ordinary `verify`) 
 
 A successful status query can report `unknown`; inspect its evidence before acting. Unknown observations include a `cause` in JSON and a `cause: <value>` line in human `herder status` output. The causes are `query_failed`, `identity_mismatch`, `record_disagrees`, `unrecognized_status` and `unconfirmed`; other states omit the cause.
 
-Executor queries time out after ten seconds with `unknown` evidence. Existing reports remain readable. Claude completion requires a terminal executor state. Codex and Vibe outcomes follow their status script verdicts, so correctness also depends on those scripts. Their evidence includes `stream_age_s`, the seconds since the event stream last changed. For a live Codex run, `running_command:` names a started command that has not completed.
+Executor queries time out after ten seconds with `unknown` evidence. Existing reports remain readable. Claude completion requires a terminal executor state. Codex, Vibe, and Antigravity outcomes follow their status script verdicts, so correctness also depends on those scripts. Their evidence includes `stream_age_s`, the seconds since the event stream last changed. For a live Codex run, `running_command:` names a started command that has not completed.
 
 ## Run record, storage and locking
 
@@ -63,7 +129,7 @@ The view suggests a next action. For an assignment without a link, check for the
 
 `herder wait <run>...` polls every five seconds and returns when any run settles; `--all` waits for every listed run. Finished, failed, stopped and blocked count as settled. When the wait condition is met, the command exits 0 if every settled run at return is finished and 1 if any is failed, stopped or blocked. An unknown observation can clear during polling and does not itself end the wait. Without `--all`, a settled run can satisfy the wait while another remains unknown. If the wait condition is not met at timeout, the command exits 1. The default timeout is 3600 seconds. Human output shows state changes; final human and JSON output includes every run's ID, name, state and current report path.
 
-`herder wait --run-dir PATH` observes one exact run. Supply its canonical absolute `STATE_DIR/runs/RUN_ID` path without positional targets or `--repo`. The run directory supplies the store and ID. Codex and Vibe observations in this mode use the embedded status adapters, regardless of `HERDER_SKILLS_DIR`.
+`herder wait --run-dir PATH` observes one exact run. Supply its canonical absolute `STATE_DIR/runs/RUN_ID` path without positional targets or `--repo`. The run directory supplies the store and ID. Codex, Vibe, and Antigravity observations in this mode use the embedded status adapters, regardless of `HERDER_SKILLS_DIR`.
 
 While a Claude worker is running, human `wait` output shows the report path on stderr when a poll finds a readable report for the observed attempt. The wait continues tracking the worker. For a pending resume, this notice can point to the new attempt's report while `herder report` still reads the last accepted attempt.
 
@@ -73,9 +139,9 @@ On timeout, human stderr reports the last available progress for each unsettled 
 
 A foreground, interactive wait for one run can report a restart command to a terminal that supports the [Program Resume Protocol (OSC 7577)](https://www.superlogical.com/rex/docs/build/program-resume). Herder resolves the ID, unique name, or `--run-dir` first. The restart command uses the selected run's canonical directory and starts a fresh wait with the default timeout. The terminal decides whether to replay it.
 
-For Claude, Herder reports after a fresh status check matches a running worker's recorded short ID, full session ID, and checkout under its saved profile. It withdraws the record if that identity becomes invalid or the worker enters a pending resume, and can publish it again after a fresh match to the same worker. The restored terminal needs `claude` on `PATH`. For Codex and Vibe, reporting uses the embedded status scripts and the restored terminal needs `jq` on `PATH`. An exact-directory wait for either scripted executor reports a missing `jq` before polling.
+For Claude, Herder reports after a fresh status check matches a running worker's recorded short ID, full session ID, and checkout under its saved profile. It withdraws the record if that identity becomes invalid or the worker enters a pending resume, and can publish it again after a fresh match to the same worker. The restored terminal needs `claude` on `PATH`. For Codex, Vibe, and Antigravity, reporting uses the embedded status scripts and the restored terminal needs `jq` on `PATH`. An exact-directory wait for a scripted executor reports a missing `jq` before polling.
 
-Reporting applies to human output with the default timeout. Scoped waits, `--all`, multiple runs, and positional Codex or Vibe waits using `HERDER_SKILLS_DIR` continue as ordinary waits. Herder clears the record on completion or Ctrl-C and refreshes it when continued in the foreground. A hangup or termination leaves it available to the terminal. Herder keeps the protocol token out of child commands.
+Reporting applies to human output with the default timeout. Scoped waits, `--all`, multiple runs, and positional waits for a scripted executor using `HERDER_SKILLS_DIR` continue as ordinary waits. Herder clears the record on completion or Ctrl-C and refreshes it when continued in the foreground. A hangup or termination leaves it available to the terminal. Herder keeps the protocol token out of child commands.
 
 ## List runs
 
@@ -85,7 +151,7 @@ Reporting applies to human output with the default timeout. Scoped waits, `--all
 
 Prefer briefs outside `--repo`. Dispatch reads the brief once and stages exactly the bytes it linted for every model, so editing or deleting it during a dispatch changes nothing; a custom linter receives a private snapshot path. A brief that is not a regular, nonempty file is passed to the linter unread. A dirty or changed Git path that is not valid UTF-8 stops dispatch, or fails the scope check, naming the path. Files already dirty at dispatch are excluded from verify scope only while their contents and their staged state relative to `HEAD` remain unchanged; runs dispatched by older versions compare contents only. A direct-mode brief requires `<task>`, `<workstream_contract>`, `<implementation_authority>`, `<action_safety>`, `<default_follow_through_policy>`, `<verification_loop>`, `<economy_contract>` and `<structured_output_contract>` blocks. Name authorized paths and rejected alternatives in the brief.
 
-Extra dispatch arguments after `--` go to the executor, including Vibe arguments past its launcher's separator. They are recorded and replayed with `--model` on Vibe and Codex resume. Herder Vibe runs are auto-approve only. Launcher gate exit 3 leaves the launch pending for observation. Herder returns 0 unless immediate Codex resume observation detects an identity conflict, which exits 1.
+For executors other than `agy`, extra dispatch arguments after `--` go to the executor, including Vibe arguments past its launcher's separator. They are recorded and replayed with `--model` on Vibe and Codex resume. Herder Vibe runs are auto-approve only. Launcher gate exit 3 leaves the launch pending for observation. Herder returns 0 unless immediate Codex resume observation detects an identity conflict, which exits 1.
 
 Dispatch and handoff accept `--effort <LEVEL>` for Codex and Claude. Accepted levels are `low`, `medium`, `high`, `xhigh`, `max` and `ultra`. The executor determines which levels a model supports. Its configured default applies when both herder's `--effort` and native effort arguments are omitted. With the herder flag omitted, native effort arguments after `--` are forwarded and `requested_effort` remains empty. Vibe uses the selected model alias's `thinking` setting in `config.toml`. Herder rejects a request that also sets native effort after `--`. Codex receives the requested effort on each launch and resume. Claude receives it at launch and resumes with the saved session options.
 
@@ -150,7 +216,7 @@ Use `launchctl print "$service/dev.shaance.herder-claude-pressure"` to check the
 
 ## Stop
 
-Stop requires a running or blocked worker with a matching recorded identity. Claude uses `claude stop`; Vibe and Codex receive TERM only after the PID's command matches the run. Stop waits briefly for exit. If exit is not confirmed, it reports `stop sent` with exit 0; use status to confirm.
+Stop requires a running or blocked worker with a matching recorded identity. Claude uses `claude stop`; Vibe, Codex, and Antigravity receive TERM only after the PID's command matches the run. Stop waits briefly for exit. If exit is not confirmed, it reports `stop sent` with exit 0; use status to confirm.
 
 If Herder refuses to stop a live Codex candidate because its thread ID conflicts, inspect the process, stop it manually, and dispatch a fresh run.
 
@@ -196,7 +262,7 @@ Handoff launches a continuation only: it does not transfer hidden conversation, 
 
 ## Rex panes and environment
 
-[Rex](https://superlogical.com) is a macOS terminal in invite-only public beta. `--pane` opens a Claude attach pane or starts `herder wait` in a new pane for a Vibe or Codex worker. A finished Claude worker may be released while its pane is open. Run `claude attach <native-id>` again to reopen that session, or use `herder resume` to send the next work order. The initial wait pane closes when the wait exits. A restored wait can return to a shell and leave its output visible. Vibe and Codex launch and resume scripts receive no inherited `REX_SESSION`, `REX_BLOCK` or `REX_SERVER`.
+[Rex](https://superlogical.com) is a macOS terminal in invite-only public beta. `--pane` opens a Claude attach pane or starts `herder wait` in a new pane for a Vibe, Codex, or Antigravity worker. A finished Claude worker may be released while its pane is open. Run `claude attach <native-id>` again to reopen that session, or use `herder resume` to send the next work order. The initial wait pane closes when the wait exits. A restored wait can return to a shell and leave its output visible. Vibe and Codex launch and resume scripts receive no inherited `REX_SESSION`, `REX_BLOCK` or `REX_SERVER`.
 
 To opt in to restoring eligible waits after a Rex server restart, add a trust rule to your [Rex configuration](https://www.superlogical.com/rex/docs/customize/resume-rules).
 

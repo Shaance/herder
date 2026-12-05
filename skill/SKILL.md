@@ -121,22 +121,21 @@ flag resume with the launcher's default. Start a fresh review when you need read
 enforcement for an older run. Claude and Vibe review runs rely on the brief's read-only
 instruction alone. Vibe runs with `--auto-approve`.
 
-## Antigravity CLI reviews
+## Antigravity CLI (`agy`)
 
-`herder doctor --executor agy` checks the local executables. For Google OAuth,
-sign in once with interactive `agy` on the worker host under the same OS user.
-The headless worker uses Antigravity’s saved credentials. Choose the reasoning
-level in `--model`.
+Use the Herder CLI for Antigravity. MCP `delegate` launches Codex reviews only.
+[Antigravity setup and flags](../docs/reference.md#executor-agy) cover
+sign-in and the first review. `herder doctor --executor agy` checks the tools;
+it does not check credentials. Pass the model slug in `--model`.
 
 ```sh
 herder dispatch --executor agy --mode review --model gemini-4-neon-high --brief /tmp/review.md --repo . --check true
 ```
 
-Review uses Antigravity's plan mode. Keeping shell commands read-only relies on
-the model honoring plan mode and the brief, as with Vibe's read-only instructions.
-Checked dispatch without `--path` flags any new Git-visible checkout change.
-Use a fresh dispatch to continue an Agy run. Extra arguments after `--` are
-rejected.
+Keep the brief outside the checkout and tell the worker to stay read-only.
+Herder uses plan mode and skips interactive permission prompts. Checked dispatch
+without `--path` audits Git-visible changes after the worker finishes. For a
+follow-up, start a fresh dispatch with the context from the previous run.
 
 For Vibe, Codex, and Agy, `herder stop` sends TERM to the worker and its visible
 descendants. It sends KILL to surviving recorded descendants after a short grace

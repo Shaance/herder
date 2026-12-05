@@ -14,9 +14,13 @@ cargo test --locked
 
 The CI `msrv` job runs `cargo +1.89 check --all-targets --locked` on Linux.
 
-Tests use stub executors and temporary state. Tests must never invoke real Claude, Codex or Vibe executors or use the network.
+Tests use stub executors and temporary state. Tests must never invoke real executors or use the network.
 
 ## Changes and pull requests
+
+When adding or removing a `--executor` value, update [Set up your executor](docs/reference.md#set-up-your-executor).
+Keep the `### Executor <id>` heading format so `cargo test` can match each section to the CLI.
+Document sign-in, a first run, approval or sandbox limits, and how to continue.
 
 - Follow the [Design rules](docs/architecture.md#design-rules). Preserve the JSON envelopes, exit codes and `run.json` contracts, or document deliberate changes in the [reference](docs/reference.md).
 - Make changes to the scripts in `vendor/ai-skills/` upstream, then refresh the copies as described in [SOURCE.md](vendor/ai-skills/SOURCE.md).

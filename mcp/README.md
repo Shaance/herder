@@ -91,6 +91,9 @@ If either reported path differs, set `--repo` to the intended Git root in the cl
 
 ## Review and recovery
 
+Use the [Herder CLI for Antigravity (`agy`)](../docs/reference.md#executor-agy).
+MCP `delegate` launches Codex reviews only.
+
 Call `checkout` when starting in a new worktree. Compare its `repo` with the result of `git rev-parse --show-toplevel` in the directory where you intend the worker to run. Two linked worktrees can have the same HEAD. Supplying the intended root as `expected_checkout.repo` on `delegate` catches a registration that points to the other one. Optionally include `branch` or the full `head` commit to pin the review more precisely.
 
 - `delegate` takes a coordination goal, fresh run name, task, acceptance criteria, and optional constraints. It launches one sandboxed Codex review and uses Codex quota. The coordinator needs permission to spend quota for the goal. Save the run ID even if the launch reports an error.

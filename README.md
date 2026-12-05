@@ -1,6 +1,6 @@
 # herder
 
-Herder is a local Rust CLI that lets you or your coding agent delegate work to Claude Code, Codex, Mistral Vibe, and Google's Antigravity CLI. Track each run, verify that edits stayed within the allowed paths, and run your own checks.
+Herder is a local Rust CLI that lets you or your coding agent delegate work to Claude Code, Codex, Mistral Vibe, and Google's Antigravity CLI (`agy`). Track each run, verify that edits stayed within the allowed paths, and run your own checks.
 
 ## Get a read-only Codex review from Claude Code
 
@@ -109,11 +109,12 @@ The skill teaches your agent the brief format and the dispatch, wait, report and
 
 ## Quick start
 
-You also need bash, jq, perl, git and the executor CLIs you use (`codex`, `vibe`, `claude`, or `agy`). This example checks Codex. To download the binary or build from source instead, see [Use it from your agent](#use-it-from-your-agent).
+[Set up your executor](docs/reference.md#set-up-your-executor)
+
+Herder also needs Bash, jq, Perl, and Git. Install it on macOS with Homebrew, or see [other installation options](#use-it-from-your-agent).
 
 ```sh
 brew install shaance/tap/herder
-herder doctor --executor codex
 ```
 
 <details>
@@ -148,22 +149,6 @@ herder verify module-comment --check 'cargo test'
 Wait also returns for blocked or failed runs; inspect `herder status module-comment` before continuing if the worker has not finished. While a Claude worker is still running, `herder wait` shows where to read its report as soon as a poll finds it. Review the evidence before publishing. For review mode, use `--mode review` and include `<task>`, `<action_safety>`, `<default_follow_through_policy>` and `<structured_output_contract>` blocks; the brief must require read-only behavior.
 
 </details>
-
-### Review with Antigravity CLI
-
-Put `agy` on PATH and configure authentication in Antigravity. For Google OAuth,
-run `agy` interactively once to sign in. Herder launches headless workers using
-the credentials available to Antigravity under the same OS user.
-
-```sh
-herder dispatch --executor agy --mode review --model gemini-4-neon-high --brief /tmp/review.md --repo . --check true
-```
-
-As with Vibe reviews, keeping shell commands read-only relies on the model
-honoring the review instructions. Antigravity runs in plan mode. Checked dispatch
-without `--path` flags any new Git-visible checkout change. Choose the reasoning
-level in the model slug. Agy supports fresh dispatches only and takes no extra
-arguments after `--`.
 
 ## Why
 
@@ -245,11 +230,11 @@ and was already reparented to PID 1 before the snapshot can survive.
 
 ## Terminal resume
 
-An interactive `herder wait` for a confirmed Claude worker or one Codex or Vibe run can reopen the same recorded run after a restart in a terminal that supports the Program Resume Protocol (OSC 7577). See [terminal resume](https://github.com/Shaance/herder/blob/master/docs/reference.md#terminal-resume).
+An interactive `herder wait` for a confirmed Claude worker or one Codex, Vibe, or Antigravity run can restore the wait view after a restart in a terminal that supports the Program Resume Protocol (OSC 7577). See [terminal resume](https://github.com/Shaance/herder/blob/master/docs/reference.md#terminal-resume).
 
 ## Optional: Rex
 
-[Rex](https://superlogical.com) is a macOS terminal in invite-only public beta. In Rex, `--pane` opens a pane to attach to a Claude worker or wait for a Vibe or Codex worker. See [Rex panes and restore setup](https://github.com/Shaance/herder/blob/master/docs/reference.md#rex-panes-and-environment).
+[Rex](https://superlogical.com) is a macOS terminal in invite-only public beta. In Rex, `--pane` opens a pane to attach to a Claude worker or wait for a Vibe, Codex, or Antigravity worker. See [Rex panes and restore setup](https://github.com/Shaance/herder/blob/master/docs/reference.md#rex-panes-and-environment).
 
 ## Platform support
 

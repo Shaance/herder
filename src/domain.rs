@@ -411,6 +411,98 @@ pub fn reconcile(recorded: State, observed: Observation) -> Observation {
 mod tests {
     use super::*;
 
+    // This check owns only the heading and link conventions in the two guides.
+    fn guide_section<'a>(doc: &'a str, heading: &str) -> Result<Vec<&'a str>, String> {
+        let mut fence: Option<(char, usize)> = None;
+        let lines: Vec<_> = doc
+            .lines()
+            .filter(|line| {
+                let line = line.trim_start_matches(' ');
+                if let Some((marker, width)) = fence {
+                    let rest = line.trim_start_matches(marker);
+                    if line.len() - rest.len() >= width && rest.trim().is_empty() {
+                        fence = None;
+                    }
+                    return false;
+                }
+                if let Some(marker) = line.chars().next().filter(|c| matches!(c, '`' | '~')) {
+                    let width = line.len() - line.trim_start_matches(marker).len();
+                    if width >= 3 {
+                        fence = Some((marker, width));
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        let matches: Vec<_> = lines.iter().enumerate().filter(|(_, line)| **line == heading).collect();
+        let [(start, _)] = matches.as_slice() else {
+            return Err(format!("expected one {heading} heading, found {}", matches.len()));
+        };
+        let start = start + 1;
+        Ok(lines[start..].iter().copied().take_while(|line| !line.starts_with("## ")).collect())
+    }
+
+    fn check_executor_docs(readme: &str, reference: &str) -> Result<(), String> {
+        use clap::ValueEnum as _;
+
+        let quick_start = guide_section(readme, "## Quick start").map_err(|e| format!("README.md: {e}"))?;
+        let link = "[Set up your executor](docs/reference.md#set-up-your-executor)";
+        if !quick_start.contains(&link) {
+            return Err(format!("README.md Quick start: add {link}"));
+        }
+
+        let guide =
+            guide_section(reference, "## Set up your executor").map_err(|e| format!("docs/reference.md: {e}"))?;
+        let ids: Vec<_> = guide.iter().filter_map(|line| line.strip_prefix("### Executor ")).collect();
+        let expected: Vec<_> = Executor::value_variants().iter().filter_map(Executor::to_possible_value).collect();
+        for value in &expected {
+            let id = value.get_name();
+            let count = ids.iter().filter(|&&actual| actual == id).count();
+            if count != 1 {
+                return Err(format!(
+                    "docs/reference.md: expected one '### Executor {id}' heading in Set up your executor, found {count}"
+                ));
+            }
+        }
+        for id in ids {
+            if !expected.iter().any(|value| value.get_name() == id) {
+                return Err(format!(
+                    "docs/reference.md: remove or rename '### Executor {id}'; no such --executor value"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    const README: &str = include_str!("../README.md");
+    const REFERENCE: &str = include_str!("../docs/reference.md");
+
+    #[test]
+    fn every_cli_executor_has_a_discoverable_setup_section() {
+        check_executor_docs(README, REFERENCE).unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    #[test]
+    fn executor_docs_check_rejects_missing_duplicate_stale_and_misdirected_entries() {
+        let agy = "### Executor agy";
+        for (replacement, diagnostic) in [
+            ("### Antigravity CLI", "found 0"),
+            ("````md\n```\n### Executor agy\n````", "found 0"),
+            ("### Executor agy\n### Executor agy", "found 2"),
+            ("### Executor agy\n### Executor gemini", "no such --executor value"),
+        ] {
+            let reference = REFERENCE.replacen(agy, replacement, 1);
+            assert_ne!(reference, REFERENCE, "mutation must change the reference");
+            let error = check_executor_docs(README, &reference).unwrap_err();
+            assert!(error.contains(diagnostic), "{error}");
+        }
+        let reference = REFERENCE.replacen("## Set up your executor", "## Executor setup", 1);
+        assert!(check_executor_docs(README, &reference).unwrap_err().contains("expected one ## Set up your executor"));
+        let readme = README.replacen("docs/reference.md#set-up-your-executor", "docs/reference.md#executor-codex", 1);
+        assert!(check_executor_docs(&readme, REFERENCE).unwrap_err().starts_with("README.md Quick start:"));
+    }
+
     #[test]
     fn native_keeps_the_flat_run_json_shape() {
         let cases = [
