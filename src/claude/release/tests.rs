@@ -7,7 +7,7 @@ fn sweep_uses_current_pressure_and_only_releases_owned_quiet_workers() {
     const FIXTURE: &str = "HERDER_PRESSURE_TEST_DIR";
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
     if let Some(root) = std::env::var_os(FIXTURE).map(PathBuf::from) {
-        let store = Store { root: root.clone() };
+        let store = Store::at(root.clone()).unwrap();
         assert_eq!(sweep(&store, now, || Ok(false)).unwrap(), 0);
         assert!(!root.join("queried").exists());
         let mut samples = 0;

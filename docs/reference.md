@@ -16,7 +16,7 @@ Executor queries time out after ten seconds with `unknown` evidence. Existing re
 
 ## Run record, storage and locking
 
-State defaults to `~/.local/state/herder`; `HERDER_STATE_DIR` overrides it. Existing state is not moved automatically. `runs/<id>/run.json` owns recorded run facts, and scripts place evidence beside it. `input.md` is herder's brief copy; `final.md`, `final2.md` and so on are attempt reports.
+State defaults to `~/.local/state/herder`; `HERDER_STATE_DIR` overrides it. Existing state is not moved automatically. `runs/<id>/run.json` owns recorded run facts, and scripts place evidence beside it. `input.md` is herder's brief copy; `final.md`, `final2.md` and so on are attempt reports. The state directory, whether from `HERDER_STATE_DIR`, the default state root or `wait --run-dir`, and the `HERDER_SKILLS_DIR` that `doctor` checks must be valid UTF-8; otherwise herder exits 1 with an error.
 
 Run writes use temporary files and rename under a per-run `run.lock` advisory lock, including status recovery. Read commands never wait for that lock. While it is busy, they show recorded state and `run busy` evidence without saving. Commands that write the record wait up to two seconds for the lock, and launch gates retain it. Ordinary verification runs checks outside it, then locks, reloads and appends the original attempt's verdict. Protected verification holds it through the host check. Claude dispatch, resume, explicit stop and automatic release also serialize changes to the worker process with a separate per-run lock. During automatic release, `status`, `wait` and `verify` can proceed while `resume` waits for the old process to exit.
 

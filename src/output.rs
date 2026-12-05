@@ -56,15 +56,15 @@ pub enum LaunchOutcome {
 
 pub enum RunDetail {
     Status { dir: PathBuf, tail: Option<Tail> },
-    Report { path: PathBuf, content: Option<String> },
+    Report { path: String, content: Option<String> },
     Stop,
     Resume,
     Verify(FreshVerification),
 }
 
 pub enum Tail {
-    Lines(PathBuf, Vec<String>),
-    Unavailable(PathBuf, String),
+    Lines(String, Vec<String>),
+    Unavailable(String, String),
     NoStream(String),
 }
 
@@ -83,7 +83,7 @@ pub struct WaitEntry {
     pub state: State,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attempt: Option<NonZeroU32>,
-    pub report_path: PathBuf,
+    pub report_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<crate::progress::Progress>,
 }

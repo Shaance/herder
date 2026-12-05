@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 use std::{
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -1451,6 +1452,85 @@ fn doctor_reports_non_utf8_profile_as_an_operational_error() {
     assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result, json!({"ok":false,"data":null,"error":"Claude profile path contains invalid UTF-8 characters"}));
+}
+
+/// Runs `args` in human and `--json` mode and expects the same operational error in both.
+fn assert_operational_error(mut cmd: impl FnMut() -> Command, args: &[&OsStr], error: &str) {
+    let human = cmd().args(args).output().unwrap();
+    assert_eq!(human.status.code(), Some(1), "{args:?}: {}", String::from_utf8_lossy(&human.stderr));
+    assert!(human.stdout.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&human.stdout));
+    assert!(
+        String::from_utf8_lossy(&human.stderr).contains(error),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let out = cmd().arg("--json").args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result, json!({"ok":false,"data":null,"error":error}), "{args:?}");
+}
+
+const INVALID_STATE_DIR: &str = "Herder state directory path contains invalid UTF-8 characters";
+
+#[test]
+fn doctor_reports_non_utf8_skills_dir_as_an_operational_error() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let f = Fixture::new();
+    let invalid = f.root.join(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
+    let cmd = || {
+        let mut cmd = f.cmd();
+        cmd.env("HERDER_SKILLS_DIR", &invalid);
+        cmd
+    };
+    assert_operational_error(cmd, &["doctor".as_ref()], "HERDER_SKILLS_DIR contains invalid UTF-8 characters");
+}
+
+#[test]
+fn non_utf8_state_dir_is_an_operational_error() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let f = Fixture::new();
+    let invalid = f.root.join(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
+    let cmd = || {
+        let mut cmd = f.cmd();
+        cmd.env("HERDER_STATE_DIR", &invalid);
+        cmd
+    };
+    for args in [&["ls"][..], &["doctor"], &["report", "any-id"]] {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        assert_operational_error(cmd, &args, INVALID_STATE_DIR);
+    }
+}
+
+// macOS file systems refuse non-UTF-8 names; CI runs this suite on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn renamed_non_utf8_state_dir_with_runs_is_an_operational_error() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let f = Fixture::new();
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+    fs::write(f.dir(&id).join("final.md"), "completed report").unwrap();
+    fs::write(f.dir(&id).join("events.jsonl"), "first\nlast\n").unwrap();
+    let invalid = f.root.join(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
+    fs::rename(&f.state, &invalid).unwrap();
+    let run_dir = invalid.join("runs").join(&id);
+    let cmd = || {
+        let mut cmd = f.cmd();
+        cmd.env("HERDER_STATE_DIR", &invalid);
+        cmd
+    };
+    let id = OsStr::new(&id);
+    for args in [
+        vec![OsStr::new("report"), id],
+        vec![OsStr::new("wait"), id, OsStr::new("--timeout"), OsStr::new("0")],
+        vec![OsStr::new("wait"), OsStr::new("--run-dir"), run_dir.as_os_str()],
+        vec![OsStr::new("status"), id, OsStr::new("--tail"), OsStr::new("5")],
+    ] {
+        assert_operational_error(cmd, &args, INVALID_STATE_DIR);
+    }
 }
 
 #[test]

@@ -75,7 +75,7 @@ pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 
 pub(super) fn assignment_path(store: &Store, repo: &Path, goal: &str) -> PathBuf {
     let address = Sha256::new().chain_update(repo.as_os_str().as_encoded_bytes()).chain_update([0]).chain_update(goal);
-    store.root.join("work").join(format!("{:x}.json", address.finalize()))
+    store.root().join("work").join(format!("{:x}.json", address.finalize()))
 }
 
 pub(super) enum Edit {

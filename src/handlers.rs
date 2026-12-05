@@ -2,7 +2,7 @@ use crate::process::{self, ScriptSource};
 use crate::store::{self, ScopedNotFound, Store};
 use crate::{Action, domain::*, output::*, runs, writer_slot::Slot};
 use anyhow::Result;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
     if let Action::Wait { run_dir: Some(dir), all, timeout, .. } = &action {
@@ -49,7 +49,7 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
             return crate::doctor::run(executor, profile).map(|(doctor, code)| (Output::Doctor(doctor), code));
         }
         Action::Context { repo } => {
-            return crate::context::read(&repo, &store.root).map(|context| (Output::Context(context), 0));
+            return crate::context::read(&repo, store.root_text()).map(|context| (Output::Context(context), 0));
         }
         Action::Dispatch { args, checks, check_timeout } => {
             return crate::dispatch::dispatch(args, &store, false, checks, check_timeout);
@@ -108,7 +108,7 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
                 if run.launch.target().executor() == Executor::Claude {
                     return Tail::NoStream("tail: none (Claude runs have no herder-recorded event stream)".into());
                 }
-                let path = dir.join(run.launch_events_name());
+                let path = store.run_file(&id, &run.launch_events_name());
                 match std::fs::read_to_string(&path) {
                     Ok(content) => {
                         let mut lines: Vec<_> = content
@@ -125,9 +125,9 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
                     }
                     Err(error) => {
                         let message = if error.kind() == std::io::ErrorKind::NotFound {
-                            format!("tail: stream does not exist yet: {}", path.display())
+                            format!("tail: stream does not exist yet: {path}")
                         } else {
-                            format!("tail: cannot read {}: {error}", path.display())
+                            format!("tail: cannot read {path}: {error}")
                         };
                         Tail::Unavailable(path, message)
                     }
@@ -138,8 +138,8 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
         Action::Report { run, .. } => {
             let (id, locked, mut run) = read(&run)?;
             let observation = runs::observe(&mut run, locked.as_ref());
-            let path = store.dir(&id).join(run.report_name());
-            let content = store::report(&path)?;
+            let path = store.run_file(&id, &run.report_name());
+            let content = store::report(Path::new(&path))?;
             let code = i32::from(content.is_none());
             (run, observation, RunDetail::Report { path, content }, code)
         }
@@ -163,7 +163,7 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
         }
         Action::Verify { run, paths, checks, baseline, accept_with, .. } => {
             if let (Some(repo), Some(check)) = (repo, accept_with) {
-                crate::guard::require_external_state(repo, &store.root)?;
+                crate::guard::require_external_state(repo, store.root())?;
                 let slot = Slot::lock(&store, repo)?;
                 let (_, locked, run) = read(&run)?;
                 return crate::guard::verify(run, locked, &check, &paths, slot)

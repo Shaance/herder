@@ -22,9 +22,9 @@ enum CheckoutState {
     NonGit,
 }
 
-pub fn read(configured_dir: &Path, state_dir: &Path) -> Result<Checkout> {
+pub fn read(configured_dir: &Path, state_dir: &str) -> Result<Checkout> {
     let configured_dir = store::directory(configured_dir)?;
-    let path_text = |path: &Path| path.to_str().map(str::to_owned).context("checkout and state paths must be UTF-8");
+    let checkout_text = |path: &Path| path.to_str().map(str::to_owned).context("checkout paths must be UTF-8");
     let git = |args: &[&str]| {
         Command::new("git")
             .arg("-C")
@@ -40,8 +40,8 @@ pub fn read(configured_dir: &Path, state_dir: &Path) -> Result<Checkout> {
         Ok::<_, anyhow::Error>(value.strip_suffix('\n').unwrap_or(&value).to_owned())
     };
     let top = git(&["rev-parse", "--show-toplevel"])?;
-    let configured = path_text(&configured_dir)?;
-    let state_dir = path_text(state_dir)?;
+    let configured = checkout_text(&configured_dir)?;
+    let state_dir = state_dir.to_owned();
     if !top.status.success() {
         if top.stderr.starts_with(b"fatal: not a git repository (or any ") {
             return Ok(Checkout {
@@ -78,7 +78,7 @@ pub fn read(configured_dir: &Path, state_dir: &Path) -> Result<Checkout> {
     };
     Ok(Checkout {
         configured_dir: configured,
-        repo: Some(path_text(&repo)?),
+        repo: Some(checkout_text(&repo)?),
         branch: branch.map(str::to_owned),
         head,
         checkout_state,

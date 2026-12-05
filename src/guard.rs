@@ -64,7 +64,7 @@ impl std::error::Error for DispatchDenied {}
 
 pub fn check_pins(repo: &Path, store: &Store, head: Option<&str>, branch: Option<&str>) -> Result<()> {
     if head.is_some() || branch.is_some() {
-        let current = crate::context::read(repo, &store.root)?;
+        let current = crate::context::read(repo, store.root_text())?;
         ensure!(
             branch.is_none_or(|branch| current.branch.as_deref() == Some(branch)),
             DispatchDenied::CheckoutMismatch { reason: CheckoutMismatch::Branch }

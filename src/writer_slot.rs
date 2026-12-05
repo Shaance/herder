@@ -17,7 +17,7 @@ pub struct Slot {
 
 impl Slot {
     pub fn lock(store: &Store, canonical_repo: &Path) -> Result<Self> {
-        let dir = store.root.join("writers");
+        let dir = store.root().join("writers");
         fs::create_dir_all(&dir)?;
         let id = format!("{:x}", Sha256::digest(canonical_repo.as_os_str().as_encoded_bytes()));
         let lock =

@@ -138,26 +138,41 @@ pub fn script(script: Script) -> Command {
     script_from(script, ScriptSource::Configured)
 }
 
-pub fn script_from(script: Script, source: ScriptSource) -> Command {
-    macro_rules! embedded {
-        ($owner:literal, $file:literal) => {
-            ($owner, $file, include_str!(concat!("../vendor/ai-skills/", $owner, "/scripts/", $file)))
-        };
+impl Script {
+    /// Path of the script under the skills directory.
+    pub fn relative_path(self) -> &'static str {
+        self.source().0
     }
-    let (owner, file, text) = match script {
-        Script::CheckBrief => embedded!("implementer-core", "check_brief.sh"),
-        Script::CollectEvidence => embedded!("implementer-core", "collect_evidence.sh"),
-        Script::LaunchVibe => embedded!("vibe-implementer", "launch_vibe.sh"),
-        Script::StatusVibe => embedded!("vibe-implementer", "status_vibe.sh"),
-        Script::ResumeVibe => embedded!("vibe-implementer", "resume_vibe.sh"),
-        Script::LaunchClassic => embedded!("codex-implementer", "launch_classic.sh"),
-        Script::StatusClassic => embedded!("codex-implementer", "status_classic.sh"),
-        Script::ResumeClassic => embedded!("codex-implementer", "resume_classic.sh"),
-        Script::LaunchAgy => embedded!("agy-review", "launch_agy.sh"),
-        Script::StatusAgy => embedded!("agy-review", "status_agy.sh"),
-    };
+    /// The relative path, the file name and the embedded text.
+    fn source(self) -> (&'static str, &'static str, &'static str) {
+        macro_rules! embedded {
+            ($owner:literal, $file:literal) => {
+                (
+                    concat!($owner, "/scripts/", $file),
+                    $file,
+                    include_str!(concat!("../vendor/ai-skills/", $owner, "/scripts/", $file)),
+                )
+            };
+        }
+        match self {
+            Script::CheckBrief => embedded!("implementer-core", "check_brief.sh"),
+            Script::CollectEvidence => embedded!("implementer-core", "collect_evidence.sh"),
+            Script::LaunchVibe => embedded!("vibe-implementer", "launch_vibe.sh"),
+            Script::StatusVibe => embedded!("vibe-implementer", "status_vibe.sh"),
+            Script::ResumeVibe => embedded!("vibe-implementer", "resume_vibe.sh"),
+            Script::LaunchClassic => embedded!("codex-implementer", "launch_classic.sh"),
+            Script::StatusClassic => embedded!("codex-implementer", "status_classic.sh"),
+            Script::ResumeClassic => embedded!("codex-implementer", "resume_classic.sh"),
+            Script::LaunchAgy => embedded!("agy-review", "launch_agy.sh"),
+            Script::StatusAgy => embedded!("agy-review", "status_agy.sh"),
+        }
+    }
+}
+
+pub fn script_from(script: Script, source: ScriptSource) -> Command {
+    let (path, file, text) = script.source();
     if let Some(dir) = source.override_dir() {
-        return Command::new(dir.join(owner).join("scripts").join(file));
+        return Command::new(dir.join(path));
     }
     let mut cmd = Command::new("bash");
     cmd.args(["-c", text, file]);
