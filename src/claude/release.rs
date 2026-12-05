@@ -1,4 +1,4 @@
-use super::{agents, command, try_lock_lifecycle};
+use super::{agents, job_control, try_lock_lifecycle};
 use crate::{
     domain::{ClaudeNative, Intent, Launch, Native, Run},
     process::{self, OSC7577_TOKEN},
@@ -18,9 +18,6 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-
-// Job control is profile-wide. The recorded checkout can be gone while a worker still lives.
-const JOB_CONTROL_DIR: &str = "/";
 
 pub fn after_hook(dir: &Path, attempt: NonZeroU32, inode: u64, session: &str) -> Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
@@ -181,7 +178,7 @@ impl<'a> Candidate<'a> {
     }
 
     fn listed_worker(&self, live: &Live, deadline: Option<Instant>) -> Result<ListedWorker> {
-        let listing = agents(self.profile, Path::new(JOB_CONTROL_DIR), deadline)?;
+        let listing = agents(self.profile, deadline)?;
         let Some(agent) = listing.into_iter().find(|agent| agent.id == self.id) else {
             return Ok(ListedWorker::Settling);
         };
@@ -225,7 +222,7 @@ impl<'a> Candidate<'a> {
             return Ok(false);
         }
         // An ambiguous failure here may already have sent stop. Do not retry it.
-        process::query(command(self.profile).current_dir(JOB_CONTROL_DIR).args(["stop", self.id]), None)?;
+        process::query(job_control(self.profile).args(["stop", self.id]), None)?;
         super::wait_for_exit(self.id, live.pid)?;
         Ok(true)
     }
