@@ -236,7 +236,7 @@ A report is never proof. Verification is separate from lifecycle and approval. D
 
 If you allow only `src/`, verification fails when a draft in `notes.txt` is restored to `HEAD`, deleted or committed, even if Git now shows a clean checkout. An untouched draft can stay in place. Herder reports changes since dispatch. It cannot tell who made them or recover lost content.
 
-For a read-only review, dispatch with `--mode review` and omit `--path`. Once the worker finishes, `herder verify <run>` checks for changes since dispatch. An untouched draft can stay in place. Deleting it fails the check. A confirmed resume keeps the run's mode and baseline.
+For a read-only review, dispatch with `--mode review` and omit `--path`. Once the worker finishes, run `herder verify <run>`. The scope check fails if Herder detects any change since dispatch. An untouched draft can stay in place. Deleting it fails the check. A confirmed resume keeps the run's mode and baseline.
 
 New dispatches and handoffs record `run.mode` as `review` or `direct`. If a direct run or an older record without a mode has no saved paths, `verify` still requires `--path`. Supplying paths replaces the recorded prefixes for that check only. Any nonempty set of paths requires a change within scope, even for a review.
 
@@ -248,7 +248,9 @@ This reuse applies across reviews and direct tasks. For example, `--check true` 
 
 After rebasing a worker branch, use `herder verify <run> --baseline <new-upstream-rev>` to verify against and persist the new commit baseline. Verification counts committed work from the replacement commit. A file that was dirty outside the authorized paths keeps its exemption only if the rebase restores both its contents and its staged state; use `git stash pop --index` to keep a staged edit staged. Invalid revisions fail without changing the run record. A protected run's baseline cannot be replaced. Review the evidence before publishing as coordinator.
 
-Verification misses an unstaged executable-bit-only change or an intent-to-add entry on a file that was dirty at dispatch, so either change alone fails verification. After a rebase that merges upstream edits into a file dirty at dispatch, `--baseline` still counts those edits as a checkout change since dispatch. For records saved before dirty snapshots existed, verification counts files dirty at dispatch as changes.
+For a file already dirty at dispatch, Herder can miss a change to the executable bit alone if you leave it unstaged. It can also miss marking an existing untracked draft with `git add -N` (intent to add). If either is the only change, a review without paths can pass. A check that requires a change fails because Herder detects none.
+
+After a rebase that merges upstream edits into a file dirty at dispatch, `--baseline` still counts those edits as a checkout change since dispatch. For records saved before dirty snapshots existed, verification counts files dirty at dispatch as changes.
 
 Older runs could record a file through a parent symlink. If the saved link matches the parent, verification knows the file was already outside the checkout. If Git ignored the link or Herder cannot tell which directory entry an older name refers to, verification counts the path as changed. Check the path before accepting the work.
 
