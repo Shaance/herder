@@ -8,8 +8,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::Metadata,
     io::ErrorKind,
-    os::unix::fs::MetadataExt,
-    path::Path,
+    os::unix::fs::{DirEntryExt, MetadataExt},
+    path::{Path, PathBuf},
     process::Command,
     time::Instant,
 };
@@ -221,7 +221,7 @@ pub fn dirty_paths(repo: &Path, deadline: Option<Instant>) -> Result<BTreeSet<St
 struct RecordedLinks<'a> {
     repo: &'a Path,
     paths: BTreeSet<&'a Path>,
-    entries: BTreeSet<(u64, u64)>,
+    entries: BTreeSet<ParentIdentity>,
 }
 
 impl<'a> RecordedLinks<'a> {
@@ -245,12 +245,46 @@ impl<'a> RecordedLinks<'a> {
     }
 }
 
-// Git can spell the tracked parent and the untracked link differently. Only
-// Match the entry itself, even if a directory replaced the link. Two hard
-// links to one symlink share an inode but are distinct entries.
-fn parent_identity(repo: &Path, path: &Path) -> Option<(u64, u64)> {
+// Git can spell a tracked parent and an untracked link differently. Compare
+// the directory entry itself, even when a directory has replaced the link.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ParentIdentity {
+    Inode(u64, u64),
+    DirectoryEntry(PathBuf),
+}
+
+fn parent_identity(repo: &Path, path: &Path) -> Option<ParentIdentity> {
     let meta = checkout_metadata(repo, path).ok()??;
-    (meta.is_dir() || (meta.is_symlink() && meta.nlink() == 1)).then(|| (meta.dev(), meta.ino()))
+    if meta.is_dir() || (meta.is_symlink() && meta.nlink() == 1) {
+        return Some(ParentIdentity::Inode(meta.dev(), meta.ino()));
+    }
+    if !meta.is_symlink() {
+        return None;
+    }
+
+    // Hard links share an inode. Resolve the name within this directory
+    // without following the link. Ambiguous aliases cannot prove a match.
+    let dir = repo.join(path.parent()?).canonicalize().ok()?;
+    let name = path.file_name()?;
+    let mut candidates = Vec::new();
+    for entry in dir.read_dir().ok()? {
+        let entry = entry.ok()?;
+        if entry.ino() == meta.ino() {
+            if entry.file_name() == name {
+                return Some(ParentIdentity::DirectoryEntry(entry.path()));
+            }
+            candidates.push(entry.path());
+        }
+    }
+    if candidates.len() > 1 {
+        // Both spellings already resolved to this inode. Disambiguate siblings
+        // only after ruling out a distinct entry with the exact spelling.
+        candidates.retain(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+    }
+    match candidates.as_slice() {
+        [only] => Some(ParentIdentity::DirectoryEntry(only.clone())),
+        _ => None,
+    }
 }
 
 pub fn content_hash(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<Option<String>> {

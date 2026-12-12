@@ -126,7 +126,10 @@ verification compares the current content with the saved hash, including
 whether the file exists. It compares symlinks by their target text and
 stops at a symlink in a parent folder. The same rule applies to saved
 snapshots. A recorded parent link means that files reached through it
-were already outside the checkout. Replacing a file with a directory
+were already outside the checkout. When Git spells that parent differently,
+Herder checks the filesystem entry. Hard links share an inode, so Herder
+also checks the name in its directory. Ambiguous names keep the path in
+the audit. Replacing a file with a directory
 or socket counts as a change. Older records without a staged snapshot skip the
 staged-state comparison. An older herder that rewrites a record drops that snapshot.
 

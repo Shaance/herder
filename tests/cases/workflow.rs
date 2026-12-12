@@ -699,10 +699,18 @@ fn verify_distinguishes_an_alias_of_a_recorded_link_from_a_different_path() {
     f.write_repo("src/worker.rs", "worker edit");
     if alias {
         f.call(&["verify", &id, "--path", "src/"], 0);
+        // A second directory entry outside the checkout does not change this link.
+        fs::hard_link(f.repo.join("notes"), f.root.join("other")).unwrap();
+        f.call(&["verify", &id, "--path", "src/"], 0);
+        fs::hard_link(f.repo.join("notes"), f.repo.join("another")).unwrap();
+        let with_sibling = f.call(&["verify", &id, "--path", "src/", "--path", "another"], 0);
+        let output = with_sibling["data"]["run"]["verifications"][2]["checks"][0]["output"].as_str().unwrap();
+        assert!(output.contains("Changed files: another, src/worker.rs."), "{output}");
+        fs::remove_file(f.repo.join("another")).unwrap();
         fs::remove_file(f.repo.join("notes")).unwrap();
         fs::rename(f.root.join("archive"), f.repo.join("Notes")).unwrap();
         let changed = f.call(&["verify", &id, "--path", "src/", "--path", "notes", "--path", "Notes"], 0);
-        let output = changed["data"]["run"]["verifications"][1]["checks"][0]["output"].as_str().unwrap();
+        let output = changed["data"]["run"]["verifications"][3]["checks"][0]["output"].as_str().unwrap();
         assert!(output.contains("Changed files: Notes/draft.txt, notes, src/worker.rs."), "{output}");
     } else {
         fs::remove_file(f.repo.join(path)).unwrap();

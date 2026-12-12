@@ -236,7 +236,7 @@ After rebasing a worker branch, use `herder verify <run> --baseline <new-upstrea
 
 Verification misses an unstaged executable-bit-only change or an intent-to-add entry on a file that was dirty at dispatch, so either change alone fails verification. After a rebase that merges upstream edits into a file dirty at dispatch, `--baseline` still counts those edits as a checkout change since dispatch. For records saved before dirty snapshots existed, verification counts files dirty at dispatch as changes.
 
-Older runs could record a file through a parent symlink. If the run also recorded the link, verification knows the file was already outside the checkout. If Git ignored the link, the record cannot show when the link appeared. Verification counts the path as changed in that case.
+Older runs could record a file through a parent symlink. If the saved link matches the parent, verification knows the file was already outside the checkout. If Git ignored the link or Herder cannot tell which directory entry an older name refers to, verification counts the path as changed. Check the path before accepting the work.
 
 ## Paired reviews
 
