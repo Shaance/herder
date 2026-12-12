@@ -26,6 +26,10 @@ fn status_and_listing_identify_the_observed_attempt() {
     f.call(&["resume", &id, "--brief", f.root.join("brief.md").to_str().unwrap()], 0);
     assert_eq!(f.record(&id)["launch"]["attempt"], 2);
     check("pending_resume", 1, 2);
+    let pending = f.call(&["verify", &id, "--path", "src/", "--check", "touch ran"], 2);
+    assert!(pending["data"]["message"].as_str().unwrap().contains("pending resume"));
+    assert!(!f.repo.join("ran").exists());
+    assert_eq!(f.record(&id)["verifications"].as_array().unwrap().len(), 1);
     let status = f.cmd().args(["status", &id]).output().unwrap();
     assert!(status.status.success());
     let text = String::from_utf8(status.stdout).unwrap();
@@ -37,6 +41,61 @@ fn status_and_listing_identify_the_observed_attempt() {
     fs::write(f.skills.join("status"), "state=alive pid=43211\nverdict: RUNNING\n").unwrap();
     check("launched", 2, 2);
     assert_eq!(f.call(&["ls"], 0)["data"]["verification_summary"], json!({"ordinary":{"unchecked":1}}));
+}
+
+#[test]
+fn standalone_review_verifies_each_confirmed_attempt_without_paths() {
+    let f = Fixture::new();
+    let review = f.dispatch("codex", &["--mode", "review", "--request-id", "review-1"], 0);
+    let id = review["data"]["run_id"].as_str().unwrap();
+    f.status("exited", "COMPLETED");
+    f.call(&["verify", id], 0);
+    f.call(&["resume", id, "--brief", f.root.join("brief.md").to_str().unwrap()], 0);
+    f.call(&["verify", id], 2);
+    assert_eq!(f.record(id)["verifications"].as_array().unwrap().len(), 1);
+    fs::write(f.skills.join("status"), "state=exited pid=43211\nverdict: COMPLETED\n").unwrap();
+    f.call(&["verify", id], 0);
+    let status = f.call(&["status", id], 0);
+    assert_eq!(status["data"]["run"]["verifications"][1]["attempt"], 2);
+    assert_eq!(status["data"]["verification"], json!({"kind":"ordinary","verdict":"pass"}));
+}
+
+#[test]
+fn review_checks_wait_for_a_saved_identity_on_launch_and_resume() {
+    let f = Fixture::new();
+    f.write("skills/gate", "");
+    let review = f.dispatch("codex", &["--mode", "review"], 0);
+    let id = review["data"]["run_id"].as_str().unwrap();
+    let dir = f.dir(id);
+    let confirm = |state: &str, attempt: u32| {
+        let pending = f.record(id);
+        assert_eq!(pending["launch"]["state"], state);
+        // Block the atomic write that would confirm the worker, without blocking reads.
+        let temp = dir.join("run.tmp");
+        fs::create_dir(&temp).unwrap();
+        let args = ["verify", id, "--check", "touch verify-ran"];
+        f.call(&args, 2);
+        assert!(!f.repo.join("verify-ran").exists());
+        assert_eq!(f.record(id), pending);
+        assert_eq!(f.call(&["status", id], 0)["data"]["run"], pending);
+
+        fs::remove_dir(temp).unwrap();
+        let live = f.call(&args, 2);
+        assert_eq!(live["data"]["message"], "cannot verify worker in state running");
+        assert_eq!(f.record(id)["attempt"], attempt);
+        assert!(!f.repo.join("verify-ran").exists());
+    };
+
+    fs::write(dir.join("thread-id"), "native-1").unwrap();
+    confirm("starting", 1);
+
+    f.status("exited", "COMPLETED");
+    f.script("codex-implementer", "resume_classic", "exit 3");
+    f.call(&["resume", id, "--brief", f.root.join("brief.md").to_str().unwrap()], 0);
+    fs::write(dir.join("run.pid"), "43211").unwrap();
+    fs::write(dir.join("events2.jsonl"), "{\"type\":\"thread.started\",\"thread_id\":\"native-1\"}\n").unwrap();
+    fs::write(f.skills.join("status"), "state=alive pid=43211\nverdict: RUNNING\n").unwrap();
+    confirm("pending_resume", 2);
 }
 
 #[test]

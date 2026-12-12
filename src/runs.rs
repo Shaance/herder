@@ -104,6 +104,17 @@ impl ObservationStore<'_> {
             Self::Write(locked) => locked.save(run),
         }
     }
+
+    fn confirm_identity(&self, run: &mut Run, native: Native) -> Result<()> {
+        // Callers can act on the run even when observation returns unknown.
+        let previous = (run.launch.clone(), run.attempt);
+        run.confirm_identity(native);
+        if let Err(error) = self.save(run) {
+            (run.launch, run.attempt) = previous;
+            return Err(error.context("could not save worker identity"));
+        }
+        Ok(())
+    }
 }
 
 fn observe_with_deadlines(
@@ -138,8 +149,7 @@ fn observe_with_deadlines(
                     return Ok(observed);
                 }
                 if matches!(run.launch, Launch::Accepted { .. }) {
-                    run.confirm_identity(Native::Claude(native));
-                    store.save(run)?;
+                    store.confirm_identity(run, Native::Claude(native))?;
                 }
                 observed
             }
@@ -215,8 +225,7 @@ fn observe_with_deadlines(
                             });
                         }
                     }
-                    run.confirm_identity(Native::Script(native));
-                    store.save(run)?;
+                    store.confirm_identity(run, Native::Script(native))?;
                 }
                 observed
             }

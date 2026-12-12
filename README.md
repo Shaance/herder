@@ -147,7 +147,9 @@ herder report module-comment
 herder verify module-comment --check 'cargo test'
 ```
 
-Wait also returns for blocked or failed runs; inspect `herder status module-comment` before continuing if the worker has not finished. While a Claude worker is still running, `herder wait` shows where to read its report as soon as a poll finds it. Review the evidence before publishing. For review mode, use `--mode review` and include `<task>`, `<action_safety>`, `<default_follow_through_policy>` and `<structured_output_contract>` blocks; the brief must require read-only behavior.
+Wait also returns for blocked or failed runs. Inspect `herder status module-comment` before continuing if the worker has not finished. While a Claude worker is still running, `herder wait` shows where to read its report as soon as a poll finds it. Review the evidence before publishing.
+
+For a read-only review, use `--mode review` without `--path`. Require read-only behavior in the brief and include `<task>`, `<action_safety>`, `<default_follow_through_policy>` and `<structured_output_contract>` blocks. If `herder status <run> --json` shows `data.run.mode` as `review`, you can [check for edits](docs/reference.md#verify-scope-and-baseline) later with `herder verify <run>`. This can rerun saved commands from the same goal and checkout. Pass any required tests explicitly with `--check`.
 
 </details>
 

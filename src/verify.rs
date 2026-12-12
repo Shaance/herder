@@ -173,7 +173,11 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
         }
         changed.extend(dirty);
         let violations: Vec<_> = changed.iter().filter(|f| !paths.iter().any(|p| under_prefix(f, p))).collect();
-        let allowed = paths.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
+        let allowed = if paths.is_empty() {
+            "none".to_owned()
+        } else {
+            paths.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ")
+        };
         let listed = changed.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
         let unchanged = pre_existing.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
         let short_baseline: String = baseline.chars().take(7).collect();

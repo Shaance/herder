@@ -186,6 +186,7 @@ fn handoff_review_mode_instructs_read_only_and_profile_rule_holds() {
         0,
     );
     let id = result["data"]["run_id"].as_str().unwrap();
+    assert_eq!(f.record(id)["mode"], "review");
     assert_eq!(f.record(id)["requested_effort"], "high");
     assert_eq!(f.record(id)["extra"], json!(["--sandbox", "read-only"]));
     assert!(

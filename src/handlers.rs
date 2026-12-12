@@ -193,7 +193,16 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
                 let message = format!("cannot verify worker in state {}", state.as_str());
                 return Ok((Output::Message(message), 2));
             }
-            if paths.is_empty() && run.authorized_paths.is_empty() {
+            match run.launch {
+                Launch::Starting { .. } | Launch::Accepted { .. } => {
+                    return Ok((Output::Message("cannot verify an unconfirmed launch".into()), 2));
+                }
+                Launch::PendingResume { .. } => {
+                    return Ok((Output::Message("cannot verify a pending resume".into()), 2));
+                }
+                Launch::Launched { .. } | Launch::Failed { .. } => {}
+            }
+            if paths.is_empty() && run.authorized_paths.is_empty() && run.mode != Some(DispatchMode::Review) {
                 return Ok((Output::Message("verify requires --path when none were recorded at dispatch".into()), 2));
             }
             drop(locked);

@@ -1,4 +1,7 @@
-use crate::{DispatchArgs, domain::Executor};
+use crate::{
+    DispatchArgs,
+    domain::{DispatchMode, Executor},
+};
 
 pub(super) enum Models {
     Single(Option<String>),
@@ -32,7 +35,7 @@ pub(super) fn validate(
     let mut model = std::mem::take(&mut args.model);
     let mut extra = std::mem::take(&mut args.extra);
     let DispatchArgs {
-        ref mode,
+        mode,
         executor,
         ref effort,
         ref profile,
@@ -51,12 +54,12 @@ pub(super) fn validate(
     }
     if (expected_head.is_some() || expected_branch.is_some())
         && accept_with.is_none()
-        && (mode != "review" || handoff || model.len() > 1)
+        && (mode != DispatchMode::Review || handoff || model.len() > 1)
     {
         return Err("checkout pins require a single review dispatch or --accept-with".into());
     }
     if accept_with.is_some() {
-        if mode != "direct" || executor != Executor::Codex || !extra.is_empty() {
+        if mode != DispatchMode::Direct || executor != Executor::Codex || !extra.is_empty() {
             return Err("--accept-with requires a direct Codex dispatch without native extra arguments".into());
         }
         extra.extend(["--sandbox".into(), "workspace-write".into()]);
@@ -95,11 +98,11 @@ pub(super) fn validate(
         if model.is_empty() || model.iter().any(|slug| slug.trim().is_empty()) {
             return Err("agy requires --model with a model slug, such as gemini-4-neon-high".into());
         }
-        if mode == "review" {
+        if mode == DispatchMode::Review {
             extra.extend(["--mode".into(), "plan".into()]);
         }
     }
-    if executor == Executor::Codex && mode == "review" {
+    if executor == Executor::Codex && mode == DispatchMode::Review {
         if codex_config_assignments(&extra).any(|(key, value)| {
             key == "sandbox_mode" && !matches!(value, "read-only" | r#""read-only""# | "'read-only'")
         }) {
@@ -144,7 +147,7 @@ pub(super) fn validate(
         [] | [_] => Models::Single(model.pop()),
         _ if handoff => return Err("a handoff continues one conversation; pass --model at most once".into()),
         // Several writers in one worktree would edit the same files concurrently.
-        _ if mode != "review" => {
+        _ if mode != DispatchMode::Review => {
             return Err("repeat --model only with --mode review; a writer runs one model".into());
         }
         _ if model.iter().enumerate().any(|(i, name)| model[..i].contains(name)) => {
