@@ -123,7 +123,9 @@ that was dirty at dispatch, even if Git no longer lists it. A committed change
 or a change to the staged state relative to `HEAD` counts even when the working
 copy still matches the saved content. For other paths dirty at dispatch,
 verification compares the current content with the saved hash, including
-whether the file exists. Older records without a staged snapshot skip the
+whether the file exists. It compares symlinks by their target text and
+stops at a symlink in a parent folder. Replacing a file with a directory
+or socket counts as a change. Older records without a staged snapshot skip the
 staged-state comparison. An older herder that rewrites a record drops that snapshot.
 
 The same set of changes determines both scope and whether the checkout changed.

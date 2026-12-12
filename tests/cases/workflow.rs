@@ -616,6 +616,42 @@ fn verify_compares_dispatch_files_hidden_by_an_allowed_ignore_rule() {
 }
 
 #[test]
+fn verify_does_not_follow_a_replacement_parent_link_to_a_draft() {
+    let f = Fixture::new();
+    f.write_repo("notes/draft.txt", "draft");
+    std::os::unix::fs::symlink("notes", f.repo.join("shortcut")).unwrap();
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+    f.write_repo(".gitignore", "notes\n");
+    let args = ["verify", &id, "--path", ".gitignore"];
+    f.call(&args, 0);
+
+    fs::rename(f.repo.join("notes"), f.root.join("archive")).unwrap();
+    std::os::unix::fs::symlink("../archive", f.repo.join("notes")).unwrap();
+    assert_eq!(fs::read_to_string(f.repo.join("notes/draft.txt")).unwrap(), "draft");
+    let rejected = f.call(&args, 1);
+    let output = rejected["data"]["run"]["verifications"][1]["checks"][0]["output"].as_str().unwrap();
+    assert!(output.starts_with("notes/draft.txt changed outside allowed paths"), "{output}");
+    assert!(output.ends_with("Pre-existing and unchanged: shortcut."), "{output}");
+}
+
+#[test]
+fn verify_counts_a_draft_replaced_by_a_socket_without_reading_it() {
+    let f = Fixture::new();
+    f.write_repo("src/draft", "draft");
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+    f.write_repo("src/.gitignore", "draft\n");
+    let draft = f.repo.join("src/draft");
+    fs::remove_file(&draft).unwrap();
+    let _socket = std::os::unix::net::UnixDatagram::bind(draft).unwrap();
+    let rejected = f.call(&["verify", &id, "--path", "src/.gitignore"], 1);
+    let output = rejected["data"]["run"]["verifications"][0]["checks"][0]["output"].as_str().unwrap();
+    assert!(output.starts_with("src/draft changed outside allowed paths"), "{output}");
+    f.call(&["verify", &id, "--path", "src/"], 0);
+}
+
+#[test]
 fn verify_checks_both_paths_when_an_untracked_file_and_directory_swap() {
     for (old, new) in [("src/item", "src/item/child"), ("src/item/child", "src/item")] {
         let f = Fixture::new();

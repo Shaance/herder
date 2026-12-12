@@ -152,11 +152,12 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
             if changed.contains(path) {
                 continue;
             }
-            if run.dispatch_staged.as_ref().is_none_or(|staged| staged.contains_key(path))
-                // A directory replacing the original file has no blob to hash.
-                && !run.repo.join(path).symlink_metadata().is_ok_and(|meta| meta.is_dir())
-                && &content_hash(&run.repo, path, deadline)? == hash
-            {
+            let unchanged = match checkout_entry(&run.repo, path, deadline)? {
+                CheckoutEntry::Missing => hash.is_none(),
+                CheckoutEntry::File(current) => hash.as_ref() == Some(&current),
+                CheckoutEntry::Other => false,
+            };
+            if unchanged && run.dispatch_staged.as_ref().is_none_or(|staged| staged.contains_key(path)) {
                 dirty.remove(path);
                 pre_existing.push(path);
             } else {
@@ -211,26 +212,52 @@ pub fn dirty_paths(repo: &Path, deadline: Option<Instant>) -> Result<BTreeSet<St
 }
 
 pub fn content_hash(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<Option<String>> {
-    match std::fs::symlink_metadata(repo.join(path)) {
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
-        Err(error) => Err(error.into()),
-        // git hash-object follows symlinks and fails on a link to a directory.
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let target = std::fs::read_link(repo.join(path))?;
+    match checkout_entry(repo, path, deadline)? {
+        CheckoutEntry::Missing => Ok(None),
+        CheckoutEntry::File(hash) => Ok(Some(hash)),
+        CheckoutEntry::Other => anyhow::bail!("cannot snapshot {path:?}: expected a file or symlink"),
+    }
+}
+
+enum CheckoutEntry {
+    Missing,
+    File(String),
+    Other,
+}
+
+fn checkout_entry(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<CheckoutEntry> {
+    // Git records a symlink itself, never files reached through it.
+    let mut entry = repo.to_path_buf();
+    let mut parts = Path::new(path).components().peekable();
+    while let Some(part) = parts.next() {
+        entry.push(part);
+        let kind = match entry.symlink_metadata() {
+            Ok(meta) => meta.file_type(),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(CheckoutEntry::Missing),
+            Err(error) => return Err(error.into()),
+        };
+        if parts.peek().is_some() {
+            if !kind.is_dir() {
+                return Ok(CheckoutEntry::Missing);
+            }
+        } else if kind.is_symlink() {
+            let target = std::fs::read_link(entry)?;
             let target = target.to_str().ok_or_else(|| {
                 anyhow::anyhow!(
                     "herder cannot represent symlink target {:?} for {path:?}: invalid UTF-8",
                     target.to_string_lossy()
                 )
             })?;
-            Ok(Some(format!("symlink:{target}")))
+            return Ok(CheckoutEntry::File(format!("symlink:{target}")));
+        } else if kind.is_file() {
+            let hash = process::checked_until(
+                Command::new("git").current_dir(repo).args(["hash-object", "--no-filters", "--", path]),
+                deadline,
+            )?;
+            return Ok(CheckoutEntry::File(hash.trim().to_owned()));
         }
-        Ok(_) => process::checked_until(
-            Command::new("git").current_dir(repo).args(["hash-object", "--no-filters", "--", path]),
-            deadline,
-        )
-        .map(|hash| Some(hash.trim().to_owned())),
     }
+    Ok(CheckoutEntry::Other)
 }
 
 pub fn staged_states<'a>(
