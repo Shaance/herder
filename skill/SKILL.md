@@ -72,9 +72,11 @@ Use the checkout-bound `work_status` MCP tool or `herder work show GOAL --repo P
    dispatched attempt. With `--path`, a pass requires a checkout change since
    dispatch. For a read-only review, use `--mode review` without `--path`.
    If `herder status <run> --json` shows `data.run.mode` as `review` and no
-   authorized paths, `herder verify <run> --check true` checks for edits
-   without reusing saved shell commands. On older installs use checked dispatch
-   without paths for reviews.
+   authorized paths, `herder verify <run>` checks for edits. It can reuse saved
+   commands from this run or another run in the same checkout and goal.
+   Pass required tests explicitly. Avoid `--check true` in a shared goal
+   because later tasks can inherit `true`. On older installs use checked
+   dispatch without paths for reviews.
 
    Vibe/Codex resume replays the recorded model and extra arguments after `--`.
    Codex also replays the requested effort.
