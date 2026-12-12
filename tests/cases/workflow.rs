@@ -721,6 +721,29 @@ fn verify_distinguishes_an_alias_of_a_recorded_link_from_a_different_path() {
 }
 
 #[test]
+fn verify_keeps_distinct_links_when_the_filesystem_normalizes_unicode() {
+    let f = Fixture::new();
+    let path = "Notesé/draft.txt";
+    f.write_repo(path, "tracked");
+    f.git(&["add", path]);
+    f.git(&["commit", "-qm", "track draft"]);
+    f.write_repo(path, "draft");
+    let lower = f.repo.join("notesé");
+    // Use a separate name on case-insensitive volumes.
+    let link = if lower.exists() { f.repo.join("shortcut") } else { lower };
+    std::os::unix::fs::symlink("../archive", &link).unwrap();
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+
+    fs::rename(f.repo.join("Notesé"), f.root.join("archive")).unwrap();
+    fs::hard_link(link, f.repo.join("Notese\u{301}")).unwrap();
+    f.write_repo(".gitignore", "N*\n");
+    let rejected = f.call(&["verify", &id, "--path", ".gitignore"], 1);
+    let output = rejected["data"]["run"]["verifications"][0]["checks"][0]["output"].as_str().unwrap();
+    assert!(output.starts_with("Notesé/draft.txt changed outside allowed paths"), "{output}");
+}
+
+#[test]
 fn verify_counts_a_draft_replaced_by_a_socket_without_reading_it() {
     let f = Fixture::new();
     f.write_repo("src/draft", "draft");

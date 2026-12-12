@@ -270,19 +270,23 @@ fn parent_identity(repo: &Path, path: &Path) -> Option<ParentIdentity> {
     for entry in dir.read_dir().ok()? {
         let entry = entry.ok()?;
         if entry.ino() == meta.ino() {
-            if entry.file_name() == name {
+            let candidate = entry.file_name();
+            if candidate == name {
                 return Some(ParentIdentity::DirectoryEntry(entry.path()));
             }
-            candidates.push(entry.path());
+            candidates.push(candidate);
         }
     }
     if candidates.len() > 1 {
-        // Both spellings already resolved to this inode. Disambiguate siblings
-        // only after ruling out a distinct entry with the exact spelling.
-        candidates.retain(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+        // Filesystems can normalize Unicode independently of case. Without
+        // an exact spelling, ASCII folding is conclusive only for ASCII names.
+        if !name.is_ascii() || candidates.iter().any(|candidate| !candidate.is_ascii()) {
+            return None;
+        }
+        candidates.retain(|candidate| candidate.eq_ignore_ascii_case(name));
     }
     match candidates.as_slice() {
-        [only] => Some(ParentIdentity::DirectoryEntry(only.clone())),
+        [only] => Some(ParentIdentity::DirectoryEntry(dir.join(only))),
         _ => None,
     }
 }
