@@ -381,6 +381,7 @@ fn a6_listing_isolates_broken_runs_and_dispatch_publishes_atomically() {
         let entries = listed["data"]["runs"].as_array().unwrap();
         assert!(entries.iter().any(|r| r["run"]["id"] == id));
         assert!(entries.iter().any(|r| r["run_id"] == "broken" && r["error"].is_string()));
+        assert_eq!(listed["data"]["verification_summary"], json!({"ordinary":{"unchecked":1}}));
         assert_eq!(f.call(&["ls", "--goal", "other"], 0)["data"]["runs"][0]["run_id"], "broken");
     }
     let human = f.cmd().arg("ls").output().unwrap();

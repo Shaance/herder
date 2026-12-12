@@ -87,7 +87,7 @@ enum Action {
     )]
     Handoff(DispatchArgs),
     #[command(
-        about = "List runs with fresh executor status",
+        about = "List runs with fresh executor status and saved verification results for each attempt shown",
         after_help = "Example: herder ls --goal feature-1 --json"
     )]
     Ls {

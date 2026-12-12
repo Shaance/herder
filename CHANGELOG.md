@@ -4,6 +4,8 @@ All notable changes to herder are listed here. herder follows [Semantic Versioni
 
 ## Unreleased
 
+- `herder ls` now shows verification results by attempt in the terminal and JSON. `status` identifies the earlier report during a pending resume, so a previous pass stays with its attempt. Protected runs count only host acceptance.
+
 ## 0.11.1 (2026-12-12)
 
 - Verification now catches changes outside the allowed paths even when Git shows a clean checkout. These include restoring a file over an existing edit, deleting an untracked draft and committing a pre-existing edit. Use `dispatch --check` without paths for read-only reviews.

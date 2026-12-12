@@ -20,11 +20,11 @@ With Herder v0.5.0 or later, the agent can wait up to 30 seconds at a time for a
 
 ## Verify a worker's changes
 
-Here a stub worker claimed success but edited `config.toml`, outside the `src/` path it was allowed to touch. `verify` catches it:
+The `outside-src` worker finished, but it edited `config.toml` outside its allowed `src/` directory. `herder verify` caught the edit. In `herder ls`, that attempt now shows `finished` and `fail` side by side. The worker that crashed is still `unchecked`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Shaance/herder/master/docs/assets/demo-dark.png">
-  <img alt="herder verify failing a run that edited config.toml outside src/, then herder ls listing a finished and a failed run" src="https://raw.githubusercontent.com/Shaance/herder/master/docs/assets/demo-light.png" width="800">
+  <img alt="A finished worker fails verification for editing config.toml. The crashed worker has no check result." src="https://raw.githubusercontent.com/Shaance/herder/master/docs/assets/demo-light.png" width="800">
 </picture>
 
 <details>
@@ -41,11 +41,12 @@ FAIL  outside-src  attempt 1
   check  true  ok
 
 $ herder ls
-ID                    NAME         GOAL  EXECUTOR  STATE     ATTEMPT  MODEL  EFFORT
-20261118-164821-c473  outside-src  -     codex     finished  1        -      -
-20261118-164822-5804  crashed      -     codex     failed    1        -      -
+ID                    NAME         GOAL  EXECUTOR  STATE     ATTEMPT  VERDICT    MODEL  EFFORT
+20261212-200719-d61d  outside-src  -     codex     finished  1        fail       -      -
+20261212-200720-764d  crashed      -     codex     failed    1        unchecked  -      -
 
 codex: 2 runs (failed 1, finished 1)
+ordinary checks: fail 1, unchecked 1
 ```
 </details>
 

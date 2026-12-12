@@ -411,6 +411,28 @@ fn script_launch_and_resume_do_not_inherit_rex_environment() {
 }
 
 #[test]
+fn ls_counts_only_the_latest_check_for_each_matching_attempt() {
+    let f = Fixture::new();
+    let run = f.dispatch("codex", &["--goal", "work", "--path", "src/"], 0);
+    let id = run["data"]["run_id"].as_str().unwrap();
+    f.dispatch("vibe", &["--goal", "work"], 0);
+    f.dispatch("codex", &["--goal", "other"], 0);
+    f.status("exited", "COMPLETED");
+    f.write_repo("src/item", "an edit");
+    let list = || f.call(&["ls", "--goal", "work"], 0)["data"].clone();
+    f.call(&["verify", id, "--check", "true"], 0);
+    assert_eq!(list()["verification_summary"], json!({"ordinary":{"pass":1,"unchecked":1}}));
+    f.call(&["verify", id, "--check", "false"], 1);
+    let data = list();
+    assert_eq!(data["summary"], json!({"codex":{"finished":1},"vibe":{"finished":1}}));
+    assert_eq!(data["verification_summary"], json!({"ordinary":{"fail":1,"unchecked":1}}));
+    let entry = data["runs"].as_array().unwrap().iter().find(|r| r["run"]["id"] == id).unwrap();
+    assert_eq!(entry["verification"], json!({"kind":"ordinary","verdict":"fail"}));
+    assert_eq!(f.call(&["status", id], 0)["data"]["verification"], entry["verification"]);
+    assert_eq!(f.call(&["ls", "--goal", "missing"], 0)["data"]["verification_summary"], json!({}));
+}
+
+#[test]
 fn ls_models_effort_and_summary_count_observed_states_with_goal_filter() {
     let f = Fixture::new();
     let first = f.dispatch("codex", &["--goal", "goal-1", "--model", "model-x", "--effort", "high"], 0);
