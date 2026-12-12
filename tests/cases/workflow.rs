@@ -619,7 +619,8 @@ fn verify_compares_dispatch_files_hidden_by_an_allowed_ignore_rule() {
 fn verify_does_not_follow_a_replacement_parent_link_to_a_draft() {
     let f = Fixture::new();
     f.write_repo("notes/draft.txt", "draft");
-    std::os::unix::fs::symlink("notes", f.repo.join("shortcut")).unwrap();
+    fs::create_dir(f.root.join("archive")).unwrap();
+    std::os::unix::fs::symlink("../archive", f.repo.join("shortcut")).unwrap();
     let id = f.launch("codex");
     f.status("exited", "COMPLETED");
     f.write_repo(".gitignore", "notes\n");
@@ -633,6 +634,12 @@ fn verify_does_not_follow_a_replacement_parent_link_to_a_draft() {
     let output = rejected["data"]["run"]["verifications"][1]["checks"][0]["output"].as_str().unwrap();
     assert!(output.starts_with("notes/draft.txt changed outside allowed paths"), "{output}");
     assert!(output.ends_with("Pre-existing and unchanged: shortcut."), "{output}");
+
+    fs::remove_file(f.repo.join("notes")).unwrap();
+    fs::hard_link(f.repo.join("shortcut"), f.repo.join("notes")).unwrap();
+    let rejected = f.call(&args, 1);
+    let output = rejected["data"]["run"]["verifications"][2]["checks"][0]["output"].as_str().unwrap();
+    assert!(output.starts_with("notes/draft.txt changed outside allowed paths"), "{output}");
 }
 
 #[test]
@@ -665,6 +672,44 @@ fn verify_treats_a_recorded_parent_link_as_the_end_of_the_checkout() {
     let changed = f.call(&["verify", &id, "--path", "src/", "--path", "notes/"], 0);
     let output = changed["data"]["run"]["verifications"][1]["checks"][0]["output"].as_str().unwrap();
     assert!(output.contains("Changed files: notes, notes/draft.txt, src/worker.rs."), "{output}");
+}
+
+#[test]
+fn verify_distinguishes_an_alias_of_a_recorded_link_from_a_different_path() {
+    let f = Fixture::new();
+    let path = "Notes/draft.txt";
+    f.write_repo(path, "tracked");
+    f.git(&["add", path]);
+    f.git(&["commit", "-qm", "track draft"]);
+    f.write_repo(path, "draft");
+    let hash = f.git(&["hash-object", path]);
+    fs::rename(f.repo.join("Notes"), f.root.join("archive")).unwrap();
+    std::os::unix::fs::symlink("../archive", f.repo.join("notes")).unwrap();
+    let alias = f.repo.join("Notes").is_symlink();
+    if !alias {
+        f.write_repo(path, "draft");
+    }
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+    let mut record = f.record(&id);
+    assert_eq!(record["dispatch_dirty"]["notes"], "symlink:../archive");
+    // Either the old verifier followed notes, or Notes was a separate directory.
+    record["dispatch_dirty"][path] = json!(hash);
+    fs::write(f.dir(&id).join("run.json"), record.to_string()).unwrap();
+    f.write_repo("src/worker.rs", "worker edit");
+    if alias {
+        f.call(&["verify", &id, "--path", "src/"], 0);
+        fs::remove_file(f.repo.join("notes")).unwrap();
+        fs::rename(f.root.join("archive"), f.repo.join("Notes")).unwrap();
+        let changed = f.call(&["verify", &id, "--path", "src/", "--path", "notes", "--path", "Notes"], 0);
+        let output = changed["data"]["run"]["verifications"][1]["checks"][0]["output"].as_str().unwrap();
+        assert!(output.contains("Changed files: Notes/draft.txt, notes, src/worker.rs."), "{output}");
+    } else {
+        fs::remove_file(f.repo.join(path)).unwrap();
+        let failed = f.call(&["verify", &id, "--path", "src/"], 1);
+        let output = failed["data"]["run"]["verifications"][0]["checks"][0]["output"].as_str().unwrap();
+        assert!(output.starts_with("Notes/draft.txt changed outside allowed paths"), "{output}");
+    }
 }
 
 #[test]

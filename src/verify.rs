@@ -6,7 +6,9 @@ use crate::{
 use anyhow::{Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::Metadata,
     io::ErrorKind,
+    os::unix::fs::MetadataExt,
     path::Path,
     process::Command,
     time::Instant,
@@ -148,6 +150,7 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
             }
         }
         // A restored edit or a deleted untracked file disappears from Git's current listings.
+        let links = RecordedLinks::new(run);
         let mut pre_existing = Vec::new();
         for (path, hash) in &run.dispatch_dirty {
             if changed.contains(path) {
@@ -155,7 +158,7 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
             }
             // Older snapshots also hashed files reached through a recorded parent link.
             // Like the current checkout, the saved checkout ends at that link.
-            let hash = hash.as_ref().filter(|_| !has_recorded_symlink_parent(run, path));
+            let hash = hash.as_ref().filter(|_| !links.contains_parent(path));
             let unchanged = match checkout_entry(&run.repo, path, deadline)? {
                 CheckoutEntry::Missing => hash.is_none(),
                 CheckoutEntry::File(current) => hash == Some(&current),
@@ -215,10 +218,39 @@ pub fn dirty_paths(repo: &Path, deadline: Option<Instant>) -> Result<BTreeSet<St
     Ok(files)
 }
 
-fn has_recorded_symlink_parent(run: &Run, path: &str) -> bool {
-    Path::new(path).ancestors().skip(1).filter_map(Path::to_str).any(|parent| {
-        run.dispatch_dirty.get(parent).and_then(Option::as_deref).is_some_and(|hash| hash.starts_with(SYMLINK_PREFIX))
-    })
+struct RecordedLinks<'a> {
+    repo: &'a Path,
+    paths: BTreeSet<&'a Path>,
+    entries: BTreeSet<(u64, u64)>,
+}
+
+impl<'a> RecordedLinks<'a> {
+    fn new(run: &'a Run) -> Self {
+        let mut links = Self { repo: &run.repo, paths: BTreeSet::new(), entries: BTreeSet::new() };
+        for (path, hash) in &run.dispatch_dirty {
+            if hash.as_deref().is_some_and(|h| h.starts_with(SYMLINK_PREFIX)) {
+                links.paths.insert(Path::new(path));
+                links.entries.extend(parent_identity(&run.repo, Path::new(path)));
+            }
+        }
+        links
+    }
+
+    fn contains_parent(&self, path: &str) -> bool {
+        Path::new(path).ancestors().skip(1).any(|parent| {
+            self.paths.contains(parent)
+                || (!self.entries.is_empty()
+                    && parent_identity(self.repo, parent).is_some_and(|id| self.entries.contains(&id)))
+        })
+    }
+}
+
+// Git can spell the tracked parent and the untracked link differently. Only
+// Match the entry itself, even if a directory replaced the link. Two hard
+// links to one symlink share an inode but are distinct entries.
+fn parent_identity(repo: &Path, path: &Path) -> Option<(u64, u64)> {
+    let meta = checkout_metadata(repo, path).ok()??;
+    (meta.is_dir() || (meta.is_symlink() && meta.nlink() == 1)).then(|| (meta.dev(), meta.ino()))
 }
 
 pub fn content_hash(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<Option<String>> {
@@ -236,37 +268,46 @@ enum CheckoutEntry {
     Unsupported(anyhow::Error),
 }
 
-fn checkout_entry(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<CheckoutEntry> {
+fn checkout_metadata(repo: &Path, path: &Path) -> Result<Option<Metadata>> {
     // Git records a symlink itself, never files reached through it.
     let mut entry = repo.to_path_buf();
-    let mut parts = Path::new(path).components().peekable();
+    let mut parts = path.components().peekable();
     while let Some(part) = parts.next() {
         entry.push(part);
-        let kind = match entry.symlink_metadata() {
-            Ok(meta) => meta.file_type(),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(CheckoutEntry::Missing),
+        let meta = match entry.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        if parts.peek().is_some() {
-            if !kind.is_dir() {
-                return Ok(CheckoutEntry::Missing);
-            }
-        } else if kind.is_symlink() {
-            let target = std::fs::read_link(entry)?;
-            let Some(target) = target.to_str() else {
-                return Ok(CheckoutEntry::Unsupported(anyhow::anyhow!(
-                    "herder cannot represent symlink target {:?} for {path:?}: invalid UTF-8",
-                    target.to_string_lossy()
-                )));
-            };
-            return Ok(CheckoutEntry::File(format!("{SYMLINK_PREFIX}{target}")));
-        } else if kind.is_file() {
-            let hash = process::checked_until(
-                Command::new("git").current_dir(repo).args(["hash-object", "--no-filters", "--", path]),
-                deadline,
-            )?;
-            return Ok(CheckoutEntry::File(hash.trim().to_owned()));
+        if parts.peek().is_none() {
+            return Ok(Some(meta));
         }
+        if !meta.is_dir() {
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+fn checkout_entry(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<CheckoutEntry> {
+    let Some(meta) = checkout_metadata(repo, Path::new(path))? else {
+        return Ok(CheckoutEntry::Missing);
+    };
+    if meta.is_symlink() {
+        let target = std::fs::read_link(repo.join(path))?;
+        let Some(target) = target.to_str() else {
+            return Ok(CheckoutEntry::Unsupported(anyhow::anyhow!(
+                "herder cannot represent symlink target {:?} for {path:?}: invalid UTF-8",
+                target.to_string_lossy()
+            )));
+        };
+        return Ok(CheckoutEntry::File(format!("{SYMLINK_PREFIX}{target}")));
+    } else if meta.is_file() {
+        let hash = process::checked_until(
+            Command::new("git").current_dir(repo).args(["hash-object", "--no-filters", "--", path]),
+            deadline,
+        )?;
+        return Ok(CheckoutEntry::File(hash.trim().to_owned()));
     }
     Ok(CheckoutEntry::Unsupported(anyhow::anyhow!("cannot snapshot {path:?}: expected a file or symlink")))
 }
