@@ -20,7 +20,7 @@ mod wait;
 mod work;
 mod writer_slot;
 use clap::{Args, Parser, Subcommand};
-use domain::Executor;
+use domain::{DispatchMode, Executor};
 use std::{num::NonZeroU32, path::PathBuf};
 
 const DEFAULT_WAIT_TIMEOUT: u64 = 3600;
@@ -182,7 +182,7 @@ enum Action {
         baseline: Option<String>,
         /// Run id or unique dispatch name
         run: String,
-        /// Prefix for auditing Git-visible changes (repeatable). Protected verification requires the host's allowed prefixes.
+        /// Replace recorded path prefixes for this check (repeatable). Reviews with no paths allow no edits. Protected verification requires the host's allowed prefixes.
         #[arg(long = "path")]
         paths: Vec<String>,
         /// Shell command to verify in the repository (repeatable). When omitted, reuse the latest recorded commands from this run. If it has none, use the latest commands from another run with the same goal and repository, when available.
@@ -192,9 +192,9 @@ enum Action {
 }
 #[derive(Args, Clone)]
 struct DispatchArgs {
-    /// Brief lint mode (review also selects a read-only sandbox for Codex or plan mode for Agy)
-    #[arg(long, default_value = "direct", value_parser = ["direct", "review"])]
-    mode: String,
+    /// Brief mode. A review without --path expects no edits. Reviews use a read-only sandbox for Codex and plan mode for Agy.
+    #[arg(long, value_enum, default_value_t = DispatchMode::Direct)]
+    mode: DispatchMode,
     /// Executor to use
     #[arg(long, value_enum)]
     executor: Executor,

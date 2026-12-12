@@ -236,9 +236,15 @@ A report is never proof. Verification is separate from lifecycle and approval. D
 
 If you allow only `src/`, verification fails when a draft in `notes.txt` is restored to `HEAD`, deleted or committed, even if Git now shows a clean checkout. An untouched draft can stay in place. Herder reports changes since dispatch. It cannot tell who made them or recover lost content.
 
-Pass one or more `--path` options to verify to use those paths for that check in place of the paths recorded at dispatch. If dispatch recorded no paths, verify requires at least one `--path`. For read-only reviews with an unchanged checkout, use checked dispatch without `--path` because standalone verification fails scope. Verification rejects starting, running and blocked workers. It remains available when the observation is `unknown`, so inspect the evidence first.
+For a read-only review, dispatch with `--mode review` and omit `--path`. Once the worker finishes, `herder verify <run>` checks for changes since dispatch. An untouched draft can stay in place. Deleting it fails the check. A confirmed resume keeps the run's mode and baseline.
+
+New dispatches and handoffs record `run.mode` as `review` or `direct`. If a direct run or an older record without a mode has no saved paths, `verify` still requires `--path`. Supplying paths replaces the recorded prefixes for that check only. Any nonempty set of paths requires a change within scope, even for a review.
+
+Verification rejects starting, running and blocked workers. It also rejects a pending resume until Herder can identify the new attempt. Other `unknown` observations still allow verification, so inspect the evidence first.
 
 Explicit `--check` commands take precedence. If omitted, verify reuses commands from the latest verification of this run that recorded any. If this run has no commands and has a goal, verify looks for the most recent verification with commands from another run in the same repository and goal. If no commands are found, verify runs only its built-in checks. Human output names the source run when commands are reused.
+
+This reuse also applies to reviews. Ordinary verification audits the checkout before running those commands. Keep them read-only and safe to repeat. To skip saved commands and run the built-in checks, use `herder verify <run> --check true`.
 
 After rebasing a worker branch, use `herder verify <run> --baseline <new-upstream-rev>` to verify against and persist the new commit baseline. Verification counts committed work from the replacement commit. A file that was dirty outside the authorized paths keeps its exemption only if the rebase restores both its contents and its staged state; use `git stash pop --index` to keep a staged edit staged. Invalid revisions fail without changing the run record. A protected run's baseline cannot be replaced. Review the evidence before publishing as coordinator.
 

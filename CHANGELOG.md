@@ -5,6 +5,8 @@ All notable changes to herder are listed here. herder follows [Semantic Versioni
 ## Unreleased
 
 - `herder ls` now shows verification results by attempt in the terminal and JSON. `status` identifies the earlier report during a pending resume, so a previous pass stays with its attempt. Protected runs count only host acceptance.
+- New runs remember their dispatch mode. After a `--mode review` run with no paths, `herder verify <run>` checks for edits without requiring `--path`. Direct runs and older records still need paths.
+- `herder verify` now rejects pending resumes to protect the previous attempt’s verdict.
 
 ## 0.11.1 (2026-12-12)
 

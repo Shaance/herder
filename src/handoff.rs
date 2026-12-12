@@ -1,3 +1,4 @@
+use crate::domain::DispatchMode;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
@@ -14,8 +15,8 @@ pub fn document(path: &Path) -> Result<String> {
 /// Builds the durable run input: the standard continuation work contract followed by
 /// the source document verbatim. The result must pass the shared brief linter in the
 /// selected mode before launch.
-pub fn prompt(mode: &str, document: &str) -> String {
-    let read_only = if mode == "review" {
+pub fn prompt(mode: DispatchMode, document: &str) -> String {
+    let read_only = if mode == DispatchMode::Review {
         "This is a review-mode handoff: stay strictly read-only and report findings; change nothing.\n"
     } else {
         ""

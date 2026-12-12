@@ -15,7 +15,7 @@ Each run has a herder-generated ID and a directory under
 `~/.local/state/herder/runs/<id>/`. `HERDER_STATE_DIR` replaces the default root.
 [`src/store.rs`](../src/store.rs) owns directory creation and record IO.
 
-`run.json` holds durable run facts: repository, baseline commit, paths dirty at
+`run.json` records the dispatch mode, repository, baseline commit, paths dirty at
 dispatch with their staged state, brief location, executor and native identity,
 launch state, attempt, resume request IDs, and verification results. The
 optional name and goal help coordinators find and group runs.
@@ -136,7 +136,9 @@ staged-state comparison. An older herder that rewrites a record drops that snaps
 The same set of changes determines both scope and whether the checkout changed.
 Every change must fall under an authorized `--path`. Verification uses dispatch
 paths unless supplied to `verify`. When those effective paths are nonempty,
-scope also requires at least one change.
+scope also requires at least one change. Standalone verification accepts an
+empty set of paths only when the run records review mode. In that case any
+detected change fails scope. Older runs have no mode.
 A missing baseline fails scope checking.
 `--baseline` validates and records a replacement commit for work after a rebase.
 
@@ -149,8 +151,10 @@ Protected verification (`--accept-with`, [`src/guard.rs`](../src/guard.rs)) is
 the exception: it keeps the run lock through the host check until the receipt
 is saved, repeats the scope audit only after a successful host check, and saves
 its first verdict as an immutable receipt.
-Verification refuses starting, running and blocked workers, but can run with
-unknown evidence. It neither freezes the worktree nor approves the result.
+Verification refuses starting, running and blocked workers. A pending resume
+also blocks verification while the saved attempt still identifies the previous
+launch. Other unknown observations permit verification. The worktree remains
+live during checks. The coordinator decides whether to accept the result.
 
 With `dispatch --check`, the dispatch process keeps the check commands and original
 checkout, baseline and attempt in memory. It owns the post-launch deadline

@@ -70,15 +70,18 @@ Use the checkout-bound `work_status` MCP tool or `herder work show GOAL --repo P
 
    Exit 0 and `data.verification.verdict == "pass"` confirm verification for the
    dispatched attempt. With `--path`, a pass requires a checkout change since
-   dispatch. Use checked dispatch without `--path` to verify read-only reviews.
-   Use ordinary dispatch, wait and explicit verify on older installs.
+   dispatch. For a read-only review, use `--mode review` without `--path`.
+   If `herder status <run> --json` shows `data.run.mode` as `review` and no
+   authorized paths, `herder verify <run> --check true` checks for edits
+   without reusing saved shell commands. On older installs use checked dispatch
+   without paths for reviews.
 
    Vibe/Codex resume replays the recorded model and extra arguments after `--`.
    Codex also replays the requested effort.
    For Claude runs, trust the repository and put the report in the worker's last reply. Herder saves it and releases the worker once Claude confirms the session is finished and idle, even without a waiter. `status`, `report`, `wait` and `verify` still work after release.
    Use `herder resume` to wake the same Claude session with its saved options and profile. Herder releases any settled process still resident before waking it, and stops and rejects unexpected copies.
    On macOS, operators can install the optional [pressure sweep](../docs/reference.md#macos-memory-pressure-sweep). It checks every five minutes and releases only eligible Herder-owned workers idle for more than an hour during system memory pressure.
-4. Follow progress with `herder ls` (models, requested effort and executor state tallies) and `herder status`.
+4. Follow progress with `herder ls` and `herder status`. Check the verdict for the displayed attempt separately from worker state. Wait for a pending resume to resolve before verifying.
    Use `herder status <run> --tail <N>` (1–1000) for the current launch attempt's last N stream lines capped at 500 characters each (`data.tail` in JSON), with a message for missing streams or Claude runs.
    Vibe/Codex status evidence carries `stream_age_s` (seconds since the stream last
    changed) and, for a live Codex run, `running_command:`.

@@ -1634,6 +1634,7 @@ fn review_dispatch_launches_one_named_run_per_model() {
         for (child, model) in runs.iter().zip(["model-a", "model-b"]) {
             let record = f.record(child["run_id"].as_str().unwrap());
             assert_eq!(record["name"], format!("rev-{model}"));
+            assert_eq!(record["mode"], "review");
             assert_eq!(record["model"], model);
             assert_eq!(record["goal"], "g");
             assert_eq!(record["requested_effort"], effort);

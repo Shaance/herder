@@ -98,7 +98,7 @@ pub(crate) fn dispatch(
             }
         }
         // Let the linter describe a brief that cannot be read, as before the snapshot.
-        process::lint(&brief, &mode)?;
+        process::lint(&brief, mode.as_str())?;
         match failure {
             Some(error) => Err(error).with_context(|| format!("read dispatch brief {}", brief.display())),
             None => anyhow::bail!("brief '{}' must be a regular, nonempty file", brief.display()),
@@ -137,6 +137,7 @@ pub(crate) fn dispatch(
             Run {
                 name: name.unwrap_or_else(|| id.to_string()),
                 id: id.to_string(),
+                mode: Some(mode),
                 model,
                 requested_effort: effort.clone(),
                 extra: extra.clone(),
@@ -181,7 +182,7 @@ pub(crate) fn dispatch(
                     Ok(document) => document,
                     Err(error) => return reject(format!("{error:#}")),
                 };
-                crate::handoff::prompt(&mode, &document).into_bytes()
+                crate::handoff::prompt(mode, &document).into_bytes()
             } else if request_id.is_some() {
                 fs::read(&brief).context("read dispatch brief")?
             } else {
@@ -189,7 +190,7 @@ pub(crate) fn dispatch(
             };
             let request = if let Some(key) = &request_id {
                 let payload = DispatchPayload {
-                    mode: &mode,
+                    mode: mode.as_str(),
                     target: &target,
                     model: model.as_deref(),
                     effort: effort.as_deref(),
@@ -211,7 +212,7 @@ pub(crate) fn dispatch(
                 None
             };
             let accept_with = accept_with.as_deref().map(|path| crate::guard::host_check(&repo, path)).transpose()?;
-            lint_snapshot(&bytes, &mode, &repo, store.root())?;
+            lint_snapshot(&bytes, mode.as_str(), &repo, store.root())?;
             let (id, mut locked, lifecycle, (mut baseline_commit, dispatch_dirty, dispatch_staged)) =
                 stage(&bytes, accept_with.is_some(), target.executor())?;
             let slot = accept_with.is_some().then(|| Slot::lock(store, &repo)).transpose()?;
@@ -265,7 +266,7 @@ pub(crate) fn dispatch(
     };
     let target = resolve_target()?;
     let bytes = read_unkeyed()?;
-    lint_snapshot(&bytes, &mode, &repo, store.root())?;
+    lint_snapshot(&bytes, mode.as_str(), &repo, store.root())?;
     let (mut runs, mut code, mut error) = (vec![], 0, None);
     for model in models {
         let name = name.as_ref().map(|name| format!("{name}-{model}"));

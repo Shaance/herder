@@ -22,6 +22,21 @@ impl Executor {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchMode {
+    Direct,
+    Review,
+}
+impl DispatchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Review => "review",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "executor", rename_all = "snake_case")]
 pub enum Target {
@@ -279,6 +294,8 @@ pub enum StagedState {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Run {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<DispatchMode>,
     pub model: Option<String>,
     #[serde(default)]
     pub requested_effort: Option<String>,

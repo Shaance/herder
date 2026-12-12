@@ -26,6 +26,10 @@ fn status_and_listing_identify_the_observed_attempt() {
     f.call(&["resume", &id, "--brief", f.root.join("brief.md").to_str().unwrap()], 0);
     assert_eq!(f.record(&id)["launch"]["attempt"], 2);
     check("pending_resume", 1, 2);
+    let pending = f.call(&["verify", &id, "--path", "src/", "--check", "touch ran"], 2);
+    assert!(pending["data"]["message"].as_str().unwrap().contains("pending resume"));
+    assert!(!f.repo.join("ran").exists());
+    assert_eq!(f.record(&id)["verifications"].as_array().unwrap().len(), 1);
     let status = f.cmd().args(["status", &id]).output().unwrap();
     assert!(status.status.success());
     let text = String::from_utf8(status.stdout).unwrap();
@@ -37,6 +41,23 @@ fn status_and_listing_identify_the_observed_attempt() {
     fs::write(f.skills.join("status"), "state=alive pid=43211\nverdict: RUNNING\n").unwrap();
     check("launched", 2, 2);
     assert_eq!(f.call(&["ls"], 0)["data"]["verification_summary"], json!({"ordinary":{"unchecked":1}}));
+}
+
+#[test]
+fn standalone_review_verifies_each_confirmed_attempt_without_paths() {
+    let f = Fixture::new();
+    let review = f.dispatch("codex", &["--mode", "review", "--request-id", "review-1"], 0);
+    let id = review["data"]["run_id"].as_str().unwrap();
+    f.status("exited", "COMPLETED");
+    f.call(&["verify", id], 0);
+    f.call(&["resume", id, "--brief", f.root.join("brief.md").to_str().unwrap()], 0);
+    f.call(&["verify", id], 2);
+    assert_eq!(f.record(id)["verifications"].as_array().unwrap().len(), 1);
+    fs::write(f.skills.join("status"), "state=exited pid=43211\nverdict: COMPLETED\n").unwrap();
+    f.call(&["verify", id], 0);
+    let status = f.call(&["status", id], 0);
+    assert_eq!(status["data"]["run"]["verifications"][1]["attempt"], 2);
+    assert_eq!(status["data"]["verification"], json!({"kind":"ordinary","verdict":"pass"}));
 }
 
 #[test]

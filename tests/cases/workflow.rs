@@ -1071,12 +1071,70 @@ fn baseline_override_after_rebase_narrows_scope_and_persists() {
 fn review_mode_is_explicit_and_direct_remains_default() {
     let f = Fixture::new();
     f.script("implementer-core", "check_brief", r#"printf '%s\n' "$2" > "$HERDER_STATE_DIR/lint-mode""#);
-    f.dispatch("codex", &[], 0);
+    let direct = f.launch("codex");
     assert_eq!(fs::read_to_string(f.state.join("lint-mode")).unwrap(), "direct\n");
+    assert_eq!(f.record(&direct)["mode"], "direct");
     let result = f.dispatch("codex", &["--mode", "review"], 0);
     assert_eq!(fs::read_to_string(f.state.join("lint-mode")).unwrap(), "review\n");
-    assert!(f.record(result["data"]["run_id"].as_str().unwrap()).get("mode").is_none());
+    let id = result["data"]["run_id"].as_str().unwrap();
+    assert_eq!(f.record(id)["mode"], "review");
     f.dispatch("codex", &["--mode", "lead"], 2);
+
+    f.status("exited", "COMPLETED");
+    let mut legacy = f.record(id);
+    legacy.as_object_mut().unwrap().remove("mode");
+    fs::write(f.dir(id).join("run.json"), legacy.to_string()).unwrap();
+    for run in [&direct[..], id] {
+        let denied = f.call(&["verify", run, "--check", "touch ran"], 2);
+        assert!(denied["data"]["message"].as_str().unwrap().contains("--path"));
+        assert_eq!(f.record(run)["verifications"], json!([]));
+    }
+    assert!(!f.repo.join("ran").exists());
+    f.write_repo("src/item", "permitted");
+    f.call(&["verify", id, "--path", "src/"], 0);
+    assert!(f.record(id).get("mode").is_none());
+}
+
+#[test]
+fn pathless_review_checks_the_saved_checkout_even_after_a_path_override() {
+    let f = Fixture::new();
+    f.write_repo("draft", "in progress");
+    let run = f.dispatch("codex", &["--mode", "review", "--goal", "audit"], 0);
+    let id = run["data"]["run_id"].as_str().unwrap();
+    f.status("exited", "COMPLETED");
+    f.call(&["verify", id, "--check", "printf checked"], 0);
+    assert_eq!(f.call(&["ls", "--goal", "audit"], 0)["data"]["verification_summary"], json!({"ordinary":{"pass":1}}));
+
+    f.write_repo("src/new", "edit");
+    let failed = f.call(&["verify", id], 1);
+    let checks = &failed["data"]["run"]["verifications"][1]["checks"];
+    assert_eq!(checks[0]["exit_code"], 1);
+    assert!(checks[0]["output"].as_str().unwrap().contains("src/new"));
+    assert_eq!(checks[2]["output"], "checked");
+    f.call(&["verify", id, "--path", "src/"], 0);
+    f.git(&["add", "src/new"]);
+    f.git(&["commit", "-qm", "commit edit"]);
+    f.call(&["verify", id], 1);
+    assert_eq!(f.call(&["status", id], 0)["data"]["verification"]["verdict"], "fail");
+}
+
+#[test]
+fn review_rejects_a_deleted_draft_and_respects_recorded_paths() {
+    let f = Fixture::new();
+    f.write_repo("draft", "in progress");
+    let review = f.dispatch("vibe", &["--mode", "review"], 0);
+    let scoped = f.dispatch("vibe", &["--mode", "review", "--path", "src/"], 0);
+    let scoped = scoped["data"]["run_id"].as_str().unwrap();
+    f.status("exited", "COMPLETED");
+    f.call(&["verify", scoped], 1);
+    f.write_repo("src/new", "edit");
+    f.call(&["verify", scoped], 0);
+    fs::remove_file(f.repo.join("src/new")).unwrap();
+    fs::remove_file(f.repo.join("draft")).unwrap();
+    assert!(f.git(&["status", "--short"]).is_empty());
+    let lost = f.call(&["verify", review["data"]["run_id"].as_str().unwrap()], 1);
+    let check = &lost["data"]["run"]["verifications"][0]["checks"][0];
+    assert!(check["output"].as_str().unwrap().contains("draft changed outside allowed paths (none)"));
 }
 
 #[test]
