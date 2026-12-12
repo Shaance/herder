@@ -636,6 +636,38 @@ fn verify_does_not_follow_a_replacement_parent_link_to_a_draft() {
 }
 
 #[test]
+fn verify_treats_a_recorded_parent_link_as_the_end_of_the_checkout() {
+    let f = Fixture::new();
+    let path = "notes/draft.txt";
+    f.write_repo(path, "tracked");
+    f.git(&["add", path]);
+    f.git(&["commit", "-qm", "track draft"]);
+    f.write_repo(path, "draft");
+    let hash = f.git(&["hash-object", path]);
+    let notes = f.repo.join("notes");
+    let archive = f.root.join("archive");
+    fs::rename(&notes, &archive).unwrap();
+    std::os::unix::fs::symlink("../archive", &notes).unwrap();
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+
+    // Older versions also recorded the hash of the file reached through the link.
+    let mut record = f.record(&id);
+    assert_eq!(record["dispatch_dirty"]["notes"], "symlink:../archive");
+    assert_eq!(record["dispatch_dirty"].get(path), Some(&Value::Null));
+    record["dispatch_dirty"][path] = json!(hash);
+    fs::write(f.dir(&id).join("run.json"), record.to_string()).unwrap();
+    f.write_repo("src/worker.rs", "worker edit");
+    f.call(&["verify", &id, "--path", "src/"], 0);
+
+    fs::remove_file(&notes).unwrap();
+    fs::rename(&archive, &notes).unwrap();
+    let changed = f.call(&["verify", &id, "--path", "src/", "--path", "notes/"], 0);
+    let output = changed["data"]["run"]["verifications"][1]["checks"][0]["output"].as_str().unwrap();
+    assert!(output.contains("Changed files: notes, notes/draft.txt, src/worker.rs."), "{output}");
+}
+
+#[test]
 fn verify_counts_a_draft_replaced_by_a_socket_without_reading_it() {
     let f = Fixture::new();
     f.write_repo("src/draft", "draft");

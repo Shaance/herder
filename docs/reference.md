@@ -236,6 +236,8 @@ After rebasing a worker branch, use `herder verify <run> --baseline <new-upstrea
 
 Verification misses an unstaged executable-bit-only change or an intent-to-add entry on a file that was dirty at dispatch, so either change alone fails verification. After a rebase that merges upstream edits into a file dirty at dispatch, `--baseline` still counts those edits as a checkout change since dispatch. For records saved before dirty snapshots existed, verification counts files dirty at dispatch as changes.
 
+Older runs could record a file through a parent symlink. If the run also recorded the link, verification knows the file was already outside the checkout. If Git ignored the link, the record cannot show when the link appeared. Verification counts the path as changed in that case.
+
 ## Paired reviews
 
 For paired read-only reviews, write one brief containing `<task>`, `<action_safety>`, `<default_follow_through_policy>` and `<structured_output_contract>`. Dispatch it to each executor with the same goal; select a Codex model, and repeat `--model` to review with several Vibe models. Use the review models your host instructions name.

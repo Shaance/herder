@@ -14,6 +14,7 @@ use std::{
 
 const SCOPE_CHECK: &str = "baseline scope";
 const EVIDENCE_CHECK: &str = "collect_evidence.sh";
+const SYMLINK_PREFIX: &str = "symlink:";
 
 fn path_listing(output: &[u8]) -> Result<&str> {
     std::str::from_utf8(output).map_err(|_| {
@@ -152,9 +153,12 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
             if changed.contains(path) {
                 continue;
             }
+            // Older snapshots also hashed files reached through a recorded parent link.
+            // Like the current checkout, the saved checkout ends at that link.
+            let hash = hash.as_ref().filter(|_| !has_recorded_symlink_parent(run, path));
             let unchanged = match checkout_entry(&run.repo, path, deadline)? {
                 CheckoutEntry::Missing => hash.is_none(),
-                CheckoutEntry::File(current) => hash.as_ref() == Some(&current),
+                CheckoutEntry::File(current) => hash == Some(&current),
                 CheckoutEntry::Unsupported(_) => false,
             };
             if unchanged && run.dispatch_staged.as_ref().is_none_or(|staged| staged.contains_key(path)) {
@@ -211,6 +215,12 @@ pub fn dirty_paths(repo: &Path, deadline: Option<Instant>) -> Result<BTreeSet<St
     Ok(files)
 }
 
+fn has_recorded_symlink_parent(run: &Run, path: &str) -> bool {
+    Path::new(path).ancestors().skip(1).filter_map(Path::to_str).any(|parent| {
+        run.dispatch_dirty.get(parent).and_then(Option::as_deref).is_some_and(|hash| hash.starts_with(SYMLINK_PREFIX))
+    })
+}
+
 pub fn content_hash(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<Option<String>> {
     match checkout_entry(repo, path, deadline)? {
         CheckoutEntry::Missing => Ok(None),
@@ -249,7 +259,7 @@ fn checkout_entry(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<
                     target.to_string_lossy()
                 )));
             };
-            return Ok(CheckoutEntry::File(format!("symlink:{target}")));
+            return Ok(CheckoutEntry::File(format!("{SYMLINK_PREFIX}{target}")));
         } else if kind.is_file() {
             let hash = process::checked_until(
                 Command::new("git").current_dir(repo).args(["hash-object", "--no-filters", "--", path]),
