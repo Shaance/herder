@@ -141,7 +141,7 @@ pub struct ProcessIdentity {
     pub pid: i32,
     pub lstart: String,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Intent {
     #[serde(alias = "starting")]
@@ -160,7 +160,7 @@ pub enum Intent {
         descendants: Vec<ProcessIdentity>,
     },
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Launch {
     Starting { target: Target },

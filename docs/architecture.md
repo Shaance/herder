@@ -151,10 +151,11 @@ Protected verification (`--accept-with`, [`src/guard.rs`](../src/guard.rs)) is
 the exception: it keeps the run lock through the host check until the receipt
 is saved, repeats the scope audit only after a successful host check, and saves
 its first verdict as an immutable receipt.
-Verification refuses starting, running and blocked workers. A pending resume
-also blocks verification while the saved attempt still identifies the previous
-launch. Other unknown observations permit verification. The worktree remains
-live during checks. The coordinator decides whether to accept the result.
+Verification refuses starting, running and blocked workers. A pending launch
+or resume also blocks verification until Herder saves the worker identity.
+If that write fails, the launch state and attempt stay as recorded. A confirmed
+run can still be verified when a status query returns `unknown`. The worktree
+remains live during checks. The coordinator decides whether to accept the result.
 
 With `dispatch --check`, the dispatch process keeps the check commands and original
 checkout, baseline and attempt in memory. It owns the post-launch deadline

@@ -61,6 +61,44 @@ fn standalone_review_verifies_each_confirmed_attempt_without_paths() {
 }
 
 #[test]
+fn review_checks_wait_for_a_saved_identity_on_launch_and_resume() {
+    let f = Fixture::new();
+    f.write("skills/gate", "");
+    let review = f.dispatch("codex", &["--mode", "review"], 0);
+    let id = review["data"]["run_id"].as_str().unwrap();
+    let dir = f.dir(id);
+    let confirm = |state: &str, attempt: u32| {
+        let pending = f.record(id);
+        assert_eq!(pending["launch"]["state"], state);
+        // Block the atomic write that would confirm the worker, without blocking reads.
+        let temp = dir.join("run.tmp");
+        fs::create_dir(&temp).unwrap();
+        let args = ["verify", id, "--check", "touch verify-ran"];
+        f.call(&args, 2);
+        assert!(!f.repo.join("verify-ran").exists());
+        assert_eq!(f.record(id), pending);
+        assert_eq!(f.call(&["status", id], 0)["data"]["run"], pending);
+
+        fs::remove_dir(temp).unwrap();
+        let live = f.call(&args, 2);
+        assert_eq!(live["data"]["message"], "cannot verify worker in state running");
+        assert_eq!(f.record(id)["attempt"], attempt);
+        assert!(!f.repo.join("verify-ran").exists());
+    };
+
+    fs::write(dir.join("thread-id"), "native-1").unwrap();
+    confirm("starting", 1);
+
+    f.status("exited", "COMPLETED");
+    f.script("codex-implementer", "resume_classic", "exit 3");
+    f.call(&["resume", id, "--brief", f.root.join("brief.md").to_str().unwrap()], 0);
+    fs::write(dir.join("run.pid"), "43211").unwrap();
+    fs::write(dir.join("events2.jsonl"), "{\"type\":\"thread.started\",\"thread_id\":\"native-1\"}\n").unwrap();
+    fs::write(f.skills.join("status"), "state=alive pid=43211\nverdict: RUNNING\n").unwrap();
+    confirm("pending_resume", 2);
+}
+
+#[test]
 fn scoped_observations_reject_foreign_and_noncanonical_ids_before_probing() {
     let mut f = Fixture::new();
     let checkout = f.repo.clone();

@@ -240,7 +240,7 @@ For a read-only review, dispatch with `--mode review` and omit `--path`. Once th
 
 New dispatches and handoffs record `run.mode` as `review` or `direct`. If a direct run or an older record without a mode has no saved paths, `verify` still requires `--path`. Supplying paths replaces the recorded prefixes for that check only. Any nonempty set of paths requires a change within scope, even for a review.
 
-Verification rejects starting, running and blocked workers. It also rejects a pending resume until Herder can identify the new attempt. Other `unknown` observations still allow verification, so inspect the evidence first.
+Verification rejects starting, running and blocked workers. A pending launch or resume also blocks verification until Herder saves the worker identity. A confirmed run can still be verified when a status query returns `unknown`, so inspect the evidence first.
 
 Explicit `--check` commands take precedence. If omitted, verify reuses commands from the latest verification of this run that recorded any. If this run has no commands and has a goal, verify looks for the most recent verification with commands from another run in the same repository and goal. If no commands are found, verify runs only its built-in checks. Human output names the source run when commands are reused.
 
