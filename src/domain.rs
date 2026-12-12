@@ -247,6 +247,19 @@ pub struct ProtectedVerification {
     pub host_check: Option<Check>,
     pub verdict: Verdict,
 }
+
+#[derive(Serialize)]
+pub struct ObservedVerification {
+    pub kind: &'static str,
+    pub verdict: Option<Verdict>,
+}
+
+impl ObservedVerification {
+    pub fn label(&self) -> &'static str {
+        self.verdict.map(|v| v.as_str()).unwrap_or("unchecked")
+    }
+}
+
 fn first_attempt() -> NonZeroU32 {
     NonZeroU32::MIN
 }
@@ -297,6 +310,19 @@ pub struct Run {
     pub created_at: String,
 }
 impl Run {
+    pub fn ordinary_verdict(&self, attempt: NonZeroU32) -> Option<Verdict> {
+        self.verifications.iter().rfind(|v| v.attempt == attempt).map(|v| v.verdict)
+    }
+    pub fn observed_acceptance(&self) -> Option<&ProtectedVerification> {
+        self.protected_verification.as_ref().filter(|v| v.attempt == self.launch_attempt())
+    }
+    pub fn observed_verification(&self) -> ObservedVerification {
+        if self.accept_with.is_some() {
+            ObservedVerification { kind: "protected", verdict: self.observed_acceptance().map(|v| v.verdict) }
+        } else {
+            ObservedVerification { kind: "ordinary", verdict: self.ordinary_verdict(self.launch_attempt()) }
+        }
+    }
     pub fn launch_attempt(&self) -> NonZeroU32 {
         match self.launch {
             Launch::PendingResume { attempt, .. } => attempt,

@@ -64,6 +64,7 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
         }
         Action::Ls { goal, .. } => {
             let mut summary = BTreeMap::<&str, BTreeMap<&str, usize>>::new();
+            let mut verification_summary = BTreeMap::<&str, BTreeMap<&str, usize>>::new();
             let mut data = vec![];
             let mut incomplete = false;
             for id in store.runs()? {
@@ -87,7 +88,10 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
                     let state = observation.state().as_str();
                     *summary.entry(executor).or_default().entry(state).or_default() += 1;
                     let observed_attempt = run.launch_attempt();
-                    Ok(Some(ListEntry::Run { run: Box::new(run), observation, observed_attempt }))
+                    let verification = run.observed_verification();
+                    let counts = verification_summary.entry(verification.kind).or_default();
+                    *counts.entry(verification.label()).or_default() += 1;
+                    Ok(Some(ListEntry::Run { run: Box::new(run), observation, observed_attempt, verification }))
                 })();
                 match entry {
                     Ok(entry) => data.extend(entry),
@@ -98,7 +102,7 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
             if incomplete {
                 data.push(ListEntry::Incomplete { outcome: "incomplete" });
             }
-            return Ok((Output::Ls { runs: data, summary }, 0));
+            return Ok((Output::Ls { runs: data, summary, verification_summary }, 0));
         }
         Action::Status { run, tail, .. } => {
             let (id, locked, mut run) = read(&run)?;

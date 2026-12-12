@@ -1,4 +1,4 @@
-use crate::domain::{FreshVerification, Observation, Run, State};
+use crate::domain::{FreshVerification, Observation, ObservedVerification, Run, State};
 use serde::Serialize;
 use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf};
 
@@ -9,6 +9,7 @@ pub enum Output {
     Ls {
         runs: Vec<ListEntry>,
         summary: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,
+        verification_summary: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,
     },
     Wait {
         runs: Vec<WaitEntry>,
@@ -71,7 +72,7 @@ pub enum Tail {
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum ListEntry {
-    Run { run: Box<Run>, observation: Observation, observed_attempt: NonZeroU32 },
+    Run { run: Box<Run>, observation: Observation, observed_attempt: NonZeroU32, verification: ObservedVerification },
     Broken { run_id: String, error: String },
     Incomplete { outcome: &'static str },
 }

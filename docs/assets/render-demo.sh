@@ -38,7 +38,9 @@ BRIEF
 herder dispatch --executor codex --brief "$scratch/brief" --repo "$DEMO_REPO" --name outside-src --path src/ > /dev/null
 echo CRASH >> "$scratch/brief"
 herder dispatch --executor codex --brief "$scratch/brief" --repo "$DEMO_REPO" --name crashed --path src/ > /dev/null
-herder wait outside-src crashed --all --timeout 30 > /dev/null
+status=0
+herder wait outside-src crashed --all --timeout 30 > /dev/null || status=$?
+[[ $status == 1 ]]
 herder status outside-src --json | jq -e '.data.observation.state == "finished"' > /dev/null
 herder status crashed --json | jq -e '.data.observation.state == "failed"' > /dev/null
 if herder verify outside-src --check true --json > "$scratch/verify.json"; then exit 1; fi
@@ -59,7 +61,7 @@ for theme in dark light; do
   if [[ $theme == dark ]]; then palette=dracula; background='#222530'
   else palette=github; background='#f5f6f8'; fi
   freeze --config base --execute 'bash ./capture.sh' --output "$root/docs/assets/demo-$theme.png" \
-    --theme "$palette" --background "$background" --window --width 1600 \
+    --theme "$palette" --background "$background" --window --width 1840 \
     --padding 48,56 --margin 40 --border.radius 24 --shadow.blur 24 --shadow.y 10 \
     --font.family 'JetBrains Mono' --font.size 28 --line-height 1.3
   chmod 644 "$root/docs/assets/demo-$theme.png"

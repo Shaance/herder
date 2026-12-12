@@ -145,7 +145,15 @@ Reporting applies to human output with the default timeout. Scoped waits, `--all
 
 ## List runs
 
-`herder ls` shows the effort requested through herder's `--effort` in `EFFORT` immediately after `MODEL`. A dash indicates that the herder flag was omitted. JSON includes `run.requested_effort` and a per-executor state tally in `data.summary`. `--goal` scopes the list and tally to the supplied goal. Broken entries remain errors outside the tally.
+`herder ls --goal feature-1` lists runs for that goal. In a terminal, `STATE` describes the worker and `VERDICT` shows the last saved check result for the displayed `ATTEMPT`. A finished worker can fail verification. A retry starts `unchecked`. While a resume is pending, `herder status` labels the earlier report and any earlier verdict with their attempt number.
+
+For protected runs, the verdict shows the saved acceptance decision for that attempt. `host pass` requires the host command and the scope audits to pass. `host fail` can mean the scope audit failed before the command ran or after it succeeded. `host unchecked` means there is no acceptance decision yet. An ordinary verification cannot satisfy protected acceptance. Listing runs never starts a check.
+
+In JSON, each readable `ls` row and the `status` reply include `verification` alongside `observed_attempt`. For example, `{"kind":"ordinary","verdict":"fail"}` describes a failed ordinary check. The other kind is `protected`. A verdict of `null` means unchecked.
+
+`ls --json` counts worker states by executor in `data.summary` and results by kind in `data.verification_summary`, for example `{"ordinary":{"fail":1,"unchecked":1}}`. Both tallies follow the list filters and omit unreadable records and zero counts. Piped text keeps its eight tab-separated fields and worker state tally. Use JSON for verification results in scripts.
+
+`EFFORT` follows `MODEL` and shows the requested `--effort` (`run.requested_effort` in JSON). A dash means the flag was omitted.
 
 ## Dispatch and executor arguments
 

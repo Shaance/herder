@@ -1,11 +1,11 @@
 use crate::{
     doctor::CheckStatus,
-    domain::{Executor, FreshVerification, Run, State, Verdict},
+    domain::{Executor, FreshVerification, ObservedVerification, Run, State, Verdict},
     output::{CheckedLaunchVerification, LaunchOutcome, Launched, ListEntry, Output, RunDetail, Tail},
 };
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::io::IsTerminal;
+use std::{collections::BTreeMap, io::IsTerminal};
 
 pub fn emit(json_output: bool, result: Result<(Output, i32)>, failure_code: i32) -> ! {
     let (data, error, code) = match result {
@@ -41,7 +41,9 @@ fn data(output: &Output) -> Value {
         Output::Doctor(doctor) => json!(doctor),
         Output::Context(context) => json!(context),
         Output::Work(work) => json!(work),
-        Output::Ls { runs, summary } => json!({"runs":runs,"summary":summary}),
+        Output::Ls { runs, summary, verification_summary } => {
+            json!({"runs":runs,"summary":summary,"verification_summary":verification_summary})
+        }
         Output::Wait { runs, message, timed_out } => match timed_out {
             Some(timed_out) => json!({"runs":runs,"message":message,"timed_out":timed_out}),
             None => json!({"runs":runs,"message":message}),
@@ -73,6 +75,9 @@ fn data(output: &Output) -> Value {
             let mut data = json!({
                 "run": run, "observation": observation, "observed_attempt": run.launch_attempt(), "report": report,
             });
+            if matches!(detail, RunDetail::Status { .. }) {
+                data["verification"] = json!(run.observed_verification());
+            }
             if let RunDetail::Status { tail: Some(tail), .. } = detail {
                 data["tail"] = match tail {
                     Tail::Lines(path, lines) => json!({"path":path,"lines":lines,"message":null}),
@@ -123,7 +128,7 @@ fn human(output: &Output) {
             }
             print_check("rex", &doctor.rex);
         }
-        Output::Ls { runs, summary } => {
+        Output::Ls { runs, summary, verification_summary } => {
             if terminal {
                 let rows = runs
                     .iter()
@@ -135,13 +140,17 @@ fn human(output: &Output) {
                             "-".into(),
                             "broken".into(),
                             "-".into(),
+                            "-".into(),
                             error.escape_debug().to_string(),
                             "-".into(),
                         ],
                         ListEntry::Incomplete { .. } => {
-                            ["-", "-", "-", "-", "incomplete", "-", "unreadable run records", "-"].map(str::to_owned)
+                            ["-", "-", "-", "-", "incomplete", "-", "-", "unreadable run records", "-"]
+                                .map(str::to_owned)
                         }
-                        ListEntry::Run { run, observation, .. } => terminal_run_row(run, observation.state()),
+                        ListEntry::Run { run, observation, verification, .. } => {
+                            terminal_run_row(run, observation.state(), verification)
+                        }
                     })
                     .collect::<Vec<_>>();
                 println!("{}", table(&rows, color));
@@ -168,11 +177,17 @@ fn human(output: &Output) {
                     }
                 }
             }
+            let counts = |states: &BTreeMap<&str, usize>| {
+                states.iter().map(|(state, count)| format!("{state} {count}")).collect::<Vec<_>>().join(", ")
+            };
             for (executor, states) in summary {
                 let total: usize = states.values().sum();
-                let counts =
-                    states.iter().map(|(state, count)| format!("{state} {count}")).collect::<Vec<_>>().join(", ");
-                println!("{executor}: {total} runs ({counts})");
+                println!("{executor}: {total} runs ({})", counts(states));
+            }
+            if terminal {
+                for (kind, results) in verification_summary {
+                    println!("{kind} checks: {}", counts(results));
+                }
             }
         }
         Output::Wait { runs, message, .. } => {
@@ -245,25 +260,34 @@ fn human(output: &Output) {
                     dir.display(),
                     dir.join(run.report_name()).display()
                 );
-                let latest = run.verifications.iter().rfind(|v| v.attempt == run.attempt);
+                if run.launch_attempt() != run.attempt {
+                    println!("report attempt: {}", run.attempt);
+                    if let Some(verdict) = run.ordinary_verdict(run.attempt) {
+                        println!("verdict for attempt {}: {}", run.attempt, verdict.as_str());
+                    }
+                }
+                let latest = run.ordinary_verdict(run.launch_attempt());
                 if run.accept_with.is_some() {
                     if let Some(receipt) = &run.protected_verification {
+                        let label = if run.observed_acceptance().is_some() {
+                            "protected acceptance"
+                        } else {
+                            println!("protected acceptance: none for attempt {}", run.launch_attempt());
+                            "saved protected acceptance"
+                        };
                         let verdict = match receipt.verdict {
                             Verdict::Pass => "PASS",
                             Verdict::Fail => "FAIL",
                         };
-                        println!(
-                            "protected acceptance: {verdict} (attempt {}, verified_at {})",
-                            receipt.attempt, receipt.timestamp
-                        );
+                        println!("{label}: {verdict} (attempt {}, verified_at {})", receipt.attempt, receipt.timestamp);
                     } else {
                         println!("protected acceptance: not yet recorded");
                     }
-                    if let Some(check) = latest {
-                        println!("latest ordinary verification verdict: {}", check.verdict.as_str());
+                    if let Some(verdict) = latest {
+                        println!("latest ordinary verification verdict: {}", verdict.as_str());
                     }
                 } else {
-                    println!("latest verdict: {}", latest.map(|v| v.verdict.as_str()).unwrap_or("none"));
+                    println!("latest verdict: {}", latest.map(|v| v.as_str()).unwrap_or("none"));
                 }
                 println!("requested effort: {}", run.requested_effort.as_deref().unwrap_or("-").escape_debug());
                 match tail {
@@ -313,7 +337,8 @@ fn paint(text: &str, code: &str, enabled: bool) -> String {
     if enabled && !code.is_empty() { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_owned() }
 }
 
-fn terminal_run_row(run: &Run, state: State) -> [String; 8] {
+fn terminal_run_row(run: &Run, state: State, verification: &ObservedVerification) -> [String; 9] {
+    let verdict = verification.label();
     [
         run.id.escape_debug().to_string(),
         if run.name == run.id { "-" } else { &run.name }.escape_debug().to_string(),
@@ -321,13 +346,14 @@ fn terminal_run_row(run: &Run, state: State) -> [String; 8] {
         run.launch.target().executor().as_str().into(),
         state.as_str().into(),
         run.launch_attempt().to_string(),
+        if verification.kind == "protected" { format!("host {verdict}") } else { verdict.into() },
         run.model.as_deref().unwrap_or("-").escape_debug().to_string(),
         run.requested_effort.as_deref().unwrap_or("-").escape_debug().to_string(),
     ]
 }
 
-fn table(rows: &[[String; 8]], color: bool) -> String {
-    let header = ["ID", "NAME", "GOAL", "EXECUTOR", "STATE", "ATTEMPT", "MODEL", "EFFORT"];
+fn table(rows: &[[String; 9]], color: bool) -> String {
+    let header = ["ID", "NAME", "GOAL", "EXECUTOR", "STATE", "ATTEMPT", "VERDICT", "MODEL", "EFFORT"];
     let mut widths = header.map(str::len);
     for row in rows {
         for (width, value) in widths.iter_mut().zip(row) {
@@ -349,10 +375,15 @@ fn table(rows: &[[String; 8]], color: bool) -> String {
             } else if index == 4 {
                 match value.as_str() {
                     "failed" | "broken" => "31",
-                    "finished" => "32",
                     "starting" | "running" | "blocked" => "33",
                     "unknown" => "35",
                     _ => "",
+                }
+            } else if index == 6 {
+                match value.as_str() {
+                    "pass" | "host pass" => "32",
+                    "fail" | "host fail" => "31",
+                    _ => "2",
                 }
             } else {
                 ""
@@ -424,31 +455,36 @@ mod tests {
     use std::num::NonZeroU32;
 
     #[test]
-    fn terminal_run_row_shows_requested_effort() {
-        let run: Run = serde_json::from_value(json!({
+    fn terminal_run_row_shows_verification_and_requested_effort() {
+        let mut run: Run = serde_json::from_value(json!({
             "id": "1", "name": "review", "repo": ".", "brief": "brief.md",
             "launch": {"state": "starting", "target": {"executor": "codex"}},
             "attempt": 1, "requested_effort": "xhigh", "authorized_paths": [],
             "verifications": [], "created_at": "2026-11-23"
         }))
         .unwrap();
-        assert_eq!(terminal_run_row(&run, State::Starting)[7], "xhigh");
+        let row = terminal_run_row(&run, State::Starting, &run.observed_verification());
+        assert_eq!(&row[6..], &["unchecked", "-", "xhigh"]);
+        run.accept_with = Some("check".into());
+        assert_eq!(terminal_run_row(&run, State::Starting, &run.observed_verification())[6], "host unchecked");
     }
 
     #[test]
     fn table_aligns_header_and_rows_before_coloring() {
         let rows = [
-            ["1", "alpha", "-", "codex", "finished", "1", "-", "high"].map(str::to_owned),
-            ["broken", "-", "-", "-", "broken", "-", "bad record", "-"].map(str::to_owned),
+            ["1", "alpha", "-", "codex", "finished", "1", "fail", "-", "high"].map(str::to_owned),
+            ["broken", "-", "-", "-", "broken", "-", "-", "bad record", "-"].map(str::to_owned),
         ];
         assert_eq!(
             table(&rows, false),
-            "ID      NAME   GOAL  EXECUTOR  STATE     ATTEMPT  MODEL       EFFORT\n\
-             1       alpha  -     codex     finished  1        -           high\n\
-             broken  -      -     -         broken    -        bad record  -\n"
+            "ID      NAME   GOAL  EXECUTOR  STATE     ATTEMPT  VERDICT  MODEL       EFFORT\n\
+             1       alpha  -     codex     finished  1        fail     -           high\n\
+             broken  -      -     -         broken    -        -        bad record  -\n"
         );
         let colored = table(&rows, true);
-        assert!(colored.contains("codex     \x1b[32mfinished\x1b[0m  1        \x1b[2m-\x1b[0m           high\n"));
+        assert!(
+            colored.contains("codex     finished  1        \x1b[31mfail\x1b[0m     \x1b[2m-\x1b[0m           high\n")
+        );
         assert!(colored.contains("\x1b[31mbroken\x1b[0m    \x1b[2m-\x1b[0m"));
         assert!(!table(&rows, false).contains('\x1b'));
     }
@@ -456,7 +492,7 @@ mod tests {
     #[test]
     fn table_colors_each_state_without_coloring_other_values() {
         let rows = ["starting", "running", "blocked", "failed", "unknown", "stopped"]
-            .map(|state| ["id", "name", "goal", "codex", state, "1", "model", "-"].map(str::to_owned));
+            .map(|state| ["id", "name", "goal", "codex", state, "1", "host pass", "model", "-"].map(str::to_owned));
         let output = table(&rows, true);
         for state in ["starting", "running", "blocked"] {
             assert!(output.contains(&format!("\x1b[33m{state}\x1b[0m")));
@@ -464,6 +500,7 @@ mod tests {
         assert!(output.contains("\x1b[31mfailed\x1b[0m"));
         assert!(output.contains("\x1b[35munknown\x1b[0m"));
         assert!(output.contains("codex     stopped"));
+        assert!(output.contains("\x1b[32mhost pass\x1b[0m"));
         assert!(!output.contains("\x1b[33mname"));
     }
 

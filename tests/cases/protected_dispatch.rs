@@ -164,6 +164,8 @@ fn protected_verification_replays_immutable_receipt_and_remains_separate_from_ge
     assert_eq!(passed["host_check"]["exit_code"], 0);
     assert_eq!(passed["verdict"], "pass");
     assert_eq!(passed["attempt"], 1);
+    let result = || f.call(&["status", id], 0)["data"]["verification"].clone();
+    assert_eq!(result(), json!({"kind":"protected","verdict":"pass"}));
     let receipt = f.record(id)["protected_verification"].clone();
     assert_eq!(f.record(id)["protected_verification"]["host_check"], passed["host_check"]);
     assert_eq!(receipt["timestamp"], passed["verified_at"]);
@@ -199,6 +201,12 @@ fn protected_verification_replays_immutable_receipt_and_remains_separate_from_ge
     fs::write(f.dir(id).join("run.json"), historic.to_string()).unwrap();
     let replay = f.call(&[resume.as_slice(), &["--request-id", "old-resume"]].concat(), 0);
     assert_eq!(replay["data"]["run"]["attempt"], 2);
+    assert_eq!(result(), json!({"kind":"protected","verdict":null}));
+    let status = f.cmd().args(["status", id]).output().unwrap();
+    assert!(status.status.success());
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(text.contains("protected acceptance: none for attempt 2\n"), "{text}");
+    assert!(text.contains("saved protected acceptance: PASS (attempt 1,"), "{text}");
     assert!(!f.state.join("resume-args").exists());
     assert_eq!(verify(0), passed);
     assert_eq!(fs::read_to_string(host_marker).unwrap().lines().count(), 1);
@@ -292,6 +300,10 @@ fn protected_owner_fences_new_work_and_checker_changes_are_in_the_saved_verdict(
         String::from_utf8(output.stdout).unwrap()
     };
     assert!(status().contains("protected acceptance: not yet recorded"));
+    let list = || f.call(&["ls", "--repo", "."], 0)["data"].clone();
+    let pending = list();
+    assert_eq!(pending["runs"][0]["verification"], json!({"kind":"protected","verdict":null}));
+    assert_eq!(pending["verification_summary"], json!({"protected":{"unchecked":1}}));
     let failed = verify(first, 1);
     assert_eq!(failed["host_check"]["exit_code"], 0);
     assert_eq!(failed["scope"]["exit_code"], 1);
@@ -306,6 +318,10 @@ fn protected_owner_fences_new_work_and_checker_changes_are_in_the_saved_verdict(
     assert!(displayed.contains("latest ordinary verification verdict: pass"), "{displayed}");
     assert!(!displayed.contains("private-host-output"), "{displayed}");
     let local_json = f.call(&["status", first], 0);
+    let after = list();
+    assert_eq!(after["runs"][0]["verification"], json!({"kind":"protected","verdict":"fail"}));
+    assert_eq!(after["verification_summary"], json!({"protected":{"fail":1}}));
+    assert_eq!(local_json["data"]["verification"], after["runs"][0]["verification"]);
     assert!(
         local_json["data"]["run"]["protected_verification"]["host_check"]["output"]
             .as_str()

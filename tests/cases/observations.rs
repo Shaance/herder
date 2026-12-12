@@ -13,21 +13,30 @@ fn status_and_listing_identify_the_observed_attempt() {
             assert_eq!(entry["run"]["launch"]["state"], launch_state);
             assert_eq!(entry["run"]["attempt"], accepted);
             assert_eq!(entry["observed_attempt"], observed);
+            assert_eq!(entry["verification"], json!({"kind":"ordinary","verdict":null}));
         }
         assert!(f.record(&id).get("observed_attempt").is_none());
     };
     check("launched", 1, 1);
 
     f.status("exited", "COMPLETED");
+    f.write_repo("src/item", "edit before resume");
+    f.call(&["verify", &id, "--path", "src/"], 0);
     f.script("codex-implementer", "resume_classic", "exit 3");
     f.call(&["resume", &id, "--brief", f.root.join("brief.md").to_str().unwrap()], 0);
     assert_eq!(f.record(&id)["launch"]["attempt"], 2);
     check("pending_resume", 1, 2);
+    let status = f.cmd().args(["status", &id]).output().unwrap();
+    assert!(status.status.success());
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(text.contains("report attempt: 1\n") && text.contains("verdict for attempt 1: pass\n"), "{text}");
+    assert!(text.contains("latest verdict: none\n"), "{text}");
 
     fs::write(f.dir(&id).join("run.pid"), "43211").unwrap();
     fs::write(f.dir(&id).join("events2.jsonl"), "{\"type\":\"thread.started\",\"thread_id\":\"native-1\"}\n").unwrap();
     fs::write(f.skills.join("status"), "state=alive pid=43211\nverdict: RUNNING\n").unwrap();
     check("launched", 2, 2);
+    assert_eq!(f.call(&["ls"], 0)["data"]["verification_summary"], json!({"ordinary":{"unchecked":1}}));
 }
 
 #[test]
