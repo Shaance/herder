@@ -546,8 +546,17 @@ fn verify_requires_new_changes_beyond_dispatch_dirty_paths() {
     assert_eq!(passed["data"]["run"]["verifications"][1]["verdict"], "pass");
 }
 
+fn assert_clean_checkout_change_requires_scope(f: &Fixture, id: &str) {
+    assert_eq!(f.git(&["status", "--short"]), "");
+    let rejected = f.call(&["verify", id, "--path", "docs/"], 1);
+    let scope = &rejected["data"]["run"]["verifications"][0]["checks"][0];
+    assert_eq!(scope["exit_code"], 1);
+    assert!(scope["output"].as_str().unwrap().starts_with("src/local.txt changed outside allowed paths"), "{scope}");
+    f.call(&["verify", id, "--path", "src/"], 0);
+}
+
 #[test]
-fn verify_passes_after_committing_unstaged_dispatch_edit() {
+fn verify_checks_scope_after_committing_unstaged_dispatch_edit() {
     let f = Fixture::new();
     let path = "src/local.txt";
     f.write_repo(path, "original\n");
@@ -559,24 +568,22 @@ fn verify_passes_after_committing_unstaged_dispatch_edit() {
     f.status("exited", "COMPLETED");
     f.git(&["add", path]);
     f.git(&["commit", "-qm", "commit dispatch edit"]);
-    assert_eq!(f.git(&["status", "--short"]), "");
-    f.call(&["verify", &id, "--path", "src/"], 0);
+    assert_clean_checkout_change_requires_scope(&f, &id);
 }
 
 #[test]
-fn verify_passes_after_deleting_untracked_dispatch_file() {
+fn verify_checks_scope_after_deleting_untracked_dispatch_file() {
     let f = Fixture::new();
     let path = "src/local.txt";
     f.write_repo(path, "untracked at dispatch\n");
     let id = f.launch("codex");
     f.status("exited", "COMPLETED");
     fs::remove_file(f.repo.join(path)).unwrap();
-    assert_eq!(f.git(&["status", "--short"]), "");
-    f.call(&["verify", &id, "--path", "src/"], 0);
+    assert_clean_checkout_change_requires_scope(&f, &id);
 }
 
 #[test]
-fn verify_passes_after_restoring_unstaged_dispatch_edit() {
+fn verify_checks_scope_after_restoring_unstaged_dispatch_edit() {
     let f = Fixture::new();
     let path = "src/local.txt";
     f.write_repo(path, "original\n");
@@ -586,8 +593,45 @@ fn verify_passes_after_restoring_unstaged_dispatch_edit() {
     let id = f.launch("codex");
     f.status("exited", "COMPLETED");
     f.write_repo(path, "original\n");
-    assert_eq!(f.git(&["status", "--short"]), "");
-    f.call(&["verify", &id, "--path", "src/"], 0);
+    assert_clean_checkout_change_requires_scope(&f, &id);
+}
+
+#[test]
+fn verify_compares_dispatch_files_hidden_by_an_allowed_ignore_rule() {
+    let f = Fixture::new();
+    f.write_repo("draft.txt", "draft");
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+    f.write_repo(".gitignore", "draft.txt\n");
+    let args = ["verify", &id, "--path", ".gitignore"];
+    let accepted = f.call(&args, 0);
+    let output = accepted["data"]["run"]["verifications"][0]["checks"][0]["output"].as_str().unwrap();
+    assert!(output.ends_with("Changed files: .gitignore.\nPre-existing and unchanged: draft.txt."), "{output}");
+
+    f.write_repo("draft.txt", "changed");
+    assert_eq!(f.git(&["status", "--short"]), "?? .gitignore");
+    let rejected = f.call(&args, 1);
+    let scope = &rejected["data"]["run"]["verifications"][1]["checks"][0];
+    assert!(scope["output"].as_str().unwrap().starts_with("draft.txt changed outside allowed paths"), "{scope}");
+}
+
+#[test]
+fn verify_checks_both_paths_when_an_untracked_file_and_directory_swap() {
+    for (old, new) in [("src/item", "src/item/child"), ("src/item/child", "src/item")] {
+        let f = Fixture::new();
+        f.write_repo(old, "draft");
+        let id = f.launch("codex");
+        f.status("exited", "COMPLETED");
+        fs::remove_file(f.repo.join(old)).unwrap();
+        if new == "src/item" {
+            fs::remove_dir(f.repo.join(new)).unwrap();
+        }
+        f.write_repo(new, "replacement");
+
+        let verified = f.call(&["verify", &id, "--path", "src/"], 0);
+        let scope = &verified["data"]["run"]["verifications"][0]["checks"][0];
+        assert!(scope["output"].as_str().unwrap().contains("Changed files: src/item, src/item/child."), "{scope}");
+    }
 }
 
 #[test]

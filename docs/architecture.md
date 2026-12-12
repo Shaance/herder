@@ -118,15 +118,18 @@ attach pane or a wait pane for Vibe, Codex, or Antigravity. Rex is optional.
 
 [`src/verify.rs`](../src/verify.rs) checks the Git baseline recorded at
 dispatch against `HEAD`, staged and unstaged changes, and untracked files.
-Renames count as both source and destination. Paths already dirty at dispatch
-are excluded only while their contents, and whether and what they have staged
-relative to `HEAD`, remain unchanged; records from older versions compare
-contents only. A dirty path whose staged state changed is checked even when no
-diff lists it. An older herder that rewrites the record drops the staged
-snapshot, so later checks compare contents only. Every other changed
-path must fall under an authorized `--path`; verification uses dispatch paths
-unless paths are supplied to `verify`. When those effective paths are nonempty,
-scope also requires a checkout change since dispatch.
+Renames count as both source and destination. The audit includes every path
+that was dirty at dispatch, even if Git no longer lists it. A committed change
+or a change to the staged state relative to `HEAD` counts even when the working
+copy still matches the saved content. For other paths dirty at dispatch,
+verification compares the current content with the saved hash, including
+whether the file exists. Older records without a staged snapshot skip the
+staged-state comparison. An older herder that rewrites a record drops that snapshot.
+
+The same set of changes determines both scope and whether the checkout changed.
+Every change must fall under an authorized `--path`. Verification uses dispatch
+paths unless supplied to `verify`. When those effective paths are nonempty,
+scope also requires at least one change.
 A missing baseline fails scope checking.
 `--baseline` validates and records a replacement commit for work after a rebase.
 

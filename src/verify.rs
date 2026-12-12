@@ -4,7 +4,13 @@ use crate::{
     store::{RunId, Store, timestamp},
 };
 use anyhow::{Result, ensure};
-use std::{collections::BTreeMap, path::Path, process::Command, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
+    path::Path,
+    process::Command,
+    time::Instant,
+};
 
 const SCOPE_CHECK: &str = "baseline scope";
 const EVIDENCE_CHECK: &str = "collect_evidence.sh";
@@ -118,7 +124,7 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
         let baseline = baseline
             .or(run.baseline_commit.as_deref())
             .ok_or_else(|| anyhow::anyhow!("no dispatch baseline; scope cannot be verified"))?;
-        let mut files = dirty_paths(&run.repo, deadline)?;
+        let mut dirty = dirty_paths(&run.repo, deadline)?;
         let listing = process::checked_bytes_until(
             Command::new("git").current_dir(&run.repo).args([
                 "diff",
@@ -131,36 +137,41 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
             ]),
             deadline,
         )?;
-        let has_committed_changes = !listing.is_empty();
-        files.extend(path_listing(&listing)?.split('\0').filter(|s| !s.is_empty()).map(str::to_owned));
-        let mut staged_changes = std::collections::BTreeSet::new();
+        // Committing or staging a draft changes the checkout even if its bytes still match.
+        let mut changed: BTreeSet<_> = path_listing(&listing)?.split_terminator('\0').map(str::to_owned).collect();
         if let Some(snapshot) = &run.dispatch_staged {
             for (path, state) in staged_states(&run.repo, "HEAD", snapshot.keys(), deadline)? {
                 if snapshot.get(&path) != Some(&state) {
-                    staged_changes.insert(path);
+                    changed.insert(path);
                 }
             }
-            files.extend(staged_changes.iter().cloned());
         }
+        // A restored edit or a deleted untracked file disappears from Git's current listings.
         let mut pre_existing = Vec::new();
-        for path in &files {
-            if !staged_changes.contains(path)
-                && let Some(hash) = run.dispatch_dirty.get(path)
+        for (path, hash) in &run.dispatch_dirty {
+            if changed.contains(path) {
+                continue;
+            }
+            if run.dispatch_staged.as_ref().is_none_or(|staged| staged.contains_key(path))
+                // A directory replacing the original file has no blob to hash.
+                && !run.repo.join(path).symlink_metadata().is_ok_and(|meta| meta.is_dir())
                 && &content_hash(&run.repo, path, deadline)? == hash
-                && run.dispatch_staged.as_ref().is_none_or(|staged| staged.contains_key(path))
             {
-                pre_existing.push(path.clone());
+                dirty.remove(path);
+                pre_existing.push(path);
+            } else {
+                changed.insert(path.clone());
             }
         }
-        let violations: Vec<_> =
-            files.iter().filter(|f| !pre_existing.contains(f) && !paths.iter().any(|p| under_prefix(f, p))).collect();
+        changed.extend(dirty);
+        let violations: Vec<_> = changed.iter().filter(|f| !paths.iter().any(|p| under_prefix(f, p))).collect();
         let allowed = paths.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
-        let changed = files.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
+        let listed = changed.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
         let unchanged = pre_existing.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
         let short_baseline: String = baseline.chars().take(7).collect();
         let details = format!(
             "Changed files: {}.\nPre-existing and unchanged: {}.",
-            if changed.is_empty() { "none" } else { &changed },
+            if listed.is_empty() { "none" } else { &listed },
             if unchanged.is_empty() { "none" } else { &unchanged }
         );
         anyhow::ensure!(
@@ -168,19 +179,10 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
             "{} changed outside allowed paths ({allowed}) since {short_baseline}.\n{details}",
             violations.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ")
         );
-        if !paths.is_empty() && !has_committed_changes && files.len() == pre_existing.len() {
-            let mut changed_since_dispatch = false;
-            for (path, hash) in &run.dispatch_dirty {
-                if !files.contains(path) && &content_hash(&run.repo, path, deadline)? != hash {
-                    changed_since_dispatch = true;
-                    break;
-                }
-            }
-            anyhow::ensure!(
-                changed_since_dispatch,
-                "no new changes under allowed paths ({allowed}) since {short_baseline}.\n{details}"
-            );
-        }
+        ensure!(
+            paths.is_empty() || !changed.is_empty(),
+            "no new changes under allowed paths ({allowed}) since {short_baseline}.\n{details}"
+        );
         Ok(format!("Allowed paths: {allowed}. Baseline: {short_baseline}.\n{details}"))
     })();
     let (exit_code, output) = match scope {
@@ -195,8 +197,8 @@ pub fn under_prefix(path: &str, prefix: &str) -> bool {
     Path::new(path).starts_with(prefix.strip_prefix(".").unwrap_or(prefix))
 }
 
-pub fn dirty_paths(repo: &Path, deadline: Option<Instant>) -> Result<std::collections::BTreeSet<String>> {
-    let mut files = std::collections::BTreeSet::new();
+pub fn dirty_paths(repo: &Path, deadline: Option<Instant>) -> Result<BTreeSet<String>> {
+    let mut files = BTreeSet::new();
     for args in [
         vec!["diff", "--name-only", "--no-renames", "-z", "HEAD", "--"],
         vec!["diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD", "--"],
@@ -210,7 +212,7 @@ pub fn dirty_paths(repo: &Path, deadline: Option<Instant>) -> Result<std::collec
 
 pub fn content_hash(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<Option<String>> {
     match std::fs::symlink_metadata(repo.join(path)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         Err(error) => Err(error.into()),
         // git hash-object follows symlinks and fails on a link to a directory.
         Ok(meta) if meta.file_type().is_symlink() => {
