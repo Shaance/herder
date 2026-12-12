@@ -2158,32 +2158,35 @@ fn terminal_lists_and_verification_honor_no_color() {
         .unwrap_or_else(|| panic!("{colored:?}"));
     assert_eq!(
         header.split_whitespace().collect::<Vec<_>>(),
-        ["ID", "NAME", "GOAL", "EXECUTOR", "STATE", "ATTEMPT", "MODEL", "EFFORT"]
+        ["ID", "NAME", "GOAL", "EXECUTOR", "STATE", "ATTEMPT", "VERDICT", "MODEL", "EFFORT"]
     );
-    assert!(colored.contains("\x1b[32mfinished\x1b[0m"), "{colored:?}");
+    assert!(colored.contains("\x1b[2munchecked\x1b[0m"), "{colored:?}");
+    assert!(!colored.contains("\x1b[32m"), "{colored:?}");
     assert!(colored.contains("\x1b[31mbroken\x1b[0m"), "{colored:?}");
     assert!(colored.contains("\x1b[2m-\x1b[0m"), "{colored:?}");
-    assert!(colored.contains("\n\ncodex: 1 runs (finished 1)\n"), "{colored:?}");
+    assert!(colored.contains("\n\ncodex: 1 runs (finished 1)\nordinary checks: unchecked 1\n"), "{colored:?}");
     let (_, uncolored) = run(&["ls"], Some("1"));
     assert!(!uncolored.contains('\x1b'), "{uncolored:?}");
     let row = uncolored.lines().find(|line| line.starts_with(&id)).unwrap();
     assert_eq!(
         row.split_whitespace().collect::<Vec<_>>(),
-        [&id, "terminal", "-", "codex", "finished", "1", "-", "ultra"]
+        [&id, "terminal", "-", "codex", "finished", "1", "unchecked", "-", "ultra"]
     );
     let broken = uncolored.lines().find(|line| line.starts_with("broken ")).unwrap();
     assert!(broken.contains("run.json") && broken.ends_with("  -"), "{uncolored:?}");
-    assert!(run(&["ls"], Some("")).1.contains("\x1b[32mfinished\x1b[0m"));
 
     f.write_repo("src/worker.rs", "worker edit");
     let (code, colored) = run(&["verify", &id, "--check", "echo problem; exit 7"], None);
     assert_eq!(code, Some(1));
     assert!(colored.contains("\x1b[31mFAIL\x1b[0m  terminal  attempt 1"), "{colored:?}");
     assert!(colored.contains("echo problem; exit 7  \x1b[31mfailed (exit 7)\x1b[0m\n    problem"), "{colored:?}");
+    assert!(run(&["ls"], Some("")).1.contains("\x1b[31mfail\x1b[0m"));
     let (code, plain) = run(&["verify", &id, "--check", "true"], Some("1"));
     assert_eq!(code, Some(0));
     assert!(!plain.contains('\x1b'), "{plain:?}");
     assert!(plain.contains("PASS  terminal  attempt 1\n  scope  ok"), "{plain:?}");
+    let passed = run(&["ls"], None).1;
+    assert!(passed.contains("\x1b[32mpass\x1b[0m") && passed.contains("ordinary checks: pass 1\n"), "{passed:?}");
 }
 
 #[test]

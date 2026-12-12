@@ -147,7 +147,7 @@ Reporting applies to human output with the default timeout. Scoped waits, `--all
 
 `herder ls --goal feature-1` lists runs for that goal. In a terminal, `STATE` describes the worker and `VERDICT` shows the last saved check result for the displayed `ATTEMPT`. A finished worker can fail verification. A retry starts `unchecked`. While a resume is pending, `herder status` labels the earlier report and any earlier verdict with their attempt number.
 
-For protected runs, `host pass`, `host fail` and `host unchecked` refer only to the host acceptance check. An ordinary verification cannot satisfy it. Listing runs never starts a check.
+For protected runs, the verdict shows the saved acceptance decision for that attempt. `host pass` requires the host command and the scope audits to pass. `host fail` can mean the scope audit failed before the command ran or after it succeeded. `host unchecked` means there is no acceptance decision yet. An ordinary verification cannot satisfy protected acceptance. Listing runs never starts a check.
 
 In JSON, each readable `ls` row and the `status` reply include `verification` alongside `observed_attempt`. For example, `{"kind":"ordinary","verdict":"fail"}` describes a failed ordinary check. The other kind is `protected`. A verdict of `null` means unchecked.
 
