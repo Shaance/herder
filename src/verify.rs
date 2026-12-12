@@ -155,7 +155,7 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
             let unchanged = match checkout_entry(&run.repo, path, deadline)? {
                 CheckoutEntry::Missing => hash.is_none(),
                 CheckoutEntry::File(current) => hash.as_ref() == Some(&current),
-                CheckoutEntry::Other => false,
+                CheckoutEntry::Unsupported(_) => false,
             };
             if unchanged && run.dispatch_staged.as_ref().is_none_or(|staged| staged.contains_key(path)) {
                 dirty.remove(path);
@@ -215,14 +215,15 @@ pub fn content_hash(repo: &Path, path: &str, deadline: Option<Instant>) -> Resul
     match checkout_entry(repo, path, deadline)? {
         CheckoutEntry::Missing => Ok(None),
         CheckoutEntry::File(hash) => Ok(Some(hash)),
-        CheckoutEntry::Other => anyhow::bail!("cannot snapshot {path:?}: expected a file or symlink"),
+        CheckoutEntry::Unsupported(reason) => Err(reason),
     }
 }
 
 enum CheckoutEntry {
     Missing,
     File(String),
-    Other,
+    // Dispatch cannot save this entry, so it cannot equal any saved snapshot.
+    Unsupported(anyhow::Error),
 }
 
 fn checkout_entry(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<CheckoutEntry> {
@@ -242,12 +243,12 @@ fn checkout_entry(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<
             }
         } else if kind.is_symlink() {
             let target = std::fs::read_link(entry)?;
-            let target = target.to_str().ok_or_else(|| {
-                anyhow::anyhow!(
+            let Some(target) = target.to_str() else {
+                return Ok(CheckoutEntry::Unsupported(anyhow::anyhow!(
                     "herder cannot represent symlink target {:?} for {path:?}: invalid UTF-8",
                     target.to_string_lossy()
-                )
-            })?;
+                )));
+            };
             return Ok(CheckoutEntry::File(format!("symlink:{target}")));
         } else if kind.is_file() {
             let hash = process::checked_until(
@@ -257,7 +258,7 @@ fn checkout_entry(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<
             return Ok(CheckoutEntry::File(hash.trim().to_owned()));
         }
     }
-    Ok(CheckoutEntry::Other)
+    Ok(CheckoutEntry::Unsupported(anyhow::anyhow!("cannot snapshot {path:?}: expected a file or symlink")))
 }
 
 pub fn staged_states<'a>(

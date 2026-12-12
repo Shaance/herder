@@ -652,6 +652,24 @@ fn verify_counts_a_draft_replaced_by_a_socket_without_reading_it() {
 }
 
 #[test]
+fn verify_counts_a_changed_symlink_even_when_its_new_target_is_not_utf8() {
+    let f = Fixture::new();
+    let draft = f.repo.join("src/draft");
+    fs::create_dir_all(draft.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("target-�", &draft).unwrap();
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+    f.write_repo("src/.gitignore", "draft\n");
+    fs::remove_file(&draft).unwrap();
+    std::os::unix::fs::symlink(OsStr::from_bytes(b"target-\xff"), draft).unwrap();
+
+    let rejected = f.call(&["verify", &id, "--path", "src/.gitignore"], 1);
+    let output = rejected["data"]["run"]["verifications"][0]["checks"][0]["output"].as_str().unwrap();
+    assert!(output.starts_with("src/draft changed outside allowed paths"), "{output}");
+    f.call(&["verify", &id, "--path", "src/"], 0);
+}
+
+#[test]
 fn verify_checks_both_paths_when_an_untracked_file_and_directory_swap() {
     for (old, new) in [("src/item", "src/item/child"), ("src/item/child", "src/item")] {
         let f = Fixture::new();
