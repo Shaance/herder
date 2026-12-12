@@ -53,6 +53,27 @@ fn checked_dispatch_requires_a_checkout_change_with_allowed_paths() {
 }
 
 #[test]
+fn checked_dispatch_rejects_a_lost_draft_even_with_other_work_or_no_allowed_paths() {
+    for (options, script) in
+        [(["--mode", "review"], "rm draft.txt"), (["--path", "src/"], "mv draft.txt src/worker.txt")]
+    {
+        let f = Fixture::new();
+        f.write_repo("draft.txt", "draft");
+        fs::create_dir(f.repo.join("src")).unwrap();
+        completed_codex(&f);
+        let launcher = stub_body(&f.skills.join("codex-implementer/scripts/launch_classic.sh"));
+        let body = fs::read_to_string(&launcher).unwrap();
+        fs::write(launcher, format!("{body}{script}\n")).unwrap();
+        f.status("exited", "COMPLETED");
+        let failed = f.dispatch("codex", &[options[0], options[1], "--check", "true"], 1);
+        let verification = &failed["data"]["verification"];
+        assert_eq!(verification["verdict"], "fail");
+        let output = verification["scope"]["output"].as_str().unwrap();
+        assert!(output.starts_with("draft.txt changed outside allowed paths"), "{output}");
+    }
+}
+
+#[test]
 fn finished_dispatch_runs_ordered_checks_in_repo_with_closed_stdin() {
     for executor in ["codex", "vibe", "claude"] {
         let f = Fixture::new();

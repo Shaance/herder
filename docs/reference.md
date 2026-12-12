@@ -226,6 +226,8 @@ For a protected direct Codex work order, include `--request-id KEY --expected-he
 
 A report is never proof. Verification is separate from lifecycle and approval. Dispatch records the Git baseline commit. Verification checks committed, staged, unstaged and untracked paths against that baseline, then runs the evidence script and requested commands. Records without a baseline load, but scope verification fails explicitly. When effective path prefixes exist, scope also requires a checkout change since dispatch. A verdict belongs to its attempt; a resumed attempt starts unverified. Because the baseline belongs to the run, a resumed attempt can pass with changes from an earlier attempt.
 
+If you allow only `src/`, verification fails when a draft in `notes.txt` is restored to `HEAD`, deleted or committed, even if Git now shows a clean checkout. An untouched draft can stay in place. Herder reports changes since dispatch. It cannot tell who made them or recover lost content.
+
 Pass one or more `--path` options to verify to use those paths for that check in place of the paths recorded at dispatch. If dispatch recorded no paths, verify requires at least one `--path`. For read-only reviews with an unchanged checkout, use checked dispatch without `--path` because standalone verification fails scope. Verification rejects starting, running and blocked workers. It remains available when the observation is `unknown`, so inspect the evidence first.
 
 Explicit `--check` commands take precedence. If omitted, verify reuses commands from the latest verification of this run that recorded any. If this run has no commands and has a goal, verify looks for the most recent verification with commands from another run in the same repository and goal. If no commands are found, verify runs only its built-in checks. Human output names the source run when commands are reused.
@@ -233,6 +235,8 @@ Explicit `--check` commands take precedence. If omitted, verify reuses commands 
 After rebasing a worker branch, use `herder verify <run> --baseline <new-upstream-rev>` to verify against and persist the new commit baseline. Verification counts committed work from the replacement commit. A file that was dirty outside the authorized paths keeps its exemption only if the rebase restores both its contents and its staged state; use `git stash pop --index` to keep a staged edit staged. Invalid revisions fail without changing the run record. A protected run's baseline cannot be replaced. Review the evidence before publishing as coordinator.
 
 Verification misses an unstaged executable-bit-only change or an intent-to-add entry on a file that was dirty at dispatch, so either change alone fails verification. After a rebase that merges upstream edits into a file dirty at dispatch, `--baseline` still counts those edits as a checkout change since dispatch. For records saved before dirty snapshots existed, verification counts files dirty at dispatch as changes.
+
+Older runs could record a file through a parent symlink. If the saved link matches the parent, verification knows the file was already outside the checkout. If Git ignored the link or Herder cannot tell which directory entry an older name refers to, verification counts the path as changed. Check the path before accepting the work.
 
 ## Paired reviews
 

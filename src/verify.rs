@@ -4,10 +4,19 @@ use crate::{
     store::{RunId, Store, timestamp},
 };
 use anyhow::{Result, ensure};
-use std::{collections::BTreeMap, path::Path, process::Command, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::Metadata,
+    io::ErrorKind,
+    os::unix::fs::{DirEntryExt, MetadataExt},
+    path::{Path, PathBuf},
+    process::Command,
+    time::Instant,
+};
 
 const SCOPE_CHECK: &str = "baseline scope";
 const EVIDENCE_CHECK: &str = "collect_evidence.sh";
+const SYMLINK_PREFIX: &str = "symlink:";
 
 fn path_listing(output: &[u8]) -> Result<&str> {
     std::str::from_utf8(output).map_err(|_| {
@@ -118,7 +127,7 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
         let baseline = baseline
             .or(run.baseline_commit.as_deref())
             .ok_or_else(|| anyhow::anyhow!("no dispatch baseline; scope cannot be verified"))?;
-        let mut files = dirty_paths(&run.repo, deadline)?;
+        let mut dirty = dirty_paths(&run.repo, deadline)?;
         let listing = process::checked_bytes_until(
             Command::new("git").current_dir(&run.repo).args([
                 "diff",
@@ -131,36 +140,46 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
             ]),
             deadline,
         )?;
-        let has_committed_changes = !listing.is_empty();
-        files.extend(path_listing(&listing)?.split('\0').filter(|s| !s.is_empty()).map(str::to_owned));
-        let mut staged_changes = std::collections::BTreeSet::new();
+        // Committing or staging a draft changes the checkout even if its bytes still match.
+        let mut changed: BTreeSet<_> = path_listing(&listing)?.split_terminator('\0').map(str::to_owned).collect();
         if let Some(snapshot) = &run.dispatch_staged {
             for (path, state) in staged_states(&run.repo, "HEAD", snapshot.keys(), deadline)? {
                 if snapshot.get(&path) != Some(&state) {
-                    staged_changes.insert(path);
+                    changed.insert(path);
                 }
             }
-            files.extend(staged_changes.iter().cloned());
         }
+        // A restored edit or a deleted untracked file disappears from Git's current listings.
+        let links = RecordedLinks::new(run);
         let mut pre_existing = Vec::new();
-        for path in &files {
-            if !staged_changes.contains(path)
-                && let Some(hash) = run.dispatch_dirty.get(path)
-                && &content_hash(&run.repo, path, deadline)? == hash
-                && run.dispatch_staged.as_ref().is_none_or(|staged| staged.contains_key(path))
-            {
-                pre_existing.push(path.clone());
+        for (path, hash) in &run.dispatch_dirty {
+            if changed.contains(path) {
+                continue;
+            }
+            // Older snapshots also hashed files reached through a recorded parent link.
+            // Like the current checkout, the saved checkout ends at that link.
+            let hash = hash.as_ref().filter(|_| !links.contains_parent(path));
+            let unchanged = match checkout_entry(&run.repo, path, deadline)? {
+                CheckoutEntry::Missing => hash.is_none(),
+                CheckoutEntry::File(current) => hash == Some(&current),
+                CheckoutEntry::Unsupported(_) => false,
+            };
+            if unchanged && run.dispatch_staged.as_ref().is_none_or(|staged| staged.contains_key(path)) {
+                dirty.remove(path);
+                pre_existing.push(path);
+            } else {
+                changed.insert(path.clone());
             }
         }
-        let violations: Vec<_> =
-            files.iter().filter(|f| !pre_existing.contains(f) && !paths.iter().any(|p| under_prefix(f, p))).collect();
+        changed.extend(dirty);
+        let violations: Vec<_> = changed.iter().filter(|f| !paths.iter().any(|p| under_prefix(f, p))).collect();
         let allowed = paths.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
-        let changed = files.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
+        let listed = changed.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
         let unchanged = pre_existing.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
         let short_baseline: String = baseline.chars().take(7).collect();
         let details = format!(
             "Changed files: {}.\nPre-existing and unchanged: {}.",
-            if changed.is_empty() { "none" } else { &changed },
+            if listed.is_empty() { "none" } else { &listed },
             if unchanged.is_empty() { "none" } else { &unchanged }
         );
         anyhow::ensure!(
@@ -168,19 +187,10 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
             "{} changed outside allowed paths ({allowed}) since {short_baseline}.\n{details}",
             violations.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ")
         );
-        if !paths.is_empty() && !has_committed_changes && files.len() == pre_existing.len() {
-            let mut changed_since_dispatch = false;
-            for (path, hash) in &run.dispatch_dirty {
-                if !files.contains(path) && &content_hash(&run.repo, path, deadline)? != hash {
-                    changed_since_dispatch = true;
-                    break;
-                }
-            }
-            anyhow::ensure!(
-                changed_since_dispatch,
-                "no new changes under allowed paths ({allowed}) since {short_baseline}.\n{details}"
-            );
-        }
+        ensure!(
+            paths.is_empty() || !changed.is_empty(),
+            "no new changes under allowed paths ({allowed}) since {short_baseline}.\n{details}"
+        );
         Ok(format!("Allowed paths: {allowed}. Baseline: {short_baseline}.\n{details}"))
     })();
     let (exit_code, output) = match scope {
@@ -195,8 +205,8 @@ pub fn under_prefix(path: &str, prefix: &str) -> bool {
     Path::new(path).starts_with(prefix.strip_prefix(".").unwrap_or(prefix))
 }
 
-pub fn dirty_paths(repo: &Path, deadline: Option<Instant>) -> Result<std::collections::BTreeSet<String>> {
-    let mut files = std::collections::BTreeSet::new();
+pub fn dirty_paths(repo: &Path, deadline: Option<Instant>) -> Result<BTreeSet<String>> {
+    let mut files = BTreeSet::new();
     for args in [
         vec!["diff", "--name-only", "--no-renames", "-z", "HEAD", "--"],
         vec!["diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD", "--"],
@@ -208,27 +218,136 @@ pub fn dirty_paths(repo: &Path, deadline: Option<Instant>) -> Result<std::collec
     Ok(files)
 }
 
-pub fn content_hash(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<Option<String>> {
-    match std::fs::symlink_metadata(repo.join(path)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-        // git hash-object follows symlinks and fails on a link to a directory.
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let target = std::fs::read_link(repo.join(path))?;
-            let target = target.to_str().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "herder cannot represent symlink target {:?} for {path:?}: invalid UTF-8",
-                    target.to_string_lossy()
-                )
-            })?;
-            Ok(Some(format!("symlink:{target}")))
+struct RecordedLinks<'a> {
+    repo: &'a Path,
+    paths: BTreeSet<&'a Path>,
+    entries: BTreeSet<ParentIdentity>,
+}
+
+impl<'a> RecordedLinks<'a> {
+    fn new(run: &'a Run) -> Self {
+        let mut links = Self { repo: &run.repo, paths: BTreeSet::new(), entries: BTreeSet::new() };
+        for (path, hash) in &run.dispatch_dirty {
+            if hash.as_deref().is_some_and(|h| h.starts_with(SYMLINK_PREFIX)) {
+                links.paths.insert(Path::new(path));
+                links.entries.extend(parent_identity(&run.repo, Path::new(path)));
+            }
         }
-        Ok(_) => process::checked_until(
+        links
+    }
+
+    fn contains_parent(&self, path: &str) -> bool {
+        Path::new(path).ancestors().skip(1).any(|parent| {
+            self.paths.contains(parent)
+                || (!self.entries.is_empty()
+                    && parent_identity(self.repo, parent).is_some_and(|id| self.entries.contains(&id)))
+        })
+    }
+}
+
+// Git can spell a tracked parent and an untracked link differently. Compare
+// the directory entry itself, even when a directory has replaced the link.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ParentIdentity {
+    Inode(u64, u64),
+    DirectoryEntry(PathBuf),
+}
+
+fn parent_identity(repo: &Path, path: &Path) -> Option<ParentIdentity> {
+    let meta = checkout_metadata(repo, path).ok()??;
+    if meta.is_dir() || (meta.is_symlink() && meta.nlink() == 1) {
+        return Some(ParentIdentity::Inode(meta.dev(), meta.ino()));
+    }
+    if !meta.is_symlink() {
+        return None;
+    }
+
+    // Hard links share an inode. Resolve the name within this directory
+    // without following the link. Ambiguous aliases cannot prove a match.
+    let dir = repo.join(path.parent()?).canonicalize().ok()?;
+    let name = path.file_name()?;
+    let mut candidates = Vec::new();
+    for entry in dir.read_dir().ok()? {
+        let entry = entry.ok()?;
+        if entry.ino() == meta.ino() {
+            let candidate = entry.file_name();
+            if candidate == name {
+                return Some(ParentIdentity::DirectoryEntry(entry.path()));
+            }
+            candidates.push(candidate);
+        }
+    }
+    if candidates.len() > 1 {
+        // Filesystems can normalize Unicode independently of case. Without
+        // an exact spelling, ASCII folding is conclusive only for ASCII names.
+        if !name.is_ascii() || candidates.iter().any(|candidate| !candidate.is_ascii()) {
+            return None;
+        }
+        candidates.retain(|candidate| candidate.eq_ignore_ascii_case(name));
+    }
+    match candidates.as_slice() {
+        [only] => Some(ParentIdentity::DirectoryEntry(dir.join(only))),
+        _ => None,
+    }
+}
+
+pub fn content_hash(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<Option<String>> {
+    match checkout_entry(repo, path, deadline)? {
+        CheckoutEntry::Missing => Ok(None),
+        CheckoutEntry::File(hash) => Ok(Some(hash)),
+        CheckoutEntry::Unsupported(reason) => Err(reason),
+    }
+}
+
+enum CheckoutEntry {
+    Missing,
+    File(String),
+    // Dispatch cannot save this entry, so it cannot equal any saved snapshot.
+    Unsupported(anyhow::Error),
+}
+
+fn checkout_metadata(repo: &Path, path: &Path) -> Result<Option<Metadata>> {
+    // Git records a symlink itself, never files reached through it.
+    let mut entry = repo.to_path_buf();
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        entry.push(part);
+        let meta = match entry.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if parts.peek().is_none() {
+            return Ok(Some(meta));
+        }
+        if !meta.is_dir() {
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+fn checkout_entry(repo: &Path, path: &str, deadline: Option<Instant>) -> Result<CheckoutEntry> {
+    let Some(meta) = checkout_metadata(repo, Path::new(path))? else {
+        return Ok(CheckoutEntry::Missing);
+    };
+    if meta.is_symlink() {
+        let target = std::fs::read_link(repo.join(path))?;
+        let Some(target) = target.to_str() else {
+            return Ok(CheckoutEntry::Unsupported(anyhow::anyhow!(
+                "herder cannot represent symlink target {:?} for {path:?}: invalid UTF-8",
+                target.to_string_lossy()
+            )));
+        };
+        return Ok(CheckoutEntry::File(format!("{SYMLINK_PREFIX}{target}")));
+    } else if meta.is_file() {
+        let hash = process::checked_until(
             Command::new("git").current_dir(repo).args(["hash-object", "--no-filters", "--", path]),
             deadline,
-        )
-        .map(|hash| Some(hash.trim().to_owned())),
+        )?;
+        return Ok(CheckoutEntry::File(hash.trim().to_owned()));
     }
+    Ok(CheckoutEntry::Unsupported(anyhow::anyhow!("cannot snapshot {path:?}: expected a file or symlink")))
 }
 
 pub fn staged_states<'a>(

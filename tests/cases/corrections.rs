@@ -190,7 +190,7 @@ fn scope_text_records_paths_and_baseline_in_plain_language() {
     assert_eq!(
         record["verifications"][0]["checks"][0]["output"],
         format!(
-            "config.toml changed outside allowed paths (src/, tests/) since {}.\nChanged files: config.toml, pre-existing, src/new.rs.\nPre-existing and unchanged: pre-existing.",
+            "config.toml changed outside allowed paths (src/, tests/) since {}.\nChanged files: config.toml, src/new.rs.\nPre-existing and unchanged: pre-existing.",
             &baseline[..7]
         )
     );
