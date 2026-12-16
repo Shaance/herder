@@ -61,6 +61,7 @@ pub enum RunDetail {
     Stop,
     Resume,
     Verify(FreshVerification),
+    Clean { removed: bool },
 }
 
 pub enum Tail {

@@ -173,7 +173,12 @@ pub fn run(
                 .into_iter()
                 .flatten()
                 .filter_map(|id| store.load(&id).ok())
-                .filter(|other| other.id != run.id && other.goal.as_ref() == Some(goal) && other.repo == run.repo)
+                .filter(|other| {
+                    other.id != run.id
+                        && other.goal.as_ref() == Some(goal)
+                        && (other.repo == run.repo
+                            || (run.source_repo.is_some() && other.source_repo == run.source_repo))
+                })
                 .filter_map(|other| {
                     other.verifications.into_iter().rfind(|v| !user_checks(v).is_empty()).map(|v| (other.id, v))
                 })

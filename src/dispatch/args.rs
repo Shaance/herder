@@ -169,6 +169,7 @@ pub(super) fn validate(args: &mut DispatchArgs, handoff: bool, checks: &[String]
         ref accept_with,
         ref expected_head,
         ref expected_branch,
+        ref worktree,
         ..
     } = *args;
 
@@ -203,9 +204,13 @@ pub(super) fn validate(args: &mut DispatchArgs, handoff: bool, checks: &[String]
     }
     if (expected_head.is_some() || expected_branch.is_some())
         && accept_with.is_none()
+        && worktree.is_none()
         && (mode != DispatchMode::Review || handoff || multi)
     {
         return Err("checkout pins require a single review dispatch or --accept-with".into());
+    }
+    if accept_with.is_some() && worktree.is_some() {
+        return Err("--worktree cannot be combined with --accept-with".into());
     }
     if accept_with.is_some()
         && (multi || mode != DispatchMode::Direct || specs[0].0.executor != Executor::Codex || !base_extra.is_empty())
@@ -234,7 +239,7 @@ pub(super) fn validate(args: &mut DispatchArgs, handoff: bool, checks: &[String]
             "a handoff continues one conversation; pass --model at most once".into()
         });
     }
-    if mode != DispatchMode::Review {
+    if mode != DispatchMode::Review && worktree.is_none() {
         return Err(if from_arms {
             "multiple arms require --mode review or --worktree".into()
         } else {
@@ -278,6 +283,7 @@ mod tests {
             accept_with: None,
             expected_head: None,
             expected_branch: None,
+            worktree: None,
             extra: vec![],
         }
     }
@@ -399,5 +405,26 @@ mod tests {
         bad_prof.profile = Some(PathBuf::from("/tmp/claude-prof"));
         bad_prof.arms = vec!["vibe:m1@low".into(), "codex:m2@high".into()];
         assert_eq!(validate(&mut bad_prof, false, &[]).unwrap_err(), "--profile applies only to Claude");
+    }
+
+    #[test]
+    fn worktree_enables_multi_arm_direct_and_conflicts_with_accept_with() {
+        let mut args = base_args();
+        args.mode = DispatchMode::Direct;
+        args.worktree = Some("from-head".into());
+        args.arms = vec!["vibe:m1@low".into(), "codex:m2@high".into()];
+        let DispatchPlan::Matrix(arms) = validate(&mut args, false, &[]).unwrap() else { panic!("expected matrix") };
+        assert_eq!(arms.len(), 2);
+
+        let mut protected = base_args();
+        protected.executor = Some(Executor::Codex);
+        protected.request_id = Some("req".into());
+        protected.expected_head = Some("HEAD".into());
+        protected.accept_with = Some(PathBuf::from("/bin/true"));
+        protected.worktree = Some("from-head".into());
+        assert_eq!(
+            validate(&mut protected, false, &[]).unwrap_err(),
+            "--worktree cannot be combined with --accept-with"
+        );
     }
 }

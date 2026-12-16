@@ -1413,3 +1413,139 @@ fn arm_matrix_fanout_wires_vibe_thinking_and_cross_executor_targets() {
     let vibe_off_args = fs::read_to_string(f.state.join("launch-vibe-args")).unwrap();
     assert!(vibe_off_args.contains("--thinking\noff\n"), "{vibe_off_args}");
 }
+
+#[test]
+fn dispatch_worktree_from_head_isolates_two_direct_arms_at_same_pinned_head() {
+    let f = Fixture::new();
+    f.write_repo("src/shared.rs", "pub const V: u32 = 0;\n");
+    f.git(&["add", "src/shared.rs"]);
+    f.git(&["commit", "-qm", "add shared"]);
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let brief = f.root.join("brief.md");
+
+    let dispatched = f.call(
+        &[
+            "dispatch",
+            "--mode",
+            "direct",
+            "--arm",
+            "vibe:m1@low",
+            "--arm",
+            "codex:m2@high",
+            "--worktree",
+            "--path",
+            "src/",
+            "--goal",
+            "wt-swarm",
+            "--name",
+            "swarm",
+            "--brief",
+            brief.to_str().unwrap(),
+            "--repo",
+            ".",
+        ],
+        0,
+    );
+    let runs = dispatched["data"]["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2, "{dispatched}");
+    let id1 = runs[0]["run_id"].as_str().unwrap();
+    let id2 = runs[1]["run_id"].as_str().unwrap();
+    let rec1 = f.record(id1);
+    let rec2 = f.record(id2);
+    let wt1 = PathBuf::from(rec1["repo"].as_str().unwrap());
+    let wt2 = PathBuf::from(rec2["repo"].as_str().unwrap());
+
+    assert_ne!(wt1, wt2);
+    assert!(wt1.starts_with(f.state.join("worktrees")), "{}", wt1.display());
+    assert!(wt2.starts_with(f.state.join("worktrees")), "{}", wt2.display());
+    assert_eq!(rec1["source_repo"], json!(f.repo));
+    assert_eq!(rec2["source_repo"], json!(f.repo));
+    assert_eq!(rec1["worktree_managed"], true);
+    assert_eq!(rec2["worktree_managed"], true);
+    assert_eq!(rec1["baseline_commit"], head);
+    assert_eq!(rec2["baseline_commit"], head);
+
+    // Both parallel arms edit the exact same file cleanly in their own worktrees.
+    fs::write(wt1.join("src/shared.rs"), "pub const V: u32 = 1;\n").unwrap();
+    fs::write(wt2.join("src/shared.rs"), "pub const V: u32 = 2;\n").unwrap();
+
+    // Source checkout remains completely untouched and clean!
+    assert_eq!(fs::read_to_string(f.repo.join("src/shared.rs")).unwrap(), "pub const V: u32 = 0;\n");
+    assert!(f.git(&["status", "--short"]).is_empty());
+
+    // `herder ls --repo <source_repo>` finds both managed worktree runs.
+    let listed = f.call(&["ls", "--repo", ".", "--goal", "wt-swarm"], 0);
+    assert_eq!(listed["data"]["runs"].as_array().unwrap().len(), 2, "{listed}");
+
+    // Refuses to clean an active running worktree.
+    let active_clean = f.call(&["clean", id1], 2);
+    assert!(active_clean["data"]["message"].as_str().unwrap().contains("cannot clean worktree"), "{active_clean}");
+    assert!(wt1.is_dir());
+
+    // Settle both arms, verify each independently, then clean both worktrees.
+    f.status("exited", "COMPLETED");
+    fs::write(f.dir(id1).join("final.md"), "arm 1 report\n").unwrap();
+    fs::write(f.dir(id2).join("final.md"), "arm 2 report\n").unwrap();
+    f.call(&["verify", id1], 0);
+    f.call(&["verify", id2], 0);
+
+    for (id, wt, expected_report) in [(id1, &wt1, "arm 1 report\n"), (id2, &wt2, "arm 2 report\n")] {
+        let cleaned = f.call(&["clean", id], 0);
+        assert_eq!(cleaned["data"]["run"]["worktree_managed"], false, "{cleaned}");
+        assert!(!wt.exists(), "worktree {} still exists after clean", wt.display());
+        // Audit trail (run.json + final.md) stays intact.
+        assert!(f.dir(id).join("run.json").is_file());
+        assert_eq!(f.call(&["report", id], 0)["data"]["report"]["content"], expected_report);
+        // Second clean is idempotent.
+        f.call(&["clean", id], 0);
+    }
+    let wt_list = f.git(&["worktree", "list", "--porcelain"]);
+    assert_eq!(wt_list.lines().filter(|l| l.starts_with("worktree ")).count(), 1, "{wt_list}");
+
+    // Non-worktree run is rejected by `herder clean`.
+    let plain_id = f.launch("codex");
+    let non_wt = f.call(&["clean", &plain_id], 2);
+    assert!(non_wt["data"]["message"].as_str().unwrap().contains("does not have a managed worktree"), "{non_wt}");
+}
+
+#[test]
+fn dispatch_worktree_launch_failure_cleans_up_staged_worktree_and_supports_explicit_ref() {
+    let f = Fixture::new();
+    f.write_repo("src/v.txt", "v1\n");
+    f.git(&["add", "src/v.txt"]);
+    f.git(&["commit", "-qm", "commit v1"]);
+    let sha1 = f.git(&["rev-parse", "HEAD"]);
+    f.write_repo("src/v.txt", "v2\n");
+    f.git(&["add", "src/v.txt"]);
+    f.git(&["commit", "-qm", "commit v2"]);
+
+    // Explicit ref `--worktree HEAD~1` pins to commit v1.
+    let pinned = f.dispatch("codex", &["--worktree", "HEAD~1"], 0);
+    let pinned_id = pinned["data"]["run_id"].as_str().unwrap();
+    let pinned_rec = f.record(pinned_id);
+    assert_eq!(pinned_rec["baseline_commit"], sha1);
+    let pinned_wt = PathBuf::from(pinned_rec["repo"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(pinned_wt.join("src/v.txt")).unwrap(), "v1\n");
+    f.status("exited", "COMPLETED");
+    f.call(&["clean", pinned_id], 0);
+
+    // Launch failure cleans up the staged worktree so zero worktrees leak.
+    f.script("codex-implementer", "launch_classic", "echo 'launch boom' >&2; exit 1");
+    let failed = f.dispatch("codex", &["--worktree"], 1);
+    let failed_id = failed["data"]["run_id"].as_str().unwrap();
+    let failed_rec = f.record(failed_id);
+    assert_eq!(failed_rec["launch"]["state"], "failed");
+    assert_eq!(failed_rec["worktree_managed"], false);
+    assert!(!f.state.join("worktrees").join(failed_id).exists());
+    let wt_list = f.git(&["worktree", "list", "--porcelain"]);
+    assert_eq!(wt_list.lines().filter(|l| l.starts_with("worktree ")).count(), 1, "{wt_list}");
+
+    // --worktree cannot be combined with --accept-with.
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let rej = f.dispatch(
+        "codex",
+        &["--worktree", "--request-id", "k1", "--expected-head", &head, "--accept-with", "/bin/true"],
+        2,
+    );
+    assert_eq!(rej["data"]["message"], "--worktree cannot be combined with --accept-with");
+}

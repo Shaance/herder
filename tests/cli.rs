@@ -1548,6 +1548,7 @@ fn every_help_has_example_and_usage_errors_are_json() {
         vec!["stop"],
         vec!["resume"],
         vec!["verify"],
+        vec!["clean"],
     ] {
         let out = f.cmd().args(command).arg("--help").output().unwrap();
         assert!(out.status.success());

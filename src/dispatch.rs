@@ -74,6 +74,7 @@ pub(crate) fn dispatch(
         accept_with,
         expected_head,
         expected_branch,
+        worktree,
         ..
     } = args;
     let repo = store::repo(&repo)?;
@@ -108,23 +109,28 @@ pub(crate) fn dispatch(
             None => anyhow::bail!("brief '{}' must be a regular, nonempty file", brief.display()),
         }
     };
-    let stage = |bytes: &[u8], protected: bool, executor: Executor| -> Result<_> {
-        let baseline_commit = if !protected {
-            process::checked(std::process::Command::new("git").arg("-C").arg(&repo).args(["rev-parse", "HEAD"]))
-                .ok()
-                .map(|s| s.trim().to_owned())
+    let stage = |bytes: &[u8], protected: bool, executor: Executor, pinned_head: Option<&str>| -> Result<_> {
+        let (baseline_commit, dispatch_dirty, dispatch_staged) = if let Some(head) = pinned_head {
+            (Some(head.to_owned()), std::collections::BTreeMap::new(), Some(std::collections::BTreeMap::new()))
         } else {
-            None
-        };
-        let mut dispatch_dirty = std::collections::BTreeMap::new();
-        let dispatch_staged = if let Some(head) = &baseline_commit {
-            for path in crate::verify::dirty_paths(&repo, None)?.all() {
-                let hash = crate::verify::content_hash(&repo, &path, None)?;
-                dispatch_dirty.insert(path, hash);
-            }
-            Some(crate::verify::staged_states(&repo, head, dispatch_dirty.keys(), None)?)
-        } else {
-            None
+            let baseline_commit = if !protected {
+                process::checked(std::process::Command::new("git").arg("-C").arg(&repo).args(["rev-parse", "HEAD"]))
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+            } else {
+                None
+            };
+            let mut dispatch_dirty = std::collections::BTreeMap::new();
+            let dispatch_staged = if let Some(head) = &baseline_commit {
+                for path in crate::verify::dirty_paths(&repo, None)?.all() {
+                    let hash = crate::verify::content_hash(&repo, &path, None)?;
+                    dispatch_dirty.insert(path, hash);
+                }
+                Some(crate::verify::staged_states(&repo, head, dispatch_dirty.keys(), None)?)
+            } else {
+                None
+            };
+            (baseline_commit, dispatch_dirty, dispatch_staged)
         };
         let (id, locked) = store.create()?;
         let lifecycle = if executor == Executor::Claude {
@@ -133,43 +139,73 @@ pub(crate) fn dispatch(
             None
         };
         store::atomic(&locked.dir.join("input.md"), bytes)?;
-        Ok((id, locked, lifecycle, (baseline_commit, dispatch_dirty, dispatch_staged)))
+        let pending_wt = pinned_head.map(|head| crate::worktree::create(&repo, store.root(), &id, head)).transpose()?;
+        Ok((id, locked, lifecycle, pending_wt, (baseline_commit, dispatch_dirty, dispatch_staged)))
     };
-    let new_run =
-        |id: &RunId, name: Option<String>, arm: &ResolvedArm, target: &Target, dispatch_snapshot, accept_with| {
-            let (baseline_commit, dispatch_dirty, dispatch_staged) = dispatch_snapshot;
-            Run {
-                name: name.unwrap_or_else(|| id.to_string()),
-                id: id.to_string(),
-                mode: Some(mode),
-                model: arm.model.clone(),
-                requested_effort: arm.effort.clone(),
-                extra: arm.extra.clone(),
-                repo: repo.clone(),
-                baseline_commit,
-                dispatch_dirty,
-                dispatch_staged,
-                brief: store.dir(id).join("input.md"),
-                goal: goal.clone(),
-                launch: Launch::Starting { target: target.clone() },
-                attempt: NonZeroU32::MIN,
-                resume_worker_dir: None,
-                request_attempts: Default::default(),
-                authorized_paths: paths.clone(),
-                accept_with,
-                protected_verification: None,
-                verifications: vec![],
-                created_at: store::timestamp(),
-            }
+    let new_run = |id: &RunId,
+                   name: Option<String>,
+                   arm: &ResolvedArm,
+                   target: &Target,
+                   pending_wt: Option<&crate::worktree::PendingWorktree>,
+                   dispatch_snapshot,
+                   accept_with| {
+        let (baseline_commit, dispatch_dirty, dispatch_staged) = dispatch_snapshot;
+        let (run_repo, source_repo, worktree_managed) = match pending_wt {
+            Some(wt) => (wt.path().to_path_buf(), Some(repo.clone()), Some(true)),
+            None => (repo.clone(), None, None),
         };
-    let launch = |mut run: Run, locked: &LockedRun| {
+        Run {
+            name: name.unwrap_or_else(|| id.to_string()),
+            id: id.to_string(),
+            mode: Some(mode),
+            model: arm.model.clone(),
+            requested_effort: arm.effort.clone(),
+            extra: arm.extra.clone(),
+            repo: run_repo,
+            source_repo,
+            worktree_managed,
+            baseline_commit,
+            dispatch_dirty,
+            dispatch_staged,
+            brief: store.dir(id).join("input.md"),
+            goal: goal.clone(),
+            launch: Launch::Starting { target: target.clone() },
+            attempt: NonZeroU32::MIN,
+            resume_worker_dir: None,
+            request_attempts: Default::default(),
+            authorized_paths: paths.clone(),
+            accept_with,
+            protected_verification: None,
+            verifications: vec![],
+            created_at: store::timestamp(),
+        }
+    };
+    let launch = |mut run: Run, locked: &LockedRun, mut pending_wt: Option<crate::worktree::PendingWorktree>| {
         let outcome = match runs::launch(&mut run, LaunchPhase::Initial, locked) {
-            Err(error) => LaunchOutcome::LaunchFailed(format!("{error:#}")),
-            Ok(()) if pane => match runs::pane(&run, &locked.dir) {
-                Ok(()) => LaunchOutcome::Started,
-                Err(error) => LaunchOutcome::PaneFailed(format!("worker recorded; pane failed: {error:#}")),
-            },
-            Ok(()) => LaunchOutcome::Started,
+            Err(error) => {
+                if matches!(run.launch, Launch::Failed { .. }) && pending_wt.is_some() {
+                    // Worker never started; clean up the staged worktree immediately.
+                    drop(pending_wt.take());
+                    run.worktree_managed = Some(false);
+                    let _ = locked.save(&run);
+                } else if let Some(mut wt) = pending_wt.take() {
+                    wt.defuse();
+                }
+                LaunchOutcome::LaunchFailed(format!("{error:#}"))
+            }
+            Ok(()) => {
+                if let Some(mut wt) = pending_wt.take() {
+                    wt.defuse();
+                }
+                if pane {
+                    match runs::pane(&run, &locked.dir) {
+                        Ok(()) => LaunchOutcome::Started,
+                        Err(error) => LaunchOutcome::PaneFailed(format!("worker recorded; pane failed: {error:#}")),
+                    }
+                } else {
+                    LaunchOutcome::Started
+                }
+            }
         };
         let code = i32::from(!matches!(outcome, LaunchOutcome::Started));
         (Launched { run: Box::new(run), outcome }, code)
@@ -205,6 +241,7 @@ pub(crate) fn dispatch(
                     accept_with: accept_with.as_deref(),
                     expected_head: expected_head.as_deref(),
                     expected_branch: expected_branch.as_deref(),
+                    worktree: worktree.as_deref(),
                     brief: &bytes,
                 };
                 let request = DispatchRequest::new(store, &repo, key, &payload)?;
@@ -217,8 +254,14 @@ pub(crate) fn dispatch(
             };
             let accept_with = accept_with.as_deref().map(|path| crate::guard::host_check(&repo, path)).transpose()?;
             lint_snapshot(&bytes, mode.as_str(), &repo, store.root())?;
-            let (id, mut locked, lifecycle, (mut baseline_commit, dispatch_dirty, dispatch_staged)) =
-                stage(&bytes, accept_with.is_some(), target.executor())?;
+            let pinned_head = if let Some(spec) = &worktree {
+                crate::guard::check_pins(&repo, store, expected_head.as_deref(), expected_branch.as_deref())?;
+                Some(crate::worktree::resolve_pin(&repo, spec)?)
+            } else {
+                None
+            };
+            let (id, mut locked, lifecycle, pending_wt, (mut baseline_commit, dispatch_dirty, dispatch_staged)) =
+                stage(&bytes, accept_with.is_some(), target.executor(), pinned_head.as_deref())?;
             let slot = accept_with.is_some().then(|| Slot::lock(store, &repo)).transpose()?;
             if let Some(request) = &request
                 && let Some(run_id) = request.existing()?
@@ -230,9 +273,18 @@ pub(crate) fn dispatch(
                 crate::guard::require_clean(&repo, &paths)?;
                 baseline_commit = expected_head.clone();
             }
-            crate::guard::check_pins(&repo, store, expected_head.as_deref(), expected_branch.as_deref())?;
-            let run =
-                new_run(&id, name, &arm, &target, (baseline_commit, dispatch_dirty, dispatch_staged), accept_with);
+            if pinned_head.is_none() {
+                crate::guard::check_pins(&repo, store, expected_head.as_deref(), expected_branch.as_deref())?;
+            }
+            let run = new_run(
+                &id,
+                name,
+                &arm,
+                &target,
+                pending_wt.as_ref(),
+                (baseline_commit, dispatch_dirty, dispatch_staged),
+                accept_with,
+            );
             if let Some(request) = &request
                 && let Some(run_id) = request.claim(&mut locked, &run.id)?
             {
@@ -242,7 +294,7 @@ pub(crate) fn dispatch(
             if let Some(slot) = slot {
                 slot.assign(&run.id)?;
             }
-            let (mut launched, code) = launch(run, &locked);
+            let (mut launched, code) = launch(run, &locked, pending_wt);
             // Checked dispatch acquires the published run lock again.
             drop(locked);
             drop(lifecycle);
@@ -270,16 +322,24 @@ pub(crate) fn dispatch(
     };
     let bytes = read_unkeyed()?;
     lint_snapshot(&bytes, mode.as_str(), &repo, store.root())?;
+    // Resolve pinned_head ONCE before launching arms so every arm branches from the exact same SHA.
+    let pinned_head = if let Some(spec) = &worktree {
+        crate::guard::check_pins(&repo, store, expected_head.as_deref(), expected_branch.as_deref())?;
+        Some(crate::worktree::resolve_pin(&repo, spec)?)
+    } else {
+        None
+    };
     let (mut runs, mut code, mut error) = (vec![], 0, None);
     for arm in arms {
         let arm_label = arm.label.clone();
         let run_name = name.as_ref().map(|base| format!("{base}-{arm_label}"));
         let result = (|| -> Result<_> {
             let target = resolve_target(arm.executor)?;
-            let (id, mut locked, _lifecycle, snapshot) = stage(&bytes, false, target.executor())?;
-            let run = new_run(&id, run_name, &arm, &target, snapshot, None);
+            let (id, mut locked, _lifecycle, pending_wt, snapshot) =
+                stage(&bytes, false, target.executor(), pinned_head.as_deref())?;
+            let run = new_run(&id, run_name, &arm, &target, pending_wt.as_ref(), snapshot, None);
             store.publish(&mut locked, &run, &store.dir(&id))?;
-            Ok(launch(run, &locked))
+            Ok(launch(run, &locked, pending_wt))
         })();
         match result {
             Ok((launched, one_code)) => {
@@ -310,6 +370,8 @@ struct DispatchPayload<'a> {
     accept_with: Option<&'a Path>,
     expected_head: Option<&'a str>,
     expected_branch: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<&'a str>,
     brief: &'a [u8],
 }
 

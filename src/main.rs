@@ -18,6 +18,7 @@ mod store;
 mod verify;
 mod wait;
 mod work;
+mod worktree;
 mod writer_slot;
 use clap::{Args, Parser, Subcommand};
 use domain::{DispatchMode, Executor};
@@ -201,6 +202,14 @@ enum Action {
         #[arg(long, conflicts_with = "accept_with")]
         no_default_ignores: bool,
     },
+    #[command(
+        about = "Remove a managed worktree created by dispatch --worktree",
+        after_help = "Example: herder clean 20261101-120000-abcd\nRefuses active or unconfirmed runs. Preserves run.json, events, and final*.md reports."
+    )]
+    Clean {
+        /// Run id or unique dispatch name
+        run: String,
+    },
 }
 #[derive(Args, Clone)]
 struct DispatchArgs {
@@ -257,6 +266,10 @@ struct DispatchArgs {
     /// Require the checkout to be on this branch
     #[arg(long)]
     expected_branch: Option<String>,
+    /// Launch each worker in a fresh detached Git worktree under $HERDER_STATE_DIR/worktrees/<id>.
+    /// Defaults to `from-head` (pins current HEAD of --repo); optionally pass a commit or branch ref.
+    #[arg(long, num_args = 0..=1, default_missing_value = "from-head", value_name = "REF")]
+    worktree: Option<String>,
     /// Arguments passed to the executor after -- (repeatable)
     #[arg(last = true)]
     extra: Vec<String>,

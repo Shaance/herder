@@ -153,7 +153,7 @@ impl Store {
     }
 
     pub fn load_in_repo(&self, id: &RunId, repo: &Path) -> Result<Run> {
-        self.load(id).ok().filter(|run| run.repo == repo).ok_or_else(|| ScopedNotFound.into())
+        self.load(id).ok().filter(|run| run.matches_repo(repo)).ok_or_else(|| ScopedNotFound.into())
     }
 
     pub fn read_for_observation(
@@ -177,7 +177,7 @@ impl Store {
         create_lock: bool,
     ) -> Result<Option<(Option<LockedRun>, Run)>> {
         let matches = |run: &Run| {
-            repo.is_none_or(|repo| run.repo == repo) && goal.is_none_or(|goal| run.goal.as_deref() == Some(goal))
+            repo.is_none_or(|repo| run.matches_repo(repo)) && goal.is_none_or(|goal| run.goal.as_deref() == Some(goal))
         };
         let load = || self.load(id).map_err(|error| if repo.is_some() { ScopedNotFound.into() } else { error });
         // Opening a lock can create the lock file. Check the scope before doing so.

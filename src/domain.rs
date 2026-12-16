@@ -367,6 +367,10 @@ pub struct Run {
     #[serde(default)]
     pub extra: Vec<String>,
     pub repo: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_managed: Option<bool>,
     pub baseline_commit: Option<String>,
     #[serde(default)]
     pub dispatch_dirty: std::collections::BTreeMap<String, Option<String>>,
@@ -392,6 +396,9 @@ pub struct Run {
     pub created_at: String,
 }
 impl Run {
+    pub fn matches_repo(&self, scope: &Path) -> bool {
+        self.repo == scope || self.source_repo.as_deref() == Some(scope)
+    }
     pub fn ordinary_verdict(&self, attempt: NonZeroU32) -> Option<Verdict> {
         self.verifications.iter().rfind(|v| v.attempt == attempt).map(|v| v.verdict)
     }

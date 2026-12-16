@@ -329,6 +329,13 @@ fn human(output: &Output) {
                     println!("{}", observation.evidence());
                 }
             }
+            RunDetail::Clean { removed } => {
+                if *removed {
+                    println!("cleaned worktree for {}: {}", run.id.escape_debug(), run.repo.display());
+                } else {
+                    println!("worktree for {} was already removed: {}", run.id.escape_debug(), run.repo.display());
+                }
+            }
         },
     }
 }

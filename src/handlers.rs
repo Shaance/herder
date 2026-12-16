@@ -225,6 +225,39 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
             let observation = runs::observe(&mut run, locked.as_ref());
             (run, observation, RunDetail::Verify(verification), code)
         }
+        Action::Clean { run } => {
+            let id = store.resolve(&run)?;
+            let _lifecycle = crate::claude::lock_lifecycle(&store, &id)?;
+            let locked = store.lock(&id)?;
+            let mut run = locked.load()?;
+            let Some(source_repo) = run.source_repo.clone() else {
+                return Ok((Output::Message(format!("run {} does not have a managed worktree", run.id)), 2));
+            };
+            let Some(managed) = run.worktree_managed else {
+                return Ok((Output::Message(format!("run {} does not have a managed worktree", run.id)), 2));
+            };
+            let observation = runs::observe(&mut run, Some(&locked));
+            if !managed {
+                return Ok((
+                    Output::Run { run: Box::new(run), observation, detail: RunDetail::Clean { removed: false } },
+                    0,
+                ));
+            }
+            if matches!(observation.state(), State::Starting | State::Running | State::Blocked | State::Unknown) {
+                return Ok((
+                    Output::Message(format!(
+                        "cannot clean worktree for run {} in state {}; stop it or wait for it to settle first",
+                        run.id,
+                        observation.state().as_str()
+                    )),
+                    2,
+                ));
+            }
+            crate::worktree::remove(&source_repo, &run.repo)?;
+            run.worktree_managed = Some(false);
+            locked.save(&run)?;
+            (run, observation, RunDetail::Clean { removed: true }, 0)
+        }
     };
     Ok((Output::Run { run: Box::new(run), observation, detail }, code))
 }
