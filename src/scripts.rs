@@ -144,8 +144,12 @@ impl ScriptExecutor {
         deadline: Option<Instant>,
         source: ScriptSource,
     ) -> Result<(Observation, Result<ScriptNative>)> {
-        require_status_tools(source)?;
-        let status_dir = if matches!(source, ScriptSource::Configured) || source.override_dir().is_some() {
+        let override_script = source.resolve_override(self.status_script);
+        ensure!(
+            override_script.is_some() || on_path("jq"),
+            "embedded status requires jq on PATH. Install jq or add its executable to PATH."
+        );
+        let status_dir = if matches!(source, ScriptSource::Configured) || override_script.is_some() {
             dir.to_path_buf()
         } else {
             self.status_dir(run, dir)?

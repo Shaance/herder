@@ -91,10 +91,20 @@ pub fn run(executor: Option<Executor>, profile: Option<PathBuf>) -> Result<(Doct
                 // Joined like `Path::join`, so the item names the program `process::script` runs.
                 let separator = if dir.is_empty() || dir.ends_with('/') { "" } else { "/" };
                 let path = format!("{dir}{separator}{}", script.relative_path());
-                let status = CheckStatus::from_probe(process::executable(Path::new(&path)), || {
-                    format!("restore executable {path} or set HERDER_SKILLS_DIR to the skills directory")
-                });
-                checks.push(DoctorCheck { item: path, status });
+                let path_ref = Path::new(&path);
+                if script.has_embedded_fallback()
+                    && std::fs::symlink_metadata(path_ref).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    checks.push(DoctorCheck {
+                        item: format!("{} (embedded fallback)", script.relative_path()),
+                        status: CheckStatus::Present,
+                    });
+                } else {
+                    let status = CheckStatus::from_probe(process::executable(path_ref), || {
+                        format!("restore executable {path} or set HERDER_SKILLS_DIR to the skills directory")
+                    });
+                    checks.push(DoctorCheck { item: path, status });
+                }
             }
         } else {
             checks.push(DoctorCheck { item: "scripts (embedded)".into(), status: CheckStatus::Present });

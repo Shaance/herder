@@ -1141,3 +1141,156 @@ cat "$HERDER_STATE_DIR/../agy-events.jsonl""#,
         }
     }
 }
+
+#[test]
+fn agy_falls_back_to_embedded_scripts_when_omitted_from_skills_dir() {
+    let (f, _) = setup();
+    fs::remove_dir_all(f.skills.join("agy-review")).unwrap();
+    f.write("agy-events.jsonl", AGY_SUCCESS);
+    f.executable(&f.bin.join("agy"), r#"cat "$HERDER_STATE_DIR/../agy-events.jsonl""#);
+
+    let doctor = f.call(&["doctor"], 0);
+    let agy_checks = doctor["data"]["executors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["executor"] == "agy")
+        .unwrap()["checks"]
+        .as_array()
+        .unwrap();
+    for script in ["agy-review/scripts/launch_agy.sh", "agy-review/scripts/status_agy.sh"] {
+        let expected = format!("{script} (embedded fallback)");
+        assert!(agy_checks.iter().any(|check| check["item"] == expected && check["ok"] == true), "{agy_checks:?}");
+    }
+
+    let brief = f.root.join("brief.md");
+    let launch = f.call(
+        &[
+            "dispatch",
+            "--executor",
+            "agy",
+            "--mode",
+            "review",
+            "--model",
+            AGY_MODEL,
+            "--repo",
+            ".",
+            "--brief",
+            brief.to_str().unwrap(),
+        ],
+        0,
+    );
+    let id = launch["data"]["run_id"].as_str().unwrap();
+    assert_eq!(f.call(&["status", id], 0)["data"]["observation"]["state"], "finished");
+    let result: Value = serde_json::from_str(AGY_SUCCESS.lines().last().unwrap()).unwrap();
+    assert_eq!(f.call(&["report", id], 0)["data"]["report"]["content"], result["result"]["response"]);
+
+    // Non-agy scripts have no fallback when missing from HERDER_SKILLS_DIR.
+    fs::remove_file(f.skills.join("vibe-implementer/scripts/launch_vibe.sh")).unwrap();
+    let failed = f.call(&["doctor", "--executor", "vibe"], 1);
+    let vibe_checks = failed["data"]["executors"][0]["checks"].as_array().unwrap();
+    assert!(
+        vibe_checks
+            .iter()
+            .any(|check| check["item"].as_str().unwrap().ends_with("launch_vibe.sh") && check["ok"] == false),
+        "{vibe_checks:?}"
+    );
+}
+
+#[test]
+fn embedded_vibe_and_codex_scripts_enforce_runtime_hygiene_and_defaults() {
+    let (f, _) = setup();
+    let home = f.root.join("empty-home");
+    fs::create_dir(&home).unwrap();
+    fs::write(
+        stub_body(&f.bin.join("vibe")),
+        r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+args = sys.argv
+out = pathlib.Path(args[args.index('--output-dir') + 1])
+out.mkdir()
+pathlib.Path(os.environ['HERDER_STATE_DIR'], 'vibe-args').write_text('\n'.join(args))
+pathlib.Path(os.environ['HERDER_STATE_DIR'], 'vibe-env').write_text(json.dumps({
+    'save_dir': os.environ.get('VIBE_SESSION_LOGGING__SAVE_DIR'),
+    'no_bytecode': os.environ.get('PYTHONDONTWRITEBYTECODE'),
+}))
+(out / 'export.json').write_text(json.dumps({
+    'outcome': 'finished',
+    'config': {'active_model': 'stub', 'models': {'stub': {'name': 'stub', 'thinking': 'low'}}},
+}))
+print('{"sessionId":"stub-session"}')
+print('{"type":"message","role":"assistant","content":[{"type":"text","text":"Blocked: waiting on spec"}]}')
+"#,
+    )
+    .unwrap();
+    let brief = f.root.join("brief.md");
+    let call_embedded = |args: &[&str]| {
+        let mut cmd = f.cmd();
+        cmd.env_remove("HERDER_SKILLS_DIR")
+            .env_remove("VIBE_SESSION_LOGGING__SAVE_DIR")
+            .env_remove("PYTHONDONTWRITEBYTECODE")
+            .env("HOME", &home);
+        Fixture::call_with(&mut cmd, args, 0)
+    };
+    let dispatch = call_embedded(&[
+        "dispatch",
+        "--executor",
+        "vibe",
+        "--mode",
+        "review",
+        "--repo",
+        ".",
+        "--brief",
+        brief.to_str().unwrap(),
+        "--",
+        "--thinking",
+        "low",
+    ]);
+    let id = dispatch["data"]["run_id"].as_str().unwrap();
+    let vibe_args = fs::read_to_string(f.state.join("vibe-args")).unwrap();
+    assert!(vibe_args.lines().any(|arg| arg == "--trust"), "{vibe_args}");
+    let vibe_env: Value = serde_json::from_str(&fs::read_to_string(f.state.join("vibe-env")).unwrap()).unwrap();
+    assert_eq!(vibe_env["save_dir"], json!(f.state.join("vibe-sessions")));
+    assert_eq!(vibe_env["no_bytecode"], "1");
+    assert_eq!(fs::read_to_string(f.dir(id).join("requested-thinking")).unwrap().trim(), "low");
+
+    let status = call_embedded(&["status", id]);
+    assert_eq!(status["data"]["observation"]["state"], "finished");
+    let evidence = status["data"]["observation"]["evidence"].as_str().unwrap();
+    assert!(evidence.contains("semantic_block: true"), "{evidence}");
+    assert!(!evidence.contains("ROUTE MISMATCH"), "{evidence}");
+
+    // Embedded Codex launch & resume default to approval_policy="never" and PYTHONDONTWRITEBYTECODE=1.
+    fs::write(
+        stub_body(&f.bin.join("codex")),
+        r#"#!/usr/bin/python3
+import os, pathlib, sys
+args = sys.argv
+pathlib.Path(os.environ['HERDER_STATE_DIR'], 'codex-args').write_text('\n'.join(args))
+pathlib.Path(os.environ['HERDER_STATE_DIR'], 'codex-bytecode').write_text(os.environ.get('PYTHONDONTWRITEBYTECODE', ''))
+pathlib.Path(args[args.index('-o') + 1]).write_text('stub report')
+print('{"type":"thread.started","thread_id":"stub-thread"}')
+print('{"type":"turn.completed"}')
+"#,
+    )
+    .unwrap();
+    let dispatch = call_embedded(&[
+        "dispatch",
+        "--executor",
+        "codex",
+        "--mode",
+        "direct",
+        "--repo",
+        ".",
+        "--brief",
+        brief.to_str().unwrap(),
+    ]);
+    let codex_id = dispatch["data"]["run_id"].as_str().unwrap();
+    let codex_args = fs::read_to_string(f.state.join("codex-args")).unwrap();
+    assert!(codex_args.contains("-c\napproval_policy=\"never\"\n"), "{codex_args}");
+    assert_eq!(fs::read_to_string(f.state.join("codex-bytecode")).unwrap(), "1");
+    call_embedded(&["resume", codex_id, "--brief", brief.to_str().unwrap()]);
+    let resume_args = fs::read_to_string(f.state.join("codex-args")).unwrap();
+    assert!(resume_args.contains("-c\napproval_policy=\"never\"\n"), "{resume_args}");
+    assert_eq!(fs::read_to_string(f.state.join("codex-bytecode")).unwrap(), "1");
+}

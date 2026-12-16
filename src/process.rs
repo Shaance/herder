@@ -132,6 +132,17 @@ impl ScriptSource {
                 .filter(|path| path.join(".herder-passive-status-v1").is_file()),
         }
     }
+
+    pub fn resolve_override(self, script: Script) -> Option<PathBuf> {
+        let dir = self.override_dir()?;
+        let candidate = dir.join(script.relative_path());
+        if script.has_embedded_fallback()
+            && std::fs::symlink_metadata(&candidate).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+        Some(candidate)
+    }
 }
 
 pub fn script(script: Script) -> Command {
@@ -142,6 +153,10 @@ impl Script {
     /// Path of the script under the skills directory.
     pub fn relative_path(self) -> &'static str {
         self.source().0
+    }
+    /// Whether this script originates in Herder and falls back to its embedded copy when omitted from HERDER_SKILLS_DIR.
+    pub fn has_embedded_fallback(self) -> bool {
+        matches!(self, Self::LaunchAgy | Self::StatusAgy)
     }
     /// The relative path, the file name and the embedded text.
     fn source(self) -> (&'static str, &'static str, &'static str) {
@@ -170,10 +185,10 @@ impl Script {
 }
 
 pub fn script_from(script: Script, source: ScriptSource) -> Command {
-    let (path, file, text) = script.source();
-    if let Some(dir) = source.override_dir() {
-        return Command::new(dir.join(path));
+    if let Some(path) = source.resolve_override(script) {
+        return Command::new(path);
     }
+    let (_, file, text) = script.source();
     let mut cmd = Command::new("bash");
     cmd.args(["-c", text, file]);
     cmd

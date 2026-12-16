@@ -38,9 +38,38 @@ case "$MODE" in
 esac
 cp "$DELTA" "$RUN_DIR/delta${SUFFIX}.md"
 
+if [[ -z "${VIBE_SESSION_LOGGING__SAVE_DIR:-}" ]]; then
+	if [[ -s "$RUN_DIR/vibe-session-save-dir" ]]; then
+		export VIBE_SESSION_LOGGING__SAVE_DIR="$(cat "$RUN_DIR/vibe-session-save-dir")"
+	elif [[ ! -e "${VIBE_HOME:-$HOME/.vibe}/logs/session/unified/$SESSION_ID" ]]; then
+		case "${VIBE_SESSION_LOGGING__ENABLED:-}" in
+			0|false|FALSE|no|NO|off|OFF) ;;
+			*) export VIBE_SESSION_LOGGING__SAVE_DIR="${HERDER_STATE_DIR:-$HOME/.local/state/herder}/vibe-sessions" ;;
+		esac
+	fi
+fi
+if [[ -n "${VIBE_SESSION_LOGGING__SAVE_DIR:-}" ]]; then
+	mkdir -p "$VIBE_SESSION_LOGGING__SAVE_DIR"
+	printf '%s\n' "$VIBE_SESSION_LOGGING__SAVE_DIR" >"$RUN_DIR/vibe-session-save-dir"
+fi
+
+# Prevent Python test/verify commands inside the worker from leaving untracked
+# __pycache__/*.pyc files that fail post-run Git scope verification.
+export PYTHONDONTWRITEBYTECODE=1
+
+TRUST_ARGS=(--trust)
+for arg in "$@"; do
+	if [[ "$arg" == "--" ]]; then
+		break
+	elif [[ "$arg" == "--trust" ]]; then
+		TRUST_ARGS=()
+		break
+	fi
+done
+
 # Keep the recorded pid across exec, outside the coordinator's process group.
 nohup perl -MPOSIX -e 'POSIX::setsid() >= 0 or die "setsid: $!"; exec @ARGV or die "exec: $!";' -- \
-	vibe --workdir "$REPO" --resume "$SESSION_ID" \
+	vibe --workdir "$REPO" "${TRUST_ARGS[@]}" --resume "$SESSION_ID" \
 	"${approval[@]}" --output streaming --output-dir "$RUN_DIR/out${SUFFIX}" \
 	--prompt-file "$RUN_DIR/delta${SUFFIX}.md" "$@" \
 	</dev/null >"$RUN_DIR/events${SUFFIX}.jsonl" 2>"$RUN_DIR/stderr${SUFFIX}.log" &
