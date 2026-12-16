@@ -42,41 +42,52 @@ impl DeadlineContext {
         observation: &mut Observation,
         phase: &mut DeadlinePhase,
     ) {
-        if matches!(phase, DeadlinePhase::Normal) && matches!(observation.state(), State::Running | State::Blocked) {
-            let vibe_buffer = if run.launch.target().executor() == Executor::Vibe
+        if matches!(phase, DeadlinePhase::Normal) {
+            if observation.state() == State::Stopped
+                && self.sd.wrap_up
+                && run.launch.target().executor() == Executor::Vibe
                 && run.effective_time_limit().is_some_and(|secs| Duration::from_secs(secs) <= self.sd.soft_after)
+                && self.started.elapsed() >= self.sd.soft_after.saturating_sub(Duration::from_secs(2))
             {
-                VIBE_NATIVE_LIMIT_BUFFER
-            } else {
-                Duration::ZERO
-            };
-            if self.started.elapsed() >= self.sd.soft_after + vibe_buffer {
-                let stop_result = (|| -> Result<Option<Observation>> {
-                    let _lifecycle = crate::claude::lock_lifecycle(store, id)?;
-                    let locked = store.lock(id)?;
-                    *run = locked.load()?;
-                    let current = runs::observe(run, Some(&locked));
-                    if !matches!(current.state(), State::Running | State::Blocked) {
-                        return Ok(Some(current));
-                    }
-                    if !self.json_output {
-                        eprintln!("{id}: soft deadline reached; stopping worker");
-                    }
-                    Ok(Some(runs::stop(run, &locked)?))
-                })();
-                match stop_result {
-                    Ok(Some(obs)) => {
-                        *observation = obs;
-                        if !matches!(observation.state(), State::Finished | State::Failed) {
+                // Vibe exited cleanly on its own native --time-limit during the grace buffer;
+                // enter SoftStopSent so the bounded wrap-up turn still runs below.
+                *phase = DeadlinePhase::SoftStopSent { hard_deadline: Instant::now() + self.sd.grace };
+            } else if matches!(observation.state(), State::Running | State::Blocked) {
+                let vibe_buffer = if run.launch.target().executor() == Executor::Vibe
+                    && run.effective_time_limit().is_some_and(|secs| Duration::from_secs(secs) <= self.sd.soft_after)
+                {
+                    VIBE_NATIVE_LIMIT_BUFFER
+                } else {
+                    Duration::ZERO
+                };
+                if self.started.elapsed() >= self.sd.soft_after + vibe_buffer {
+                    let stop_result = (|| -> Result<Option<Observation>> {
+                        let _lifecycle = crate::claude::lock_lifecycle(store, id)?;
+                        let locked = store.lock(id)?;
+                        *run = locked.load()?;
+                        let current = runs::observe(run, Some(&locked));
+                        if !matches!(current.state(), State::Running | State::Blocked) {
+                            return Ok(Some(current));
+                        }
+                        if !self.json_output {
+                            eprintln!("{id}: soft deadline reached; stopping worker");
+                        }
+                        Ok(Some(runs::stop(run, &locked)?))
+                    })();
+                    match stop_result {
+                        Ok(Some(obs)) => {
+                            *observation = obs;
+                            if !matches!(observation.state(), State::Finished | State::Failed) {
+                                *phase = DeadlinePhase::SoftStopSent { hard_deadline: Instant::now() + self.sd.grace };
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            if !self.json_output {
+                                eprintln!("{id}: soft-deadline stop failed: {error:#}");
+                            }
                             *phase = DeadlinePhase::SoftStopSent { hard_deadline: Instant::now() + self.sd.grace };
                         }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        if !self.json_output {
-                            eprintln!("{id}: soft-deadline stop failed: {error:#}");
-                        }
-                        *phase = DeadlinePhase::SoftStopSent { hard_deadline: Instant::now() + self.sd.grace };
                     }
                 }
             }
