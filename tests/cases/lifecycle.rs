@@ -247,3 +247,286 @@ printf '%s\n' "$2""#,
     assert_eq!(fs::read_to_string(f.state.join("stops")).unwrap(), "abc123\n");
     assert_eq!(fs::read_to_string(f.state.join("stop-profile")).unwrap().trim(), profile.to_str().unwrap());
 }
+
+#[test]
+fn resume_overrides_effort_and_extra_for_codex_while_preserving_attempt1_record() {
+    let f = Fixture::new();
+    let brief = f.root.join("brief.md");
+    let dispatched = f.dispatch("codex", &["--mode", "review", "--effort", "high", "--time-limit", "300"], 0);
+    let id = dispatched["data"]["run_id"].as_str().unwrap();
+    assert_eq!(f.record(id)["requested_effort"], "high");
+    assert_eq!(f.record(id)["time_limit_seconds"], 300);
+    assert_eq!(f.record(id)["extra"], json!(["--sandbox", "read-only"]));
+
+    f.status("exited", "COMPLETED");
+
+    // Review sandbox re-validation rejects unsafe extra overrides before touching state.
+    let bad_sandbox = f.call(
+        &["resume", id, "--brief", brief.to_str().unwrap(), "--override-extra", "--", "--sandbox", "workspace-write"],
+        1,
+    );
+    assert!(bad_sandbox["error"].as_str().unwrap().contains("Codex review requires --sandbox read-only"));
+
+    // Effort conflict with native model_reasoning_effort in --override-extra is rejected.
+    let conflict = f.call(
+        &[
+            "resume",
+            id,
+            "--brief",
+            brief.to_str().unwrap(),
+            "--effort",
+            "low",
+            "--override-extra",
+            "--",
+            "-c",
+            "model_reasoning_effort=medium",
+        ],
+        1,
+    );
+    assert!(conflict["error"].as_str().unwrap().contains("conflicts with native effort"));
+
+    // Valid overrides apply to attempt 2 while attempt 1's recorded fields stay immutable.
+    let resumed = f.call(
+        &[
+            "resume",
+            id,
+            "--brief",
+            brief.to_str().unwrap(),
+            "--effort",
+            "low",
+            "--time-limit",
+            "90",
+            "--override-extra",
+            "--",
+            "-p",
+            "fast-profile",
+        ],
+        0,
+    );
+    assert_eq!(resumed["data"]["run"]["attempt"], 2);
+    let rec = f.record(id);
+    assert_eq!(rec["requested_effort"], "high");
+    assert_eq!(rec["time_limit_seconds"], 300);
+    assert_eq!(rec["extra"], json!(["--sandbox", "read-only"]));
+    assert_eq!(
+        rec["attempt_overrides"]["2"],
+        json!({
+            "effort": "low",
+            "time_limit_seconds": 90,
+            "extra": ["-p", "fast-profile", "--sandbox", "read-only"],
+        })
+    );
+    let resume_args = fs::read_to_string(f.state.join("resume-args")).unwrap();
+    assert!(
+        resume_args.contains("-c\nmodel_reasoning_effort=low\n-p\nfast-profile\n--sandbox\nread-only\n"),
+        "{resume_args}"
+    );
+
+    // Attempt 3 without overrides falls back to attempt 1's defaults rather than leaking attempt 2's overrides.
+    fs::write(f.skills.join("status"), "state=exited pid=43211\nverdict: COMPLETED\n").unwrap();
+    fs::write(f.skills.join("resume-pid"), "43212").unwrap();
+    f.call(&["resume", id, "--brief", brief.to_str().unwrap()], 0);
+    let resume3_args = fs::read_to_string(f.state.join("resume-args")).unwrap();
+    assert!(resume3_args.contains("-c\nmodel_reasoning_effort=high\n--sandbox\nread-only\n"), "{resume3_args}");
+    assert!(!resume3_args.contains("fast-profile"), "{resume3_args}");
+}
+
+#[test]
+fn resume_rejects_unsupported_overrides_on_claude_and_vibe_and_passes_vibe_time_limit() {
+    let f = Fixture::new();
+    let brief = f.root.join("brief.md");
+
+    // Vibe receives --time-limit on initial launch and resume, allows --override-extra, rejects --effort.
+    let vibe_id = f.dispatch("vibe", &["--time-limit", "180"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    let launch_args = fs::read_to_string(f.state.join("launch-args")).unwrap();
+    assert!(launch_args.contains("--time-limit\n180\n"), "{launch_args}");
+    f.status("exited", "COMPLETED");
+
+    let vibe_effort = f.call(&["resume", &vibe_id, "--brief", brief.to_str().unwrap(), "--effort", "high"], 1);
+    assert!(vibe_effort["error"].as_str().unwrap().contains("Vibe --thinking applies to new sessions only"));
+
+    f.call(
+        &[
+            "resume",
+            &vibe_id,
+            "--brief",
+            brief.to_str().unwrap(),
+            "--time-limit",
+            "60",
+            "--override-extra",
+            "--",
+            "--max-turns",
+            "5",
+        ],
+        0,
+    );
+    let vibe_resume = fs::read_to_string(f.state.join("resume-args")).unwrap();
+    assert!(vibe_resume.contains("--time-limit\n60\n--max-turns\n5\n"), "{vibe_resume}");
+
+    // Claude rejects --effort and --override-extra on resume, but accepts --time-limit without passing flags to claude.
+    let claude_id = f.launch("claude");
+    f.agents("idle", "done", "native-session");
+    fs::write(f.state.join("resume-repo"), f.repo.to_str().unwrap()).unwrap();
+
+    let claude_effort = f.call(&["resume", &claude_id, "--brief", brief.to_str().unwrap(), "--effort", "low"], 1);
+    assert!(claude_effort["error"].as_str().unwrap().contains("Claude --resume forks"));
+    let claude_extra =
+        f.call(&["resume", &claude_id, "--brief", brief.to_str().unwrap(), "--override-extra", "--", "--verbose"], 1);
+    assert!(claude_extra["error"].as_str().unwrap().contains("Claude --resume forks"));
+
+    f.call(&["resume", &claude_id, "--brief", brief.to_str().unwrap(), "--time-limit", "45"], 0);
+    assert_eq!(f.record(&claude_id)["attempt_overrides"]["2"]["time_limit_seconds"], 45);
+    let claude_resume_args = fs::read_to_string(f.state.join("resume-args")).unwrap();
+    assert!(!claude_resume_args.contains("--time-limit"), "{claude_resume_args}");
+}
+
+#[test]
+fn resume_request_id_rejects_mismatched_overrides() {
+    let f = Fixture::new();
+    let brief = f.root.join("brief.md");
+    let id = f.launch("codex");
+    f.status("exited", "COMPLETED");
+
+    f.call(
+        &[
+            "resume",
+            &id,
+            "--brief",
+            brief.to_str().unwrap(),
+            "--request-id",
+            "req-ovr",
+            "--effort",
+            "low",
+            "--time-limit",
+            "60",
+        ],
+        0,
+    );
+    assert_eq!(fs::read_to_string(f.state.join("resume-count")).unwrap().lines().count(), 1);
+
+    // Exact replay with identical brief & overrides returns recorded run without relaunching.
+    f.call(
+        &[
+            "resume",
+            &id,
+            "--brief",
+            brief.to_str().unwrap(),
+            "--request-id",
+            "req-ovr",
+            "--effort",
+            "low",
+            "--time-limit",
+            "60",
+        ],
+        0,
+    );
+    assert_eq!(fs::read_to_string(f.state.join("resume-count")).unwrap().lines().count(), 1);
+
+    // Mismatched effort or omitted overrides under the same request-id are rejected.
+    let mismatch = f.call(
+        &[
+            "resume",
+            &id,
+            "--brief",
+            brief.to_str().unwrap(),
+            "--request-id",
+            "req-ovr",
+            "--effort",
+            "high",
+            "--time-limit",
+            "60",
+        ],
+        1,
+    );
+    assert!(mismatch["error"].as_str().unwrap().contains("different resume overrides"), "{mismatch}");
+
+    let omitted = f.call(&["resume", &id, "--brief", brief.to_str().unwrap(), "--request-id", "req-ovr"], 1);
+    assert!(omitted["error"].as_str().unwrap().contains("different resume overrides"), "{omitted}");
+}
+
+#[test]
+fn wait_soft_deadline_stops_worker_and_runs_bounded_wrap_up_attempt() {
+    // Part A: soft-deadline stops running worker, runs bounded wrap-up turn, harvests final2.md -> exit 0.
+    {
+        let f = Fixture::new();
+        let id = f.launch("codex");
+        fs::write(f.skills.join("ps"), format!("codex -o {}\n", f.dir(&id).join("final.md").display())).unwrap();
+        f.script(
+            "codex-implementer",
+            "resume_classic",
+            r#"echo 43211 > "$1/run.pid"
+echo '{"type":"thread.started","thread_id":"native-1"}' > "$1/events$4.jsonl"
+echo 'wrap-up partial findings summary' > "$1/final$4.md"
+printf 'state=exited pid=43211\nverdict: COMPLETED\n' > "$HERDER_SKILLS_DIR/status"
+echo "RUN_DIR=$1 PID=43211 THREAD_ID=native-1""#,
+        );
+        let result = f.call(&["wait", &id, "--soft-deadline", "1", "--wrap-up", "--wrap-up-grace", "10"], 0);
+        assert_eq!(result["data"]["runs"][0]["state"], "finished", "{result}");
+        assert!(result["data"]["runs"][0]["report_path"].as_str().unwrap().ends_with("final2.md"));
+        assert_eq!(f.record(&id)["attempt"], 2);
+        assert!(f.dir(&id).join("wrapup2.md").is_file());
+        assert_eq!(fs::read_to_string(f.dir(&id).join("final2.md")).unwrap(), "wrap-up partial findings summary\n");
+        let grace_recorded = f.record(&id)["attempt_overrides"]["2"]["time_limit_seconds"].as_u64().unwrap();
+        assert!((1..=10).contains(&grace_recorded), "recorded grace {grace_recorded}");
+        assert!(fs::read_to_string(f.state.join("kill-args")).unwrap().contains("-TERM\n--\n-43210\n"));
+    }
+
+    // Part B: wrap-up turn ignores TERM past grace -> Phase 2 hard kill sends -KILL.
+    {
+        let f = Fixture::new();
+        let id = f.launch("codex");
+        f.executable(
+            &f.bin.join("ps"),
+            &format!(
+                r#"case "$1" in
+-Ao)
+  if grep -q '^state=alive pid=43210' "$HERDER_SKILLS_DIR/status"; then
+    echo '43210 1 43210 S Sat Nov 28 16:00:01 2026'
+  elif grep -q '^state=alive pid=43211' "$HERDER_SKILLS_DIR/status"; then
+    echo '43211 1 43211 S Sat Nov 28 16:00:02 2026'
+  fi;;
+-p)
+  if test "$2" = 43210; then
+    printf 'S Sat Nov 28 16:00:01 2026 codex -o %s\n' '{}'
+  else
+    printf 'S Sat Nov 28 16:00:02 2026 codex -o %s\n' '{}'
+  fi;;
+*) exit 90;;
+esac"#,
+                f.dir(&id).join("final.md").display(),
+                f.dir(&id).join("final2.md").display(),
+            ),
+        );
+        f.executable(
+            &f.bin.join("kill"),
+            r#"printf '%s\n' "$@" >> "$HERDER_STATE_DIR/kill-args"
+if test "$3" = -43210; then
+  printf 'state=exited pid=43210\nverdict: DIED\n' > "$HERDER_SKILLS_DIR/status"
+elif test "$1" = -KILL && test "$3" = -43211; then
+  printf 'state=exited pid=43211\nverdict: DIED\n' > "$HERDER_SKILLS_DIR/status"
+fi"#,
+        );
+        let result = f.call(&["wait", &id, "--soft-deadline", "1", "--wrap-up", "--wrap-up-grace", "2"], 1);
+        assert_eq!(result["data"]["runs"][0]["state"], "stopped", "{result}");
+        assert_eq!(f.record(&id)["attempt"], 2);
+        let kills = fs::read_to_string(f.state.join("kill-args")).unwrap();
+        assert!(kills.contains("-TERM\n--\n-43210\n"), "{kills}");
+        assert!(kills.contains("-KILL\n--\n-43211\n"), "{kills}");
+    }
+
+    // Part C: soft-deadline without --wrap-up stops attempt 1 and does not resume.
+    {
+        let f = Fixture::new();
+        let id = f.launch("codex");
+        fs::write(f.skills.join("ps"), format!("codex -o {}\n", f.dir(&id).join("final.md").display())).unwrap();
+        let result = f.call(&["wait", &id, "--soft-deadline", "1"], 1);
+        assert_eq!(result["data"]["runs"][0]["state"], "stopped", "{result}");
+        assert_eq!(f.record(&id)["attempt"], 1);
+        assert!(!f.dir(&id).join("wrapup2.md").exists());
+
+        // Validation: --soft-deadline must be strictly less than --timeout; --wrap-up requires --soft-deadline.
+        let bad = f.call(&["wait", &id, "--soft-deadline", "5", "--timeout", "5"], 2);
+        assert_eq!(bad["data"]["message"], "--soft-deadline must be less than --timeout");
+        f.call(&["wait", &id, "--wrap-up"], 2);
+    }
+}

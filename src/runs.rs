@@ -312,14 +312,83 @@ pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
         std::thread::sleep(poll_by.saturating_duration_since(Instant::now()).min(poll));
     }
 }
-pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &LockedRun) -> Result<Observation> {
-    ensure!(run.launch.target().executor() != Executor::Agy, "agy does not support resume; dispatch a new run");
+#[derive(Clone, Debug, Default)]
+pub struct ResumeOverrides {
+    pub time_limit: Option<u64>,
+    pub effort: Option<String>,
+    pub override_extra: bool,
+    pub extra: Vec<String>,
+}
+
+fn validate_resume_overrides(run: &Run, executor: Executor, overrides: ResumeOverrides) -> Result<AttemptOverrides> {
+    match executor {
+        Executor::Claude => {
+            ensure!(
+                overrides.effort.is_none() && !overrides.override_extra,
+                "Claude --resume forks the session when launch flags are passed; start a fresh dispatch or handoff to change effort/extra"
+            );
+            Ok(AttemptOverrides { effort: None, time_limit_seconds: overrides.time_limit, extra: None })
+        }
+        Executor::Vibe => {
+            ensure!(
+                overrides.effort.is_none(),
+                "Vibe --thinking applies to new sessions only; start a fresh dispatch to change thinking level"
+            );
+            Ok(AttemptOverrides {
+                effort: None,
+                time_limit_seconds: overrides.time_limit,
+                extra: overrides.override_extra.then_some(overrides.extra),
+            })
+        }
+        Executor::Codex => {
+            let extra = if overrides.override_extra {
+                let mut extra = overrides.extra;
+                if run.mode == Some(DispatchMode::Review) {
+                    crate::dispatch::validate_codex_review_extra(&mut extra).map_err(anyhow::Error::msg)?;
+                }
+                let has_native_effort =
+                    crate::dispatch::codex_config_assignments(&extra).any(|(key, _)| key == "model_reasoning_effort");
+                if has_native_effort {
+                    ensure!(overrides.effort.is_none(), "--effort conflicts with native effort arguments after --");
+                    ensure!(
+                        run.requested_effort.is_none(),
+                        "--override-extra conflicts with recorded effort; pass --effort instead"
+                    );
+                }
+                Some(extra)
+            } else {
+                if overrides.effort.is_some()
+                    && crate::dispatch::codex_config_assignments(&run.extra)
+                        .any(|(key, _)| key == "model_reasoning_effort")
+                {
+                    bail!(
+                        "--effort conflicts with native effort arguments in recorded extra; pass --override-extra to replace them"
+                    );
+                }
+                None
+            };
+            Ok(AttemptOverrides { effort: overrides.effort, time_limit_seconds: overrides.time_limit, extra })
+        }
+        Executor::Agy => bail!("agy does not support resume; dispatch a new run"),
+    }
+}
+
+pub fn resume(
+    run: &mut Run,
+    delta: &Path,
+    request_id: Option<&str>,
+    overrides: ResumeOverrides,
+    store: &LockedRun,
+) -> Result<Observation> {
+    let executor = run.launch.target().executor();
+    ensure!(executor != Executor::Agy, "agy does not support resume; dispatch a new run");
     if let Some(id) = request_id {
         ensure!(
             !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control),
             "request id must be 1-200 bytes without control characters"
         );
     }
+    let resolved_overrides = validate_resume_overrides(run, executor, overrides)?;
     let replay_attempt = request_id.and_then(|id| run.request_attempts.get(id).copied());
     ensure!(
         replay_attempt.is_some() || run.accept_with.is_none(),
@@ -332,6 +401,11 @@ pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &Loc
         ensure!(
             std::fs::read(&input).ok().as_deref() == Some(contents.as_slice()),
             "request id {request_id:?} already owns attempt {attempt} with different brief bytes"
+        );
+        let recorded_overrides = run.attempt_overrides.get(&attempt).cloned().unwrap_or_default();
+        ensure!(
+            recorded_overrides == resolved_overrides,
+            "request id {request_id:?} already owns attempt {attempt} with different resume overrides"
         );
         return Ok(observe(run, Some(store)));
     }
@@ -395,10 +469,20 @@ pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &Loc
             std::fs::read(&delta).ok().as_deref() == Some(contents.as_slice()),
             "input for attempt {attempt} is reserved by a request id with different content"
         );
+        let recorded_overrides = run.attempt_overrides.get(&attempt).cloned().unwrap_or_default();
+        ensure!(
+            recorded_overrides == resolved_overrides,
+            "attempt {attempt} is reserved by a request id with different resume overrides"
+        );
     }
     crate::store::atomic(&delta, &contents)?;
     if let Some(id) = request_id {
         run.request_attempts.insert(id.to_owned(), attempt);
+    }
+    if resolved_overrides.is_empty() {
+        run.attempt_overrides.remove(&attempt);
+    } else {
+        run.attempt_overrides.insert(attempt, resolved_overrides);
     }
     run.launch = Launch::PendingResume { previous: native.clone(), attempt, error: None };
     run.resume_worker_dir = match &native {

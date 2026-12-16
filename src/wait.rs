@@ -1,4 +1,4 @@
-use crate::domain::{ClaudeNative, Intent, Launch, Native, Observation, Run, State, Target, UnknownCause};
+use crate::domain::{ClaudeNative, Executor, Intent, Launch, Native, Observation, Run, State, Target, UnknownCause};
 use crate::output::{Output, WaitEntry};
 use crate::process::ScriptSource;
 use crate::runs;
@@ -6,6 +6,172 @@ use crate::store::{self, RunId, ScopedNotFound, Store};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+const WRAP_UP_BRIEF: &str = "Time budget reached. Stop all exploration and edits immediately.\n\
+Produce your final report now summarizing: (1) completed work and verified evidence,\n\
+(2) current partial findings or file paths inspected, and (3) exact remaining work or blockers.\n";
+
+const VIBE_NATIVE_LIMIT_BUFFER: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+pub(crate) struct SoftDeadline {
+    pub soft_after: Duration,
+    pub wrap_up: bool,
+    pub grace: Duration,
+}
+
+enum DeadlinePhase {
+    Normal,
+    SoftStopSent { hard_deadline: Instant },
+    WrapUpRunning { hard_deadline: Instant },
+    HardKilled,
+}
+
+struct DeadlineContext {
+    sd: SoftDeadline,
+    started: Instant,
+    json_output: bool,
+}
+
+impl DeadlineContext {
+    fn advance(
+        &self,
+        store: &Store,
+        id: &RunId,
+        run: &mut Run,
+        observation: &mut Observation,
+        phase: &mut DeadlinePhase,
+    ) {
+        if matches!(phase, DeadlinePhase::Normal) && matches!(observation.state(), State::Running | State::Blocked) {
+            let vibe_buffer = if run.launch.target().executor() == Executor::Vibe
+                && run.effective_time_limit().is_some_and(|secs| Duration::from_secs(secs) <= self.sd.soft_after)
+            {
+                VIBE_NATIVE_LIMIT_BUFFER
+            } else {
+                Duration::ZERO
+            };
+            if self.started.elapsed() >= self.sd.soft_after + vibe_buffer {
+                let stop_result = (|| -> Result<Option<Observation>> {
+                    let _lifecycle = crate::claude::lock_lifecycle(store, id)?;
+                    let locked = store.lock(id)?;
+                    *run = locked.load()?;
+                    let current = runs::observe(run, Some(&locked));
+                    if !matches!(current.state(), State::Running | State::Blocked) {
+                        return Ok(Some(current));
+                    }
+                    if !self.json_output {
+                        eprintln!("{id}: soft deadline reached; stopping worker");
+                    }
+                    Ok(Some(runs::stop(run, &locked)?))
+                })();
+                match stop_result {
+                    Ok(Some(obs)) => {
+                        *observation = obs;
+                        if !matches!(observation.state(), State::Finished | State::Failed) {
+                            *phase = DeadlinePhase::SoftStopSent { hard_deadline: Instant::now() + self.sd.grace };
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if !self.json_output {
+                            eprintln!("{id}: soft-deadline stop failed: {error:#}");
+                        }
+                        *phase = DeadlinePhase::SoftStopSent { hard_deadline: Instant::now() + self.sd.grace };
+                    }
+                }
+            }
+        }
+
+        if let DeadlinePhase::SoftStopSent { hard_deadline } = *phase {
+            if observation.state() == State::Stopped
+                && self.sd.wrap_up
+                && run.launch.target().executor() != Executor::Agy
+                && run.accept_with.is_none()
+                && Instant::now() < hard_deadline
+            {
+                let wrap_result = (|| -> Result<Option<Observation>> {
+                    let _lifecycle = crate::claude::lock_lifecycle(store, id)?;
+                    let locked = store.lock(id)?;
+                    *run = locked.load()?;
+                    let current = runs::observe(run, Some(&locked));
+                    if current.state() != State::Stopped {
+                        return Ok(Some(current));
+                    }
+                    let next_attempt = run.attempt.checked_add(1).unwrap_or(run.attempt);
+                    let wrapup_path = locked.dir.join(format!("wrapup{next_attempt}.md"));
+                    store::atomic(&wrapup_path, WRAP_UP_BRIEF.as_bytes())?;
+                    let remaining_grace = hard_deadline.saturating_duration_since(Instant::now()).as_secs().max(1);
+                    if !self.json_output {
+                        eprintln!("{id}: starting bounded wrap-up attempt {next_attempt} ({remaining_grace}s grace)");
+                    }
+                    let overrides = runs::ResumeOverrides { time_limit: Some(remaining_grace), ..Default::default() };
+                    Ok(Some(runs::resume(run, &wrapup_path, None, overrides, &locked)?))
+                })();
+                match wrap_result {
+                    Ok(Some(obs)) => {
+                        *observation = obs;
+                        *phase = DeadlinePhase::WrapUpRunning { hard_deadline };
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if !self.json_output {
+                            eprintln!("{id}: wrap-up resume failed: {error:#}");
+                        }
+                        *phase = DeadlinePhase::HardKilled;
+                    }
+                }
+            } else if matches!(observation.state(), State::Starting | State::Running | State::Blocked)
+                && Instant::now() >= hard_deadline
+            {
+                self.hard_kill(store, id, run, observation);
+                *phase = DeadlinePhase::HardKilled;
+            }
+        }
+
+        if let DeadlinePhase::WrapUpRunning { hard_deadline } = *phase
+            && matches!(observation.state(), State::Starting | State::Running | State::Blocked)
+            && Instant::now() >= hard_deadline
+        {
+            self.hard_kill(store, id, run, observation);
+            *phase = DeadlinePhase::HardKilled;
+        }
+    }
+
+    fn hard_kill(&self, store: &Store, id: &RunId, run: &mut Run, observation: &mut Observation) {
+        let result = (|| -> Result<Observation> {
+            let _lifecycle = crate::claude::lock_lifecycle(store, id)?;
+            let locked = store.lock(id)?;
+            *run = locked.load()?;
+            let current = runs::observe(run, Some(&locked));
+            if !matches!(current.state(), State::Starting | State::Running | State::Blocked) {
+                return Ok(current);
+            }
+            if !self.json_output {
+                eprintln!("{id}: wrap-up grace expired; forcing hard stop");
+            }
+            let _ = runs::stop(run, &locked);
+            let _ = crate::scripts::hard_kill_stopped(run);
+            let settle_deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                let obs = runs::observe(run, Some(&locked));
+                if matches!(obs.state(), State::Stopped | State::Finished | State::Failed)
+                    || Instant::now() >= settle_deadline
+                {
+                    return Ok(obs);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        })();
+        match result {
+            Ok(obs) => *observation = obs,
+            Err(error) => {
+                if !self.json_output {
+                    eprintln!("{id}: hard stop failed: {error:#}");
+                }
+            }
+        }
+    }
+}
 
 enum WaitRegistration {
     Script { _resume: crate::program_resume::Resume },
@@ -51,19 +217,58 @@ fn update_claude_registration(
     }
 }
 
+fn next_sleep(
+    base_interval: Duration,
+    remaining: Duration,
+    soft_deadline: Option<SoftDeadline>,
+    phases: &[DeadlinePhase],
+    started: Instant,
+) -> Duration {
+    let mut sleep = base_interval.min(remaining);
+    if let Some(sd) = soft_deadline {
+        let now = Instant::now();
+        for phase in phases {
+            match *phase {
+                DeadlinePhase::Normal => {
+                    let until_soft = sd.soft_after.saturating_sub(started.elapsed());
+                    if !until_soft.is_zero() {
+                        sleep = sleep.min(until_soft);
+                    } else {
+                        sleep = sleep.min(Duration::from_millis(200));
+                    }
+                }
+                DeadlinePhase::SoftStopSent { hard_deadline } => {
+                    let until_hard = hard_deadline.saturating_duration_since(now);
+                    sleep = sleep.min(Duration::from_millis(200)).min(until_hard.max(Duration::from_millis(20)));
+                }
+                DeadlinePhase::WrapUpRunning { hard_deadline } => {
+                    let until_hard = hard_deadline.saturating_duration_since(now);
+                    sleep = sleep.min(Duration::from_millis(250)).min(until_hard.max(Duration::from_millis(20)));
+                }
+                DeadlinePhase::HardKilled => {}
+            }
+        }
+    }
+    sleep.min(remaining)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wait(
     store: &Store,
     ids: &[RunId],
     repo: Option<&Path>,
     all: bool,
     timeout: u64,
+    soft_deadline: Option<SoftDeadline>,
     json_output: bool,
     source: ScriptSource,
 ) -> Result<(Output, i32)> {
+    // Skip OSC 7577 auto-replay whenever soft_deadline is set so reconnects cannot reset timers.
     let replay = if let [id] = ids
         && repo.is_none()
         && !all
         && !json_output
+        && soft_deadline.is_none()
         && timeout == crate::DEFAULT_WAIT_TIMEOUT
         && let Some(terminal) = crate::program_resume::Terminal::open()
     {
@@ -103,15 +308,20 @@ pub(crate) fn wait(
     let interval = if repo.is_some() { Duration::from_secs(5).min(timeout / 3) } else { Duration::from_secs(5) };
     let mut previous = vec![None; ids.len()];
     let mut reported = vec![None; ids.len()];
+    let mut phases: Vec<DeadlinePhase> = (0..ids.len()).map(|_| DeadlinePhase::Normal).collect();
+    let deadline_ctx = soft_deadline.map(|sd| DeadlineContext { sd, started, json_output });
     loop {
         let mut data = Vec::with_capacity(ids.len());
         let (mut settled, mut finished, mut unknown) = (0, 0, false);
         for (index, id) in ids.iter().enumerate() {
             // The guard is dropped at the end of this iteration, before sleeping.
             let (locked, mut run) = observed_store.read_for_observation(id, repo, None)?.ok_or(ScopedNotFound)?;
-            let observation = runs::observe_until(&mut run, locked.as_ref(), deadline, source);
+            let mut observation = runs::observe_until(&mut run, locked.as_ref(), deadline, source);
             let refreshed = locked.is_some();
             drop(locked);
+            if let Some(ctx) = &deadline_ctx {
+                ctx.advance(observed_store, id, &mut run, &mut observation, &mut phases[index]);
+            }
             let dir = observed_store.dir(id);
             if matches!(registration, Some(WaitRegistration::AwaitingClaude(_) | WaitRegistration::Claude { .. })) {
                 update_claude_registration(&mut registration, &run, &observation, refreshed, &dir);
@@ -149,7 +359,8 @@ pub(crate) fn wait(
         // A status query can time out under load; only an unknown that outlasts the wait is reported.
         let remaining = timeout.saturating_sub(started.elapsed());
         if !met && !remaining.is_zero() {
-            std::thread::sleep(interval.min(remaining));
+            let sleep = next_sleep(interval, remaining, soft_deadline, &phases, started);
+            std::thread::sleep(sleep);
             if deadline.is_none_or(|end| Instant::now() < end) {
                 continue;
             }

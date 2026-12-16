@@ -356,6 +356,22 @@ pub enum StagedState {
     IndexEntries(Vec<String>),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_limit_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Vec<String>>,
+}
+
+impl AttemptOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.effort.is_none() && self.time_limit_seconds.is_none() && self.extra.is_none()
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Run {
     pub id: String,
@@ -366,6 +382,10 @@ pub struct Run {
     pub requested_effort: Option<String>,
     #[serde(default)]
     pub extra: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_limit_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub attempt_overrides: std::collections::BTreeMap<NonZeroU32, AttemptOverrides>,
     pub repo: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_repo: Option<PathBuf>,
@@ -398,6 +418,21 @@ pub struct Run {
 impl Run {
     pub fn matches_repo(&self, scope: &Path) -> bool {
         self.repo == scope || self.source_repo.as_deref() == Some(scope)
+    }
+    pub fn effective_effort(&self) -> Option<&str> {
+        self.attempt_overrides
+            .get(&self.launch_attempt())
+            .and_then(|o| o.effort.as_deref())
+            .or(self.requested_effort.as_deref())
+    }
+    pub fn effective_extra(&self) -> &[String] {
+        self.attempt_overrides.get(&self.launch_attempt()).and_then(|o| o.extra.as_deref()).unwrap_or(&self.extra)
+    }
+    pub fn effective_time_limit(&self) -> Option<u64> {
+        self.attempt_overrides
+            .get(&self.launch_attempt())
+            .and_then(|o| o.time_limit_seconds)
+            .or(self.time_limit_seconds)
     }
     pub fn ordinary_verdict(&self, attempt: NonZeroU32) -> Option<Verdict> {
         self.verifications.iter().rfind(|v| v.attempt == attempt).map(|v| v.verdict)

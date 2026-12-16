@@ -1,6 +1,7 @@
 mod args;
 
 use self::args::{DispatchPlan, ResolvedArm};
+pub(crate) use self::args::{codex_config_assignments, validate_codex_review_extra};
 use crate::{
     DispatchArgs,
     dispatch_request::DispatchRequest,
@@ -75,6 +76,7 @@ pub(crate) fn dispatch(
         expected_head,
         expected_branch,
         worktree,
+        time_limit,
         ..
     } = args;
     let repo = store::repo(&repo)?;
@@ -161,6 +163,8 @@ pub(crate) fn dispatch(
             model: arm.model.clone(),
             requested_effort: arm.effort.clone(),
             extra: arm.extra.clone(),
+            time_limit_seconds: time_limit,
+            attempt_overrides: Default::default(),
             repo: run_repo,
             source_repo,
             worktree_managed,
@@ -242,6 +246,7 @@ pub(crate) fn dispatch(
                     expected_head: expected_head.as_deref(),
                     expected_branch: expected_branch.as_deref(),
                     worktree: worktree.as_deref(),
+                    time_limit,
                     brief: &bytes,
                 };
                 let request = DispatchRequest::new(store, &repo, key, &payload)?;
@@ -372,6 +377,8 @@ struct DispatchPayload<'a> {
     expected_branch: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worktree: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_limit: Option<u64>,
     brief: &'a [u8],
 }
 

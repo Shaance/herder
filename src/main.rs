@@ -119,12 +119,21 @@ enum Action {
         /// Wait for all runs instead of any run
         #[arg(long)]
         all: bool,
-        /// Maximum wait in seconds
-        #[arg(long, default_value_t = DEFAULT_WAIT_TIMEOUT)]
-        timeout: u64,
+        /// Maximum wait in seconds (default: 3600, or soft-deadline + wrap-up-grace + 15 when --soft-deadline is set)
+        #[arg(long)]
+        timeout: Option<u64>,
         /// Only observe runs recorded for this directory
         #[arg(long)]
         repo: Option<PathBuf>,
+        /// Soft deadline in seconds before signaling the worker to stop and (with --wrap-up) running a bounded wrap-up resume turn
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        soft_deadline: Option<u64>,
+        /// Automatically run a bounded wrap-up resume turn after soft-deadline stop to harvest partial findings into finalN.md
+        #[arg(long, requires = "soft_deadline")]
+        wrap_up: bool,
+        /// Grace seconds allowed for graceful stop and the wrap-up resume turn (default: 120)
+        #[arg(long, default_value_t = 120, requires = "soft_deadline", value_parser = clap::value_parser!(u64).range(1..))]
+        wrap_up_grace: u64,
     },
     #[command(
         about = "Query a run's current executor status",
@@ -172,6 +181,18 @@ enum Action {
         /// Optional request identity making replays with identical brief bytes return the recorded run
         #[arg(long)]
         request_id: Option<String>,
+        /// Override per-attempt wall-clock limit in seconds (Vibe passes --time-limit; Wait enforces soft deadline)
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        time_limit: Option<u64>,
+        /// Override reasoning effort for this resumed attempt (Codex only; Claude forks on resume flags; Vibe thinking is new-sessions-only)
+        #[arg(long, value_name = "LEVEL", value_parser = ["low", "medium", "high", "xhigh", "max", "ultra"])]
+        effort: Option<String>,
+        /// Replace the recorded executor extra arguments for this resumed attempt using the trailing -- EXTRA arguments
+        #[arg(long)]
+        override_extra: bool,
+        /// Replacement executor arguments (requires --override-extra)
+        #[arg(last = true, requires = "override_extra")]
+        extra: Vec<String>,
     },
     #[command(
         about = "Record scope and command verification",
@@ -270,6 +291,9 @@ struct DispatchArgs {
     /// Defaults to `from-head` (pins current HEAD of --repo); optionally pass a commit or branch ref.
     #[arg(long, num_args = 0..=1, default_missing_value = "from-head", value_name = "REF")]
     worktree: Option<String>,
+    /// Per-attempt soft wall-clock limit in seconds (native --time-limit on Vibe; enforced by `herder wait` for all executors)
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    time_limit: Option<u64>,
     /// Arguments passed to the executor after -- (repeatable)
     #[arg(last = true)]
     extra: Vec<String>,

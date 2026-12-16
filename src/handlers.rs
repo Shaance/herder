@@ -4,14 +4,55 @@ use crate::{Action, domain::*, output::*, runs, writer_slot::Slot};
 use anyhow::Result;
 use std::{collections::BTreeMap, path::Path};
 
+fn resolve_wait_deadlines(
+    timeout: Option<u64>,
+    soft_deadline: Option<u64>,
+    wrap_up: bool,
+    wrap_up_grace: u64,
+) -> Result<(u64, Option<crate::wait::SoftDeadline>), String> {
+    if let Some(soft) = soft_deadline {
+        let effective_timeout = match timeout {
+            Some(t) if t <= soft => {
+                return Err("--soft-deadline must be less than --timeout".into());
+            }
+            Some(t) => t,
+            None => soft.saturating_add(wrap_up_grace).saturating_add(15),
+        };
+        Ok((
+            effective_timeout,
+            Some(crate::wait::SoftDeadline {
+                soft_after: std::time::Duration::from_secs(soft),
+                wrap_up,
+                grace: std::time::Duration::from_secs(wrap_up_grace),
+            }),
+        ))
+    } else {
+        Ok((timeout.unwrap_or(crate::DEFAULT_WAIT_TIMEOUT), None))
+    }
+}
+
 pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
-    if let Action::Wait { run_dir: Some(dir), all, timeout, .. } = &action {
+    if let Action::Wait { run_dir: Some(dir), all, timeout, soft_deadline, wrap_up, wrap_up_grace, .. } = &action {
+        let (effective_timeout, soft) = match resolve_wait_deadlines(*timeout, *soft_deadline, *wrap_up, *wrap_up_grace)
+        {
+            Ok(resolved) => resolved,
+            Err(message) => return Ok((Output::Rejection(message), 2)),
+        };
         let (store, id) = Store::from_run_dir(dir)?;
         let run = store.load(&id)?;
         if !matches!(run.launch, Launch::Failed { .. }) && !matches!(run.launch.target(), Target::Claude { .. }) {
             crate::scripts::require_status_tools(ScriptSource::Embedded)?;
         }
-        return crate::wait::wait(&store, &[id], None, *all, *timeout, json_output, ScriptSource::Embedded);
+        return crate::wait::wait(
+            &store,
+            &[id],
+            None,
+            *all,
+            effective_timeout,
+            soft,
+            json_output,
+            ScriptSource::Embedded,
+        );
     }
     let store = Store::new()?;
     let scope = match &action {
@@ -63,12 +104,26 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
             );
         }
         Action::Handoff(args) => return crate::dispatch::dispatch(args, &store, true, vec![], None, vec![], false),
-        Action::Wait { runs, all, timeout, .. } => {
-            if repo.is_some() && timeout == 0 {
+        Action::Wait { runs, all, timeout, soft_deadline, wrap_up, wrap_up_grace, .. } => {
+            let (effective_timeout, soft) = match resolve_wait_deadlines(timeout, soft_deadline, wrap_up, wrap_up_grace)
+            {
+                Ok(resolved) => resolved,
+                Err(message) => return Ok((Output::Rejection(message), 2)),
+            };
+            if repo.is_some() && effective_timeout == 0 {
                 return Ok((Output::Rejection("wait --repo requires a nonzero --timeout".into()), 2));
             }
             let ids = runs.iter().map(|id| store.observation_id(id, repo.is_some())).collect::<Result<Vec<_>>>()?;
-            return crate::wait::wait(&store, &ids, repo, all, timeout, json_output, ScriptSource::Configured);
+            return crate::wait::wait(
+                &store,
+                &ids,
+                repo,
+                all,
+                effective_timeout,
+                soft,
+                json_output,
+                ScriptSource::Configured,
+            );
         }
         Action::Ls { goal, .. } => {
             let mut summary = BTreeMap::<&str, BTreeMap<&str, usize>>::new();
@@ -165,12 +220,13 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
             let observation = runs::stop(&mut run, &locked)?;
             (run, observation, RunDetail::Stop, 0)
         }
-        Action::Resume { run, brief, request_id } => {
+        Action::Resume { run, brief, request_id, time_limit, effort, override_extra, extra } => {
             let id = store.resolve(&run)?;
             let _lifecycle = crate::claude::lock_lifecycle(&store, &id)?;
             let locked = store.lock(&id)?;
             let mut run = locked.load()?;
-            let observation = runs::resume(&mut run, &brief, request_id.as_deref(), &locked)?;
+            let overrides = runs::ResumeOverrides { time_limit, effort, override_extra, extra };
+            let observation = runs::resume(&mut run, &brief, request_id.as_deref(), overrides, &locked)?;
             (run, observation, RunDetail::Resume, 0)
         }
         Action::Verify { run, paths, checks, baseline, accept_with, ignore_globs, no_default_ignores, .. } => {

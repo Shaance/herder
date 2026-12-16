@@ -284,6 +284,7 @@ mod tests {
             expected_head: None,
             expected_branch: None,
             worktree: None,
+            time_limit: None,
             extra: vec![],
         }
     }

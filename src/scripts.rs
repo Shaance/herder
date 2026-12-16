@@ -118,7 +118,8 @@ impl ScriptExecutor {
         if let Some(model) = &run.model {
             cmd.arg("--model").arg(model);
         }
-        match (run.launch.target(), &run.requested_effort, previous.is_none()) {
+        let effective_extra = run.effective_extra();
+        match (run.launch.target(), run.effective_effort(), previous.is_none()) {
             (Target::Codex, Some(effort), _) => {
                 cmd.arg("-c").arg(format!("model_reasoning_effort={effort}"));
             }
@@ -127,7 +128,13 @@ impl ScriptExecutor {
             }
             _ => {}
         }
-        cmd.args(&run.extra);
+        if matches!(run.launch.target(), Target::Vibe)
+            && let Some(secs) = run.effective_time_limit()
+            && !effective_extra.iter().any(|arg| arg == "--time-limit" || arg.starts_with("--time-limit="))
+        {
+            cmd.arg("--time-limit").arg(secs.to_string());
+        }
+        cmd.args(effective_extra);
         let (code, text) = output(&mut cmd)?;
         crate::store::atomic(&dir.join(format!("launch{suffix}.log")), text.as_bytes())?;
         if code == Some(3) {
@@ -518,6 +525,22 @@ pub fn kill_stop_descendants(run: &Run) -> Result<()> {
         let rows = snapshot(Some(Instant::now() + STOP_BOOKKEEPING_TIMEOUT))?;
         let survivors: Vec<_> = living(&rows, descendants).map(|row| row.identity.pid).collect();
         signal("-KILL", &survivors, Some(Instant::now() + STOP_BOOKKEEPING_TIMEOUT))?;
+    }
+    Ok(())
+}
+
+pub fn hard_kill_stopped(run: &Run) -> Result<()> {
+    if let Launch::Launched { intent: Intent::StopSent { worker, descendants }, .. } = &run.launch {
+        let rows = snapshot(Some(Instant::now() + STOP_BOOKKEEPING_TIMEOUT))?;
+        let mut targets = Vec::new();
+        if let Some(worker_id) = worker
+            && let Some(row) = living(&rows, std::slice::from_ref(worker_id)).next()
+            && row.pgid == worker_id.pid
+        {
+            targets.push(-worker_id.pid);
+        }
+        targets.extend(living(&rows, descendants).map(|row| row.identity.pid));
+        signal("-KILL", &targets, Some(Instant::now() + STOP_BOOKKEEPING_TIMEOUT))?;
     }
     Ok(())
 }
