@@ -1,14 +1,14 @@
 use crate::{
     domain::{Check, ProtectedVerification, Run, State, Verdict},
     process, progress, runs,
-    store::{LockedRun, ScopedNotFound, Store, timestamp},
+    store::{self, LockedRun, ScopedNotFound, Store, timestamp},
     verify,
     writer_slot::Slot,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
-    fmt, fs, io,
+    fmt,
     num::NonZeroU32,
     path::{Component, Path, PathBuf},
     process::Command,
@@ -23,11 +23,6 @@ pub fn host_check(repo: &Path, path: &Path) -> Result<PathBuf> {
         "the host check must be executable and outside the checkout"
     );
     Ok(path)
-}
-
-pub fn require_external_state(repo: &Path, state_dir: &Path) -> Result<()> {
-    ensure!(!resolve_path(state_dir)?.starts_with(repo), "the Herder state directory must be outside the checkout");
-    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -122,28 +117,13 @@ pub fn require_clean(repo: &Path, paths: &[String]) -> Result<()> {
     for prefix in paths {
         let path = Path::new(prefix);
         ensure!(relative_prefix(prefix), "protected dispatch requires non-escaping relative --path values");
-        ensure!(resolve_path(&repo.join(path))?.starts_with(repo), "an authorized path resolves outside the checkout");
+        ensure!(
+            store::resolve_path(&repo.join(path))?.starts_with(repo),
+            "an authorized path resolves outside the checkout"
+        );
     }
     ensure!(verify::dirty_paths(repo, None)?.is_empty(), "protected dispatch requires a clean Git checkout");
     Ok(())
-}
-
-// Resolve links in existing parents even when the final path does not exist yet.
-fn resolve_path(path: &Path) -> Result<PathBuf> {
-    let mut resolved = PathBuf::new();
-    for component in path.components() {
-        if component == Component::ParentDir {
-            resolved.pop();
-            continue;
-        }
-        resolved.push(component);
-        match fs::symlink_metadata(&resolved) {
-            Ok(_) => resolved = resolved.canonicalize()?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("resolve protected path"),
-        }
-    }
-    Ok(resolved)
 }
 
 #[derive(Serialize)]

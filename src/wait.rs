@@ -277,7 +277,7 @@ pub(crate) fn wait(
         && !all
         && !json_output
         && soft_deadline.is_none()
-        && timeout == crate::DEFAULT_WAIT_TIMEOUT
+        && timeout == crate::cli::DEFAULT_WAIT_TIMEOUT
         && let Some(terminal) = crate::program_resume::Terminal::open()
     {
         let dir = store.dir(id);

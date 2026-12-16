@@ -54,7 +54,7 @@ pub fn resolve_pin(source_repo: &Path, spec: &str) -> Result<String> {
 
 /// Create a detached worktree at `<state_root>/worktrees/<run_id>` pinned to `commit`.
 pub fn create(source_repo: &Path, state_root: &Path, run_id: &RunId, commit: &str) -> Result<PendingWorktree> {
-    crate::guard::require_external_state(source_repo, state_root)?;
+    crate::store::require_external_state(source_repo, state_root)?;
     let worktrees_dir = state_root.join("worktrees");
     fs::create_dir_all(&worktrees_dir).with_context(|| format!("create {}", worktrees_dir.display()))?;
     let path = worktrees_dir.join(run_id.to_string());

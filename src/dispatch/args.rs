@@ -1,5 +1,5 @@
 use crate::{
-    DispatchArgs,
+    cli::DispatchArgs,
     domain::{ArmSpec, DispatchMode, Executor, validate_codex_review_extra},
 };
 use std::path::PathBuf;

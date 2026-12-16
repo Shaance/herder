@@ -354,6 +354,29 @@ pub fn nonempty_report_metadata(path: &Path) -> Option<fs::Metadata> {
     fs::metadata(path).ok().filter(|file| file.is_file() && file.len() > 0)
 }
 
+/// Resolve symlinks in existing parents even when the final path does not exist yet.
+pub fn resolve_path(path: &Path) -> Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        if component == std::path::Component::ParentDir {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(component);
+        match fs::symlink_metadata(&resolved) {
+            Ok(_) => resolved = resolved.canonicalize()?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("resolve protected path"),
+        }
+    }
+    Ok(resolved)
+}
+
+pub fn require_external_state(repo: &Path, state_dir: &Path) -> Result<()> {
+    ensure!(!resolve_path(state_dir)?.starts_with(repo), "the Herder state directory must be outside the checkout");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
