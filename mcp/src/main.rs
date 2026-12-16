@@ -12,11 +12,11 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Debug, Parser)]
 #[command(version, about = "Local stdio MCP companion for Herder reviews and guarded implementation")]
-struct Companion {
+struct CliArgs {
     /// Path to the Herder executable.
     #[arg(long)]
     herder: PathBuf,
@@ -54,7 +54,7 @@ struct Companion {
 }
 
 struct McpServer {
-    companion: Companion,
+    companion: Arc<herder::Companion>,
     router: ToolRouter<Self>,
 }
 
@@ -283,10 +283,9 @@ fn tool_result(result: Result<Value>) -> CallToolResult {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut companion = Companion::parse();
-    companion.validate()?;
+    let companion = Arc::new(herder::Companion::from_cli(CliArgs::parse())?);
     let mut router = McpServer::tool_router();
-    if companion.write_check.is_none() {
+    if !companion.has_write_policy() {
         router.remove_route("implement");
         router.remove_route("verify");
     }

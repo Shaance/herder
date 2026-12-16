@@ -2,47 +2,17 @@ use super::{
     CLI_PROTOCOL_ERROR, Companion, Executor, WorkerState,
     checkout::{CheckoutMismatch, matches_checkout_root},
     dispatch::brief_value,
+    policy::relative_path,
 };
 use crate::ImplementArgs;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    ffi::OsStr,
-    num::NonZeroU32,
-    os::unix::fs::PermissionsExt,
-    path::{Component, Path},
-};
+use std::{ffi::OsStr, num::NonZeroU32};
 
 impl Companion {
-    pub fn validate_write_config(&mut self) -> Result<()> {
-        if let Some(check) = &mut self.write_check {
-            let repo = self.repo.as_ref().context("--write-check requires --repo")?;
-            ensure!(!self.write_paths.is_empty(), "--write-check requires at least one --write-path");
-            ensure!(
-                self.allow_executors.iter().any(|exec| exec == Executor::Codex.as_str()),
-                "--write-check requires 'codex' to be an allowed executor"
-            );
-            ensure!(check.is_absolute(), "--write-check must be an absolute executable path");
-            *check = check.canonicalize().context("resolve --write-check")?;
-            let metadata = check.metadata().context("read --write-check metadata")?;
-            ensure!(
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 && !check.starts_with(repo),
-                "--write-check must be an executable file outside the configured checkout"
-            );
-            ensure!(
-                self.write_paths.iter().all(|path| relative_path(path)),
-                "--write-path must be a relative path within the checkout"
-            );
-        } else {
-            ensure!(self.write_paths.is_empty(), "--write-path requires --write-check");
-        }
-        Ok(())
-    }
-
     pub fn start_implementation(&self, args: ImplementArgs) -> Result<Value> {
-        let check = self.write_check.as_ref().context("Implementation is disabled for this server")?;
-        let repo = self.repo.as_ref().context("Implementation requires a configured --repo")?;
+        let policy = self.write_policy.as_ref().context("Implementation is disabled for this server")?;
         let requested_executor = args.executor.as_deref().unwrap_or(Executor::Codex.as_str());
         ensure!(
             requested_executor == Executor::Codex.as_str(),
@@ -50,7 +20,7 @@ impl Companion {
         );
         let route = self.resolve_route(Some(requested_executor), args.model.as_deref(), args.effort.as_deref())?;
         let expected = &args.expected_checkout;
-        if !matches_checkout_root(repo, &expected.repo)? {
+        if !matches_checkout_root(&policy.repo, &expected.repo)? {
             return Ok(CheckoutMismatch::Root.response());
         }
         ensure!(
@@ -62,7 +32,7 @@ impl Companion {
         ensure!(
             !args.paths.is_empty()
                 && args.paths.iter().all(|path| {
-                    relative_path(path) && self.write_paths.iter().any(|allowed| path.starts_with(allowed))
+                    relative_path(path) && policy.paths.iter().any(|allowed| path.starts_with(allowed))
                 }),
             "paths must be nonempty and within the host's configured write prefixes"
         );
@@ -71,13 +41,13 @@ impl Companion {
         let mut flags = vec![
             "--mode=direct".as_ref(),
             "--accept-with".as_ref(),
-            check.as_os_str(),
+            policy.check.as_os_str(),
             "--expected-head".as_ref(),
             expected.head.as_ref(),
         ];
         flags.extend(paths.iter().map(OsStr::new));
         self.launch_worker(
-            repo,
+            &policy.repo,
             &route,
             (&args.goal, &args.name),
             &implementation_brief(&args),
@@ -87,12 +57,11 @@ impl Companion {
     }
 
     pub fn verify_implementation(&self, id: &str) -> Result<Value> {
-        let check = self.write_check.as_ref().context("Implementation verification is disabled for this server")?;
-        let repo = self.repo.as_ref().context("Implementation verification requires a configured --repo")?;
-        let paths: Vec<_> = self.write_paths.iter().map(|path| format!("--path={}", path.display())).collect();
-        let mut flags = vec!["--accept-with".as_ref(), check.as_os_str()];
+        let policy = self.write_policy.as_ref().context("Implementation verification is disabled for this server")?;
+        let paths: Vec<_> = policy.paths.iter().map(|path| format!("--path={}", path.display())).collect();
+        let mut flags = vec!["--accept-with".as_ref(), policy.check.as_os_str()];
         flags.extend(paths.iter().map(OsStr::new));
-        let reply = self.observe_exact_run(repo, "verify", id, &flags)?;
+        let reply = self.observe_exact_run(&policy.repo, "verify", id, &flags)?;
         if reply.data["outcome"] == "not_eligible" {
             return Ok(json!({
                 "outcome": "not_eligible", "run_id": id, "attempt": null, "state": null,
@@ -141,12 +110,6 @@ impl Companion {
         result["message"] = json!(message);
         Ok(result)
     }
-}
-
-fn relative_path(path: &Path) -> bool {
-    !path.as_os_str().is_empty()
-        && !path.as_os_str().as_encoded_bytes().contains(&0)
-        && path.components().all(|component| matches!(component, Component::Normal(_)))
 }
 
 fn implementation_brief(args: &ImplementArgs) -> String {

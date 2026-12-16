@@ -56,9 +56,12 @@ impl Companion {
     pub fn read_checkout(&self, args: CheckoutArgs) -> Result<Value> {
         let repo = self.resolve_repo(args.repo.as_deref())?;
         let checkout = self.checkout_info(&repo)?;
-        let write_enabled_repo = self.repo.as_ref().filter(|_| self.write_check.is_some());
-        let write_paths: &[PathBuf] =
-            if write_enabled_repo.is_some_and(|enabled| enabled == &repo) { &self.write_paths } else { &[] };
+        let write_enabled_repo = self.write_policy.as_ref().map(|policy| &policy.repo);
+        let write_paths: &[PathBuf] = self
+            .write_policy
+            .as_ref()
+            .filter(|policy| policy.repo == repo)
+            .map_or(&[], |policy| policy.paths.as_slice());
         Ok(json!({
             "configured_dir": checkout.configured_dir,
             "repo": checkout.repo,
