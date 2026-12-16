@@ -1,7 +1,6 @@
 mod args;
 
 use self::args::{DispatchPlan, ResolvedArm};
-pub(crate) use self::args::{codex_config_assignments, validate_codex_review_extra};
 use crate::{
     DispatchArgs,
     dispatch_request::DispatchRequest,

@@ -1,6 +1,6 @@
 use crate::{
     DispatchArgs,
-    domain::{ArmSpec, DispatchMode, Executor},
+    domain::{ArmSpec, DispatchMode, Executor, validate_codex_review_extra},
 };
 use std::path::PathBuf;
 
@@ -19,68 +19,6 @@ pub(super) enum DispatchPlan {
     Matrix(Vec<ResolvedArm>),
 }
 
-pub(crate) fn codex_config_assignments(extra: &[String]) -> impl Iterator<Item = (&str, &str)> {
-    let mut args = extra.iter().map(String::as_str);
-    std::iter::from_fn(move || {
-        while let Some(arg) = args.next() {
-            let assignment = match arg {
-                "--" => break,
-                "-c" | "--config" => args.next(),
-                _ => arg
-                    .strip_prefix("--config=")
-                    .or_else(|| arg.strip_prefix("-c").map(|value| value.strip_prefix('=').unwrap_or(value))),
-            };
-            if let Some((key, value)) = assignment.and_then(|value| value.split_once('=')) {
-                return Some((key.trim(), value.trim()));
-            }
-        }
-        None
-    })
-}
-
-pub(crate) fn validate_codex_review_extra(extra: &mut Vec<String>) -> Result<(), String> {
-    if codex_config_assignments(extra)
-        .any(|(key, value)| key == "sandbox_mode" && !matches!(value, "read-only" | r#""read-only""# | "'read-only'"))
-    {
-        return Err("Codex review requires sandbox_mode to be read-only".into());
-    }
-    let mut sandbox_specified = false;
-    let mut args = extra.iter_mut();
-    while let Some(arg) = args.next() {
-        let value = match arg.as_str() {
-            "--" => return Err("Codex review extras cannot include a second -- separator".into()),
-            "--dangerously-bypass-approvals-and-sandbox"
-            | "--yolo"
-            | "--full-auto"
-            | "--approve-for-me"
-            | "--not-so-yolo" => {
-                return Err(format!("Codex review requires a read-only sandbox and cannot use {arg}"));
-            }
-            "--sandbox" | "-s" => args.next().map(|value| value.as_str()),
-            flag if flag.starts_with("--sandbox=") => flag.strip_prefix("--sandbox="),
-            flag if flag.starts_with("-s") => {
-                flag.strip_prefix("-s").map(|value| value.strip_prefix('=').unwrap_or(value))
-            }
-            _ => continue,
-        };
-        if sandbox_specified {
-            return Err("Codex review accepts only one explicit sandbox flag".into());
-        }
-        if value != Some("read-only") {
-            return Err("Codex review requires --sandbox read-only".into());
-        }
-        if arg.starts_with("-s") && arg != "-s" {
-            // The launchers only recognize the split short flag or the long flag.
-            *arg = "--sandbox=read-only".into();
-        }
-        sandbox_specified = true;
-    }
-    if !sandbox_specified {
-        extra.extend(["--sandbox".into(), "read-only".into()]);
-    }
-    Ok(())
-}
-
 fn validate_arm(
     mode: DispatchMode,
     spec: ArmSpec,
@@ -91,52 +29,10 @@ fn validate_arm(
     let ArmSpec { executor, model, effort } = spec;
     let mut extra = base_extra.to_vec();
     if accept_with.is_some() {
-        if mode != DispatchMode::Direct || executor != Executor::Codex || !extra.is_empty() {
-            return Err("--accept-with requires a direct Codex dispatch without native extra arguments".into());
-        }
         extra.extend(["--sandbox".into(), "workspace-write".into()]);
     }
     if let Some(level) = effort.as_deref() {
-        let conflict = match executor {
-            Executor::Vibe => {
-                if level == "ultra" {
-                    return Err(
-                        "Vibe does not support --effort ultra; choose one of off, low, medium, high, xhigh, max".into(),
-                    );
-                }
-                if extra.iter().any(|arg| arg == "--thinking" || arg.starts_with("--thinking=")) {
-                    return Err("--effort conflicts with native --thinking arguments after --".into());
-                }
-                false
-            }
-            Executor::Agy => {
-                return Err(
-                    "agy has no per-run --effort; choose an effort in the --model slug, such as gemini-4-neon-high"
-                        .into(),
-                );
-            }
-            Executor::Codex => {
-                if level == "off" {
-                    return Err(
-                        "Codex does not support --effort off; choose one of low, medium, high, xhigh, max, ultra"
-                            .into(),
-                    );
-                }
-                codex_config_assignments(&extra).any(|(key, _)| key == "model_reasoning_effort")
-            }
-            Executor::Claude => {
-                if level == "off" {
-                    return Err(
-                        "Claude does not support --effort off; choose one of low, medium, high, xhigh, max, ultra"
-                            .into(),
-                    );
-                }
-                extra.iter().any(|arg| arg == "--effort" || arg.starts_with("--effort="))
-            }
-        };
-        if conflict {
-            return Err("--effort conflicts with native effort arguments after --".into());
-        }
+        executor.validate_effort(level, &extra)?;
     }
     if executor == Executor::Agy {
         if !extra.is_empty() {

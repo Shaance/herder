@@ -185,7 +185,7 @@ enum Action {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         time_limit: Option<u64>,
         /// Override reasoning effort for this resumed attempt (Codex only; Claude forks on resume flags; Vibe thinking is new-sessions-only)
-        #[arg(long, value_name = "LEVEL", value_parser = ["low", "medium", "high", "xhigh", "max", "ultra"])]
+        #[arg(long, value_name = "LEVEL", value_parser = clap::builder::PossibleValuesParser::new(domain::RESUME_EFFORT_LEVELS))]
         effort: Option<String>,
         /// Replace the recorded executor extra arguments for this resumed attempt using the trailing -- EXTRA arguments
         #[arg(long)]
@@ -257,7 +257,7 @@ struct DispatchArgs {
     #[arg(long)]
     model: Vec<String>,
     /// Requested reasoning effort (Codex/Claude: low..ultra; Vibe: off..max mapped to --thinking)
-    #[arg(long, value_name = "LEVEL", value_parser = ["off", "low", "medium", "high", "xhigh", "max", "ultra"])]
+    #[arg(long, value_name = "LEVEL", value_parser = clap::builder::PossibleValuesParser::new(domain::EFFORT_LEVELS))]
     effort: Option<String>,
     /// Optional goal string; ls --goal matches it exactly
     #[arg(long)]

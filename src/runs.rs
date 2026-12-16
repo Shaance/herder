@@ -316,15 +316,14 @@ pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
 pub struct ResumeOverrides {
     pub time_limit: Option<u64>,
     pub effort: Option<String>,
-    pub override_extra: bool,
-    pub extra: Vec<String>,
+    pub extra: Option<Vec<String>>,
 }
 
 fn validate_resume_overrides(run: &Run, executor: Executor, overrides: ResumeOverrides) -> Result<AttemptOverrides> {
     match executor {
         Executor::Claude => {
             ensure!(
-                overrides.effort.is_none() && !overrides.override_extra,
+                overrides.effort.is_none() && overrides.extra.is_none(),
                 "Claude --resume forks the session when launch flags are passed; start a fresh dispatch or handoff to change effort/extra"
             );
             Ok(AttemptOverrides { effort: None, time_limit_seconds: overrides.time_limit, extra: None })
@@ -334,20 +333,15 @@ fn validate_resume_overrides(run: &Run, executor: Executor, overrides: ResumeOve
                 overrides.effort.is_none(),
                 "Vibe --thinking applies to new sessions only; start a fresh dispatch to change thinking level"
             );
-            Ok(AttemptOverrides {
-                effort: None,
-                time_limit_seconds: overrides.time_limit,
-                extra: overrides.override_extra.then_some(overrides.extra),
-            })
+            Ok(AttemptOverrides { effort: None, time_limit_seconds: overrides.time_limit, extra: overrides.extra })
         }
         Executor::Codex => {
-            let extra = if overrides.override_extra {
-                let mut extra = overrides.extra;
+            let extra = if let Some(mut extra) = overrides.extra {
                 if run.mode == Some(DispatchMode::Review) {
-                    crate::dispatch::validate_codex_review_extra(&mut extra).map_err(anyhow::Error::msg)?;
+                    validate_codex_review_extra(&mut extra).map_err(anyhow::Error::msg)?;
                 }
                 let has_native_effort =
-                    crate::dispatch::codex_config_assignments(&extra).any(|(key, _)| key == "model_reasoning_effort");
+                    codex_config_assignments(&extra).any(|(key, _)| key == "model_reasoning_effort");
                 if has_native_effort {
                     ensure!(overrides.effort.is_none(), "--effort conflicts with native effort arguments after --");
                     ensure!(
@@ -358,8 +352,7 @@ fn validate_resume_overrides(run: &Run, executor: Executor, overrides: ResumeOve
                 Some(extra)
             } else {
                 if overrides.effort.is_some()
-                    && crate::dispatch::codex_config_assignments(&run.extra)
-                        .any(|(key, _)| key == "model_reasoning_effort")
+                    && codex_config_assignments(&run.extra).any(|(key, _)| key == "model_reasoning_effort")
                 {
                     bail!(
                         "--effort conflicts with native effort arguments in recorded extra; pass --override-extra to replace them"

@@ -225,7 +225,7 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
             let _lifecycle = crate::claude::lock_lifecycle(&store, &id)?;
             let locked = store.lock(&id)?;
             let mut run = locked.load()?;
-            let overrides = runs::ResumeOverrides { time_limit, effort, override_extra, extra };
+            let overrides = runs::ResumeOverrides { time_limit, effort, extra: override_extra.then_some(extra) };
             let observation = runs::resume(&mut run, &brief, request_id.as_deref(), overrides, &locked)?;
             (run, observation, RunDetail::Resume, 0)
         }
