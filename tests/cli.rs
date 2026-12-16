@@ -1583,11 +1583,11 @@ fn invalid_effort_requests_are_rejected_before_recording() {
     for (executor, args, diagnostic) in [
         ("codex", &["--effort", "High"][..], "invalid value 'High'"),
         ("claude", &["--effort", "hgh"][..], "invalid value 'hgh'"),
-        (
-            "vibe",
-            &["--effort", "high"][..],
-            "Vibe has no per-run effort; effort comes from the model alias's `thinking` setting in Vibe's config.toml, choose an alias with --model",
-        ),
+        ("codex", &["--effort", "off"][..], "Codex does not support --effort off"),
+        ("claude", &["--effort", "off"][..], "Claude does not support --effort off"),
+        ("vibe", &["--effort", "ultra"][..], "Vibe does not support --effort ultra"),
+        ("vibe", &["--effort", "high", "--", "--thinking", "low"][..], "conflicts with native --thinking"),
+        ("vibe", &["--effort", "high", "--", "--thinking=low"][..], "conflicts with native --thinking"),
         ("codex", &["--effort", "high", "--", "-c", "model_reasoning_effort=low"][..], "conflicts"),
         ("codex", &["--effort", "high", "--", "-cmodel_reasoning_effort=low"][..], "conflicts"),
         ("codex", &["--effort", "high", "--", "-c=model_reasoning_effort=low"][..], "conflicts"),

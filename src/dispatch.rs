@@ -1,6 +1,6 @@
 mod args;
 
-use self::args::Models;
+use self::args::{DispatchPlan, ResolvedArm};
 use crate::{
     DispatchArgs,
     dispatch_request::DispatchRequest,
@@ -53,8 +53,8 @@ pub(crate) fn dispatch(
     no_default_ignores: bool,
 ) -> Result<(Output, i32)> {
     let reject = |message: String| Ok((Output::Rejection(message), 2));
-    let (extra, models) = match args::validate(&mut args, handoff, &checks) {
-        Ok(validated) => validated,
+    let plan = match args::validate(&mut args, handoff, &checks) {
+        Ok(plan) => plan,
         Err(message) => return reject(message),
     };
     let ignores = match crate::verify::ScopeIgnores::new(&ignore_globs, no_default_ignores) {
@@ -63,10 +63,8 @@ pub(crate) fn dispatch(
     };
     let DispatchArgs {
         mode,
-        executor,
         brief,
         repo,
-        effort,
         goal,
         name,
         profile,
@@ -79,9 +77,9 @@ pub(crate) fn dispatch(
         ..
     } = args;
     let repo = store::repo(&repo)?;
-    let resolve_target = || -> Result<Target> {
+    let resolve_target = |executor: Executor| -> Result<Target> {
         Ok(match executor {
-            Executor::Claude => Target::Claude { profile: process::profile(profile)? },
+            Executor::Claude => Target::Claude { profile: process::profile(profile.clone())? },
             Executor::Vibe => Target::Vibe,
             Executor::Codex => Target::Codex,
             Executor::Agy => Target::Agy,
@@ -138,15 +136,15 @@ pub(crate) fn dispatch(
         Ok((id, locked, lifecycle, (baseline_commit, dispatch_dirty, dispatch_staged)))
     };
     let new_run =
-        |id: &RunId, name: Option<String>, model: Option<String>, target: &Target, dispatch_snapshot, accept_with| {
+        |id: &RunId, name: Option<String>, arm: &ResolvedArm, target: &Target, dispatch_snapshot, accept_with| {
             let (baseline_commit, dispatch_dirty, dispatch_staged) = dispatch_snapshot;
             Run {
                 name: name.unwrap_or_else(|| id.to_string()),
                 id: id.to_string(),
                 mode: Some(mode),
-                model,
-                requested_effort: effort.clone(),
-                extra: extra.clone(),
+                model: arm.model.clone(),
+                requested_effort: arm.effort.clone(),
+                extra: arm.extra.clone(),
                 repo: repo.clone(),
                 baseline_commit,
                 dispatch_dirty,
@@ -176,12 +174,12 @@ pub(crate) fn dispatch(
         let code = i32::from(!matches!(outcome, LaunchOutcome::Started));
         (Launched { run: Box::new(run), outcome }, code)
     };
-    let models = match models {
-        Models::Single(model) => {
+    let arms = match plan {
+        DispatchPlan::Single(arm) => {
             if accept_with.is_some() {
                 crate::guard::require_external_state(&repo, store.root())?;
             }
-            let target = resolve_target()?;
+            let target = resolve_target(arm.executor)?;
             let bytes = if handoff {
                 // Validate the continuation document before any staging or launch side effect.
                 let document = match crate::handoff::document(&brief) {
@@ -198,11 +196,11 @@ pub(crate) fn dispatch(
                 let payload = DispatchPayload {
                     mode: mode.as_str(),
                     target: &target,
-                    model: model.as_deref(),
-                    effort: effort.as_deref(),
+                    model: arm.model.as_deref(),
+                    effort: arm.effort.as_deref(),
                     goal: goal.as_deref(),
                     name: name.as_deref(),
-                    extra: &extra,
+                    extra: &arm.extra,
                     paths: &paths,
                     accept_with: accept_with.as_deref(),
                     expected_head: expected_head.as_deref(),
@@ -234,7 +232,7 @@ pub(crate) fn dispatch(
             }
             crate::guard::check_pins(&repo, store, expected_head.as_deref(), expected_branch.as_deref())?;
             let run =
-                new_run(&id, name, model, &target, (baseline_commit, dispatch_dirty, dispatch_staged), accept_with);
+                new_run(&id, name, &arm, &target, (baseline_commit, dispatch_dirty, dispatch_staged), accept_with);
             if let Some(request) = &request
                 && let Some(run_id) = request.claim(&mut locked, &run.id)?
             {
@@ -268,17 +266,18 @@ pub(crate) fn dispatch(
             };
             return Ok((Output::CheckedLaunch { launched, verification }, code.max(check_code)));
         }
-        Models::Review(models) => models,
+        DispatchPlan::Matrix(arms) => arms,
     };
-    let target = resolve_target()?;
     let bytes = read_unkeyed()?;
     lint_snapshot(&bytes, mode.as_str(), &repo, store.root())?;
     let (mut runs, mut code, mut error) = (vec![], 0, None);
-    for model in models {
-        let name = name.as_ref().map(|name| format!("{name}-{model}"));
+    for arm in arms {
+        let arm_label = arm.label.clone();
+        let run_name = name.as_ref().map(|base| format!("{base}-{arm_label}"));
         let result = (|| -> Result<_> {
+            let target = resolve_target(arm.executor)?;
             let (id, mut locked, _lifecycle, snapshot) = stage(&bytes, false, target.executor())?;
-            let run = new_run(&id, name, Some(model.clone()), &target, snapshot, None);
+            let run = new_run(&id, run_name, &arm, &target, snapshot, None);
             store.publish(&mut locked, &run, &store.dir(&id))?;
             Ok(launch(run, &locked))
         })();
@@ -289,7 +288,7 @@ pub(crate) fn dispatch(
             }
             // Earlier runs may already be working, so their ids must still be reported.
             Err(e) => {
-                error = Some(format!("{model}: {e:#}"));
+                error = Some(format!("{arm_label}: {e:#}"));
                 code = 1;
                 break;
             }

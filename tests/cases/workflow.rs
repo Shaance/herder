@@ -1314,3 +1314,102 @@ fn pythondontwritebytecode_is_injected_and_checked_dispatch_forwards_ignore_glob
     );
     assert_eq!(fs::read_to_string(f.state.join("claude-bytecode")).unwrap(), "1");
 }
+
+#[test]
+fn arm_matrix_fanout_wires_vibe_thinking_and_cross_executor_targets() {
+    let f = Fixture::new();
+    // Record per-executor launch args separately so we can verify both arms from one dispatch.
+    for (owner, suffix) in [("vibe-implementer", "vibe"), ("codex-implementer", "classic")] {
+        let path = stub_body(&f.skills.join(format!("{owner}/scripts/launch_{suffix}.sh")));
+        let body = fs::read_to_string(&path).unwrap();
+        fs::write(
+            path,
+            body.replace("\"$HERDER_STATE_DIR/launch-args\"", &format!("\"$HERDER_STATE_DIR/launch-{suffix}-args\"")),
+        )
+        .unwrap();
+    }
+    let brief = f.root.join("brief.md");
+    let result = f.call(
+        &[
+            "dispatch",
+            "--mode",
+            "review",
+            "--arm",
+            "vibe:m1@low",
+            "--arm",
+            "codex:m2@high",
+            "--arm",
+            "claude:opus@max",
+            "--profile",
+            "/tmp/arm-profile",
+            "--name",
+            "council",
+            "--goal",
+            "g-arms",
+            "--brief",
+            brief.to_str().unwrap(),
+            "--repo",
+            ".",
+        ],
+        0,
+    );
+    let runs = result["data"]["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3, "{result}");
+    assert_eq!(result["data"]["error"], Value::Null);
+
+    let vibe_id = runs[0]["run_id"].as_str().unwrap();
+    let codex_id = runs[1]["run_id"].as_str().unwrap();
+    let claude_id = runs[2]["run_id"].as_str().unwrap();
+
+    assert_eq!(f.record(vibe_id)["name"], "council-vibe-m1@low");
+    assert_eq!(f.record(vibe_id)["model"], "m1");
+    assert_eq!(f.record(vibe_id)["requested_effort"], "low");
+    assert_eq!(f.record(codex_id)["name"], "council-codex-m2@high");
+    assert_eq!(f.record(codex_id)["model"], "m2");
+    assert_eq!(f.record(codex_id)["requested_effort"], "high");
+    assert_eq!(f.record(codex_id)["extra"], json!(["--sandbox", "read-only"]));
+    assert_eq!(f.record(claude_id)["name"], "council-claude-opus@max");
+    assert_eq!(f.record(claude_id)["launch"]["native"]["profile"], "/tmp/arm-profile");
+
+    let vibe_args = fs::read_to_string(f.state.join("launch-vibe-args")).unwrap();
+    assert!(vibe_args.contains("--model\nm1\n--thinking\nlow\n"), "{vibe_args}");
+    let codex_args = fs::read_to_string(f.state.join("launch-classic-args")).unwrap();
+    assert!(
+        codex_args.contains("--model\nm2\n-c\nmodel_reasoning_effort=high\n--sandbox\nread-only\n"),
+        "{codex_args}"
+    );
+    let claude_args = fs::read_to_string(f.state.join("claude-args")).unwrap();
+    assert!(claude_args.contains("--model\nopus\n--effort\nmax\n"), "{claude_args}");
+
+    // Vibe resume does NOT pass --thinking (new sessions only).
+    f.status("exited", "COMPLETED");
+    f.call(&["resume", vibe_id, "--brief", brief.to_str().unwrap()], 0);
+    let resume_args = fs::read_to_string(f.state.join("resume-args")).unwrap();
+    assert!(!resume_args.contains("--thinking"), "{resume_args}");
+
+    // --arm conflicts with --executor, --model, and --effort.
+    for conflicting in [
+        vec![
+            "dispatch",
+            "--arm",
+            "vibe:m1@off",
+            "--executor",
+            "vibe",
+            "--brief",
+            brief.to_str().unwrap(),
+            "--repo",
+            ".",
+        ],
+        vec!["dispatch", "--arm", "vibe:m1@off", "--model", "m2", "--brief", brief.to_str().unwrap(), "--repo", "."],
+        vec!["dispatch", "--arm", "vibe:m1@off", "--effort", "low", "--brief", brief.to_str().unwrap(), "--repo", "."],
+    ] {
+        f.call(&conflicting, 2);
+    }
+
+    // Vibe accepts --effort off directly and maps it to --thinking off.
+    let vibe_off = f.dispatch("vibe", &["--effort", "off"], 0);
+    let off_id = vibe_off["data"]["run_id"].as_str().unwrap();
+    assert_eq!(f.record(off_id)["requested_effort"], "off");
+    let vibe_off_args = fs::read_to_string(f.state.join("launch-vibe-args")).unwrap();
+    assert!(vibe_off_args.contains("--thinking\noff\n"), "{vibe_off_args}");
+}

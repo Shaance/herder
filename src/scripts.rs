@@ -118,8 +118,14 @@ impl ScriptExecutor {
         if let Some(model) = &run.model {
             cmd.arg("--model").arg(model);
         }
-        if let (Target::Codex, Some(effort)) = (run.launch.target(), &run.requested_effort) {
-            cmd.arg("-c").arg(format!("model_reasoning_effort={effort}"));
+        match (run.launch.target(), &run.requested_effort, previous.is_none()) {
+            (Target::Codex, Some(effort), _) => {
+                cmd.arg("-c").arg(format!("model_reasoning_effort={effort}"));
+            }
+            (Target::Vibe, Some(effort), true) => {
+                cmd.arg("--thinking").arg(effort);
+            }
+            _ => {}
         }
         cmd.args(&run.extra);
         let (code, text) = output(&mut cmd)?;

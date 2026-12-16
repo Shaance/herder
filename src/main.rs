@@ -208,8 +208,15 @@ struct DispatchArgs {
     #[arg(long, value_enum, default_value_t = DispatchMode::Direct)]
     mode: DispatchMode,
     /// Executor to use
-    #[arg(long, value_enum)]
-    executor: Executor,
+    #[arg(long, value_enum, required_unless_present = "arms", conflicts_with = "arms")]
+    executor: Option<Executor>,
+    /// Repeatable executor:model[@effort] arm for multi-model or cross-executor dispatch
+    #[arg(
+        long = "arm",
+        value_name = "EXECUTOR:MODEL[@EFFORT]",
+        conflicts_with_all = ["executor", "model", "effort"]
+    )]
+    arms: Vec<String>,
     /// Brief file to send to the worker
     #[arg(long)]
     brief: PathBuf,
@@ -219,8 +226,8 @@ struct DispatchArgs {
     /// Executor model name (passed through unchecked); repeat with --mode review to launch one run per model
     #[arg(long)]
     model: Vec<String>,
-    /// Requested reasoning effort for Codex or Claude (defaults to the executor's configuration)
-    #[arg(long, value_name = "LEVEL", value_parser = ["low", "medium", "high", "xhigh", "max", "ultra"])]
+    /// Requested reasoning effort (Codex/Claude: low..ultra; Vibe: off..max mapped to --thinking)
+    #[arg(long, value_name = "LEVEL", value_parser = ["off", "low", "medium", "high", "xhigh", "max", "ultra"])]
     effort: Option<String>,
     /// Optional goal string; ls --goal matches it exactly
     #[arg(long)]

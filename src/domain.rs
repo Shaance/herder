@@ -4,6 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const EFFORT_LEVELS: &[&str] = &["off", "low", "medium", "high", "xhigh", "max", "ultra"];
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Executor {
@@ -20,6 +22,69 @@ impl Executor {
             Self::Codex => "codex",
             Self::Agy => "agy",
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmSpec {
+    pub executor: Executor,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl ArmSpec {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let Some((exec_str, rest)) = raw.split_once(':') else {
+            return Err(format!("invalid --arm {raw:?}: expected <executor>:<model>[@<effort>]"));
+        };
+        let executor = <Executor as clap::ValueEnum>::from_str(exec_str, true)
+            .map_err(|_| format!("invalid --arm {raw:?}: unknown executor {exec_str:?}"))?;
+        if rest.is_empty() {
+            return Err(format!("arm requires a model or @effort after '{exec_str}:'"));
+        }
+        let (model_part, effort) = match rest.rsplit_once('@') {
+            Some((model_part, effort_part)) => {
+                if effort_part.is_empty() {
+                    return Err(format!("invalid --arm {raw:?}: missing effort after '@'"));
+                }
+                if !EFFORT_LEVELS.contains(&effort_part) {
+                    return Err(format!(
+                        "invalid --arm {raw:?}: invalid effort {effort_part:?} (expected one of: {})",
+                        EFFORT_LEVELS.join(", ")
+                    ));
+                }
+                (model_part, Some(effort_part.to_owned()))
+            }
+            None => (rest, None),
+        };
+        if model_part.chars().any(char::is_control) {
+            return Err(format!("invalid --arm {raw:?}: model name contains control characters"));
+        }
+        let model = if model_part.trim().is_empty() {
+            if effort.is_none() {
+                return Err(format!("arm requires a model or @effort after '{exec_str}:'"));
+            }
+            None
+        } else {
+            Some(model_part.to_owned())
+        };
+        Ok(Self { executor, model, effort })
+    }
+
+    pub fn display_slug(&self) -> String {
+        let sanitize = |s: &str| -> String {
+            s.chars().map(|c| if matches!(c, '/' | ':' | '\\') || c.is_whitespace() { '-' } else { c }).collect()
+        };
+        let mut slug = self.executor.as_str().to_owned();
+        if let Some(model) = &self.model {
+            slug.push('-');
+            slug.push_str(&sanitize(model));
+        }
+        if let Some(effort) = &self.effort {
+            slug.push('@');
+            slug.push_str(effort);
+        }
+        slug
     }
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
