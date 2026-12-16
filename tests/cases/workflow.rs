@@ -1173,3 +1173,144 @@ fn wait_timeout_reports_only_current_attempt_progress_and_safe_metadata() {
     assert!(stderr.contains("attempt 2: command started (evidence updated"));
     assert!(!stderr.contains("SECRET"));
 }
+
+#[test]
+fn verify_ignore_globs_default_custom_no_default_and_security_invariants() {
+    let f = Fixture::new();
+    f.write_repo(".DS_Store", "tracked ds store\n");
+    f.git(&["add", ".DS_Store"]);
+    f.git(&["commit", "-qm", "track ds store"]);
+
+    let dispatch = f.dispatch("codex", &["--path", "src/"], 0);
+    let id = dispatch["data"]["run_id"].as_str().unwrap();
+    f.status("exited", "COMPLETED");
+
+    f.write_repo("src/worker.rs", "pub fn ok() {}\n");
+    f.write_repo("pkg/__pycache__/mod.cpython-312.pyc", "bytecode");
+    f.write_repo(".pytest_cache/v/cache/nodeids", "[]");
+    f.write_repo("sub/.DS_Store", "finder");
+
+    // Default ignores let untracked cache/DS_Store pass and record them in scope output.
+    let pass = f.call(&["verify", id], 0);
+    let scope_out = pass["data"]["run"]["verifications"][0]["checks"][0]["output"].as_str().unwrap();
+    assert!(scope_out.contains("Ignored untracked artifacts:"), "{scope_out}");
+    assert!(scope_out.contains("pkg/__pycache__/mod.cpython-312.pyc"), "{scope_out}");
+    assert!(scope_out.contains(".pytest_cache/v/cache/nodeids"), "{scope_out}");
+    assert!(scope_out.contains("sub/.DS_Store"), "{scope_out}");
+
+    // --no-default-ignores flags those untracked artifacts.
+    let strict = f.call(&["verify", id, "--no-default-ignores"], 1);
+    let strict_out = strict["data"]["run"]["verifications"][1]["checks"][0]["output"].as_str().unwrap();
+    assert!(strict_out.contains("pkg/__pycache__/mod.cpython-312.pyc"), "{strict_out}");
+    assert!(strict_out.contains("changed outside allowed paths"), "{strict_out}");
+
+    // Custom repeatable --ignore-glob ignores extra untracked artifacts.
+    f.write_repo("scratch.tmp", "temp");
+    f.write_repo("build/out.o", "obj");
+    f.call(&["verify", id], 1);
+    let custom = f.call(&["verify", id, "--ignore-glob", "*.tmp", "--ignore-glob", "build/**"], 0);
+    let custom_out = custom["data"]["run"]["verifications"][3]["checks"][0]["output"].as_str().unwrap();
+    assert!(custom_out.contains("scratch.tmp"), "{custom_out}");
+    assert!(custom_out.contains("build/out.o"), "{custom_out}");
+
+    // Security invariant: modifying a TRACKED .DS_Store is NEVER ignored.
+    f.write_repo(".DS_Store", "tampered\n");
+    let tracked_fail = f.call(&["verify", id, "--ignore-glob", "*.tmp", "--ignore-glob", "build/**"], 1);
+    let tracked_out = tracked_fail["data"]["run"]["verifications"][4]["checks"][0]["output"].as_str().unwrap();
+    assert!(tracked_out.contains(".DS_Store changed outside allowed paths"), "{tracked_out}");
+
+    // Invalid globs fail with exit code 2.
+    for bad in ["", ".git", ".git/**", "**/.git/**"] {
+        let rej = f.call(&["verify", id, "--ignore-glob", bad], 2);
+        assert!(rej["data"]["message"].as_str().unwrap().contains("--ignore-glob"), "{rej}");
+    }
+
+    // --ignore-glob / --no-default-ignores conflict with --accept-with on verify and dispatch,
+    // and require --check on dispatch.
+    let head = f.git(&["rev-parse", "HEAD"]);
+    f.call(&["verify", id, "--repo", ".", "--accept-with", "/bin/true", "--path", "src/", "--ignore-glob", "*.tmp"], 2);
+    f.dispatch("codex", &["--ignore-glob", "*.tmp"], 2);
+    f.dispatch(
+        "codex",
+        &[
+            "--request-id",
+            "req-1",
+            "--expected-head",
+            &head,
+            "--accept-with",
+            "/bin/true",
+            "--path",
+            "src/",
+            "--check",
+            "true",
+            "--ignore-glob",
+            "*.tmp",
+        ],
+        2,
+    );
+}
+
+#[test]
+fn pythondontwritebytecode_is_injected_and_checked_dispatch_forwards_ignore_globs() {
+    let f = Fixture::new();
+    let launcher = stub_body(&f.skills.join("codex-implementer/scripts/launch_classic.sh"));
+    let body = fs::read_to_string(&launcher).unwrap();
+    fs::write(
+        launcher,
+        format!(
+            "{body}printf '%s' \"${{PYTHONDONTWRITEBYTECODE:-}}\" > \"$HERDER_STATE_DIR/script-bytecode\"\n\
+             mkdir -p src pkg/__pycache__\n\
+             printf 'ok' > src/out.rs\n\
+             printf 'pyc' > pkg/__pycache__/x.pyc\n\
+             printf 'tmp' > scratch.tmp\n\
+             printf '%s\\n' '{{\"type\":\"turn.completed\"}}' > \"$3/events.jsonl\"\n"
+        ),
+    )
+    .unwrap();
+    let claude_stub = stub_body(&f.bin.join("claude"));
+    let claude_body = fs::read_to_string(&claude_stub).unwrap();
+    fs::write(
+        claude_stub,
+        claude_body.replacen(
+            "--bg)\n",
+            "--bg)\n  printf '%s' \"${PYTHONDONTWRITEBYTECODE:-}\" > \"$HERDER_STATE_DIR/claude-bytecode\"\n",
+            1,
+        ),
+    )
+    .unwrap();
+
+    f.status("exited", "COMPLETED");
+    let brief = f.root.join("brief.md");
+    let checked = Fixture::call_with(
+        f.cmd().env_remove("PYTHONDONTWRITEBYTECODE"),
+        &[
+            "dispatch",
+            "--executor",
+            "codex",
+            "--brief",
+            brief.to_str().unwrap(),
+            "--repo",
+            ".",
+            "--path",
+            "src/",
+            "--check",
+            "printf '%s' \"${PYTHONDONTWRITEBYTECODE:-}\"",
+            "--ignore-glob",
+            "*.tmp",
+        ],
+        0,
+    );
+    assert_eq!(checked["data"]["verification"]["verdict"], "pass", "{checked}");
+    assert_eq!(checked["data"]["verification"]["commands"][1]["output"], "1");
+    let scope_out = checked["data"]["verification"]["scope"]["output"].as_str().unwrap();
+    assert!(scope_out.contains("pkg/__pycache__/x.pyc"), "{scope_out}");
+    assert!(scope_out.contains("scratch.tmp"), "{scope_out}");
+    assert_eq!(fs::read_to_string(f.state.join("script-bytecode")).unwrap(), "1");
+
+    Fixture::call_with(
+        f.cmd().env_remove("PYTHONDONTWRITEBYTECODE"),
+        &["dispatch", "--executor", "claude", "--brief", brief.to_str().unwrap(), "--repo", "."],
+        0,
+    );
+    assert_eq!(fs::read_to_string(f.state.join("claude-bytecode")).unwrap(), "1");
+}

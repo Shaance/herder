@@ -80,6 +80,12 @@ enum Action {
         /// Seconds to wait and verify after launch returns (default: 3600 with --check)
         #[arg(long, requires = "checks", value_parser = clap::value_parser!(u32).range(1..))]
         check_timeout: Option<u32>,
+        /// Ignore untracked files matching this glob during baseline scope checks (repeatable, requires --check)
+        #[arg(long = "ignore-glob", value_name = "GLOB", requires = "checks", conflicts_with = "accept_with")]
+        ignore_globs: Vec<String>,
+        /// Disable built-in untracked artifact ignore globs (__pycache__, .pytest_cache, .DS_Store)
+        #[arg(long, requires = "checks", conflicts_with = "accept_with")]
+        no_default_ignores: bool,
     },
     #[command(
         about = "Hand a plain continuation document to a worker and launch it",
@@ -188,6 +194,12 @@ enum Action {
         /// Shell command to verify in the repository (repeatable). When omitted, reuse the latest recorded commands from this run. If it has none, use the latest commands from another run with the same goal and repository, when available.
         #[arg(long = "check")]
         checks: Vec<String>,
+        /// Ignore untracked files matching this glob during baseline scope checks (repeatable). Defaults to __pycache__, .pytest_cache, and .DS_Store unless --no-default-ignores is set.
+        #[arg(long = "ignore-glob", value_name = "GLOB", conflicts_with = "accept_with")]
+        ignore_globs: Vec<String>,
+        /// Disable built-in untracked artifact ignore globs (__pycache__, .pytest_cache, .DS_Store)
+        #[arg(long, conflicts_with = "accept_with")]
+        no_default_ignores: bool,
     },
 }
 #[derive(Args, Clone)]

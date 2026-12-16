@@ -51,10 +51,18 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
         Action::Context { repo } => {
             return crate::context::read(&repo, store.root_text()).map(|context| (Output::Context(context), 0));
         }
-        Action::Dispatch { args, checks, check_timeout } => {
-            return crate::dispatch::dispatch(args, &store, false, checks, check_timeout);
+        Action::Dispatch { args, checks, check_timeout, ignore_globs, no_default_ignores } => {
+            return crate::dispatch::dispatch(
+                args,
+                &store,
+                false,
+                checks,
+                check_timeout,
+                ignore_globs,
+                no_default_ignores,
+            );
         }
-        Action::Handoff(args) => return crate::dispatch::dispatch(args, &store, true, vec![], None),
+        Action::Handoff(args) => return crate::dispatch::dispatch(args, &store, true, vec![], None, vec![], false),
         Action::Wait { runs, all, timeout, .. } => {
             if repo.is_some() && timeout == 0 {
                 return Ok((Output::Rejection("wait --repo requires a nonzero --timeout".into()), 2));
@@ -165,7 +173,7 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
             let observation = runs::resume(&mut run, &brief, request_id.as_deref(), &locked)?;
             (run, observation, RunDetail::Resume, 0)
         }
-        Action::Verify { run, paths, checks, baseline, accept_with, .. } => {
+        Action::Verify { run, paths, checks, baseline, accept_with, ignore_globs, no_default_ignores, .. } => {
             if let (Some(repo), Some(check)) = (repo, accept_with) {
                 crate::guard::require_external_state(repo, store.root())?;
                 let slot = Slot::lock(&store, repo)?;
@@ -173,6 +181,10 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
                 return crate::guard::verify(run, locked, &check, &paths, slot)
                     .map(|(result, code)| (Output::GuardVerification(result), code));
             }
+            let ignores = match crate::verify::ScopeIgnores::new(&ignore_globs, no_default_ignores) {
+                Ok(ignores) => ignores,
+                Err(message) => return Ok((Output::Rejection(message), 2)),
+            };
             let (id, locked, mut run) = read(&run)?;
             if run.accept_with.is_some() && baseline.is_some() {
                 return Ok((Output::Rejection("cannot replace the baseline of a protected run".into()), 2));
@@ -206,7 +218,7 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
                 return Ok((Output::Message("verify requires --path when none were recorded at dispatch".into()), 2));
             }
             drop(locked);
-            let verification = crate::verify::run(&mut run, paths, checks, baseline, &store, &id, None)?;
+            let verification = crate::verify::run(&mut run, paths, checks, baseline, &ignores, &store, &id, None)?;
             let code = i32::from(matches!(verification.verdict, Verdict::Fail));
             let locked = store.try_lock(&id)?;
             let mut run = store.load(&id)?;

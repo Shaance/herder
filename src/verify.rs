@@ -18,6 +18,116 @@ const SCOPE_CHECK: &str = "baseline scope";
 const EVIDENCE_CHECK: &str = "collect_evidence.sh";
 const SYMLINK_PREFIX: &str = "symlink:";
 
+pub const DEFAULT_IGNORE_GLOBS: &[&str] =
+    &["**/__pycache__/**", "__pycache__/**", "**/.pytest_cache/**", ".pytest_cache/**", "**/.DS_Store", ".DS_Store"];
+
+#[derive(Clone, Debug, Default)]
+pub struct ScopeIgnores {
+    patterns: Vec<String>,
+}
+
+impl ScopeIgnores {
+    pub fn none() -> Self {
+        Self { patterns: Vec::new() }
+    }
+
+    pub fn new(extra: &[String], no_default_ignores: bool) -> std::result::Result<Self, String> {
+        for pattern in extra {
+            validate_ignore_glob(pattern)?;
+        }
+        let mut patterns = Vec::new();
+        if !no_default_ignores {
+            patterns.extend(DEFAULT_IGNORE_GLOBS.iter().map(|s| (*s).to_owned()));
+        }
+        patterns.extend(extra.iter().cloned());
+        Ok(Self { patterns })
+    }
+
+    pub fn matches(&self, path: &str) -> bool {
+        self.patterns.iter().any(|pattern| glob_match(pattern, path))
+    }
+}
+
+pub fn validate_ignore_glob(pattern: &str) -> std::result::Result<(), String> {
+    if pattern.is_empty() {
+        return Err("--ignore-glob cannot be empty".into());
+    }
+    if pattern.contains('\0') {
+        return Err("--ignore-glob cannot contain NUL bytes".into());
+    }
+    if pattern.split('/').any(|segment| segment == ".git") {
+        return Err("--ignore-glob cannot target .git".into());
+    }
+    Ok(())
+}
+
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    let pat: Vec<&str> = pattern.split('/').collect();
+    let segs: Vec<&str> = path.split('/').collect();
+    let (p_len, s_len) = (pat.len(), segs.len());
+    let mut dp = vec![vec![false; s_len + 1]; p_len + 1];
+    dp[p_len][s_len] = true;
+    for pi in (0..p_len).rev() {
+        if pat[pi] == "**" {
+            let is_trailing = pi + 1 == p_len;
+            for si in (0..=s_len).rev() {
+                let zero = !is_trailing && dp[pi + 1][si];
+                let more = si < s_len && (dp[pi][si + 1] || dp[pi + 1][si + 1]);
+                dp[pi][si] = zero || more;
+            }
+        } else {
+            for si in 0..s_len {
+                if match_segment(pat[pi], segs[si]) {
+                    dp[pi][si] = dp[pi + 1][si + 1];
+                }
+            }
+        }
+    }
+    dp[0][0]
+}
+
+fn match_segment(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star_p, mut star_t) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub struct DirtyPaths {
+    pub tracked: BTreeSet<String>,
+    pub untracked: BTreeSet<String>,
+}
+
+impl DirtyPaths {
+    pub fn all(&self) -> BTreeSet<String> {
+        self.tracked.union(&self.untracked).cloned().collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracked.is_empty() && self.untracked.is_empty()
+    }
+}
+
 fn path_listing(output: &[u8]) -> Result<&str> {
     std::str::from_utf8(output).map_err(|_| {
         let path = output.split(|&byte| byte == 0).find(|field| std::str::from_utf8(field).is_err()).unwrap_or(output);
@@ -41,11 +151,13 @@ fn user_checks(verification: &Verification) -> &[Check] {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     run: &mut Run,
     paths: Vec<String>,
     mut commands: Vec<String>,
     baseline: Option<String>,
+    ignores: &ScopeIgnores,
     store: &Store,
     id: &RunId,
     deadline: Option<Instant>,
@@ -80,10 +192,10 @@ pub fn run(
     evidence.arg(store.dir(id)).arg(&run.repo);
     let jobs = std::iter::once((EVIDENCE_CHECK.into(), evidence)).chain(commands.into_iter().map(|text| {
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", &text]);
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1").args(["-c", &text]);
         (text, cmd)
     }));
-    let mut scope = scope_check(run, paths, baseline.as_deref(), deadline);
+    let mut scope = scope_check(run, paths, baseline.as_deref(), deadline, ignores);
     scope.output = transition + &scope.output;
     let mut commands = Vec::new();
     for (command, mut cmd) in jobs {
@@ -122,7 +234,13 @@ pub fn run(
     Ok(FreshVerification { verdict, scope, commands, attempt, reused_from })
 }
 
-pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline: Option<Instant>) -> Check {
+pub fn scope_check(
+    run: &Run,
+    paths: &[String],
+    baseline: Option<&str>,
+    deadline: Option<Instant>,
+    ignores: &ScopeIgnores,
+) -> Check {
     let scope = (|| -> Result<String> {
         let baseline = baseline
             .or(run.baseline_commit.as_deref())
@@ -165,13 +283,23 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
                 CheckoutEntry::Unsupported(_) => false,
             };
             if unchanged && run.dispatch_staged.as_ref().is_none_or(|staged| staged.contains_key(path)) {
-                dirty.remove(path);
+                dirty.tracked.remove(path);
+                dirty.untracked.remove(path);
                 pre_existing.push(path);
             } else {
                 changed.insert(path.clone());
             }
         }
-        changed.extend(dirty);
+        // Security invariant: ignore globs apply ONLY to untracked files, never tracked or committed diffs.
+        changed.extend(dirty.tracked);
+        let mut ignored_artifacts = Vec::new();
+        for path in dirty.untracked {
+            if !changed.contains(&path) && ignores.matches(&path) {
+                ignored_artifacts.push(path);
+            } else {
+                changed.insert(path);
+            }
+        }
         let violations: Vec<_> = changed.iter().filter(|f| !paths.iter().any(|p| under_prefix(f, p))).collect();
         let allowed = if paths.is_empty() {
             "none".to_owned()
@@ -181,11 +309,16 @@ pub fn scope_check(run: &Run, paths: &[String], baseline: Option<&str>, deadline
         let listed = changed.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
         let unchanged = pre_existing.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
         let short_baseline: String = baseline.chars().take(7).collect();
-        let details = format!(
+        let mut details = format!(
             "Changed files: {}.\nPre-existing and unchanged: {}.",
             if listed.is_empty() { "none" } else { &listed },
             if unchanged.is_empty() { "none" } else { &unchanged }
         );
+        if !ignored_artifacts.is_empty() {
+            let ignored =
+                ignored_artifacts.iter().map(|path| path.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
+            details.push_str(&format!("\nIgnored untracked artifacts: {ignored}."));
+        }
         anyhow::ensure!(
             violations.is_empty(),
             "{} changed outside allowed paths ({allowed}) since {short_baseline}.\n{details}",
@@ -209,17 +342,21 @@ pub fn under_prefix(path: &str, prefix: &str) -> bool {
     Path::new(path).starts_with(prefix.strip_prefix(".").unwrap_or(prefix))
 }
 
-pub fn dirty_paths(repo: &Path, deadline: Option<Instant>) -> Result<BTreeSet<String>> {
-    let mut files = BTreeSet::new();
+pub fn dirty_paths(repo: &Path, deadline: Option<Instant>) -> Result<DirtyPaths> {
+    let mut tracked = BTreeSet::new();
     for args in [
         vec!["diff", "--name-only", "--no-renames", "-z", "HEAD", "--"],
         vec!["diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD", "--"],
-        vec!["ls-files", "--others", "--exclude-standard", "-z"],
     ] {
         let listing = process::checked_bytes_until(Command::new("git").current_dir(repo).args(args), deadline)?;
-        files.extend(path_listing(&listing)?.split('\0').filter(|s| !s.is_empty()).map(str::to_owned));
+        tracked.extend(path_listing(&listing)?.split('\0').filter(|s| !s.is_empty()).map(str::to_owned));
     }
-    Ok(files)
+    let listing = process::checked_bytes_until(
+        Command::new("git").current_dir(repo).args(["ls-files", "--others", "--exclude-standard", "-z"]),
+        deadline,
+    )?;
+    let untracked = path_listing(&listing)?.split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    Ok(DirtyPaths { tracked, untracked })
 }
 
 struct RecordedLinks<'a> {
@@ -449,5 +586,139 @@ mod tests {
             error.to_string(),
             "herder cannot represent symlink target \"target-�\" for \"link\": invalid UTF-8"
         );
+    }
+
+    #[test]
+    fn glob_match_handles_double_star_single_star_and_question_mark() {
+        assert!(glob_match("**/__pycache__/**", "a/b/__pycache__/x.pyc"));
+        assert!(glob_match("**/__pycache__/**", "__pycache__/x.pyc"));
+        assert!(glob_match("**/__pycache__/**", "a/__pycache__/nested/y.pyc"));
+        assert!(!glob_match("__pycache__/**", "__pycache__"));
+        assert!(glob_match("__pycache__/**", "__pycache__/x.pyc"));
+        assert!(glob_match("**/.DS_Store", ".DS_Store"));
+        assert!(glob_match("**/.DS_Store", "sub/dir/.DS_Store"));
+        assert!(!glob_match("**/.DS_Store", "sub/.DS_Store.bak"));
+        assert!(glob_match("*.tmp", "scratch.tmp"));
+        assert!(!glob_match("*.tmp", "dir/scratch.tmp"));
+        assert!(glob_match("a/**/b", "a/b"));
+        assert!(glob_match("a/**/b", "a/x/y/b"));
+        assert!(glob_match("file?.txt", "file1.txt"));
+        assert!(!glob_match("file?.txt", "file12.txt"));
+        assert!(glob_match("**", "any/path/here.txt"));
+    }
+
+    #[test]
+    fn validate_ignore_glob_rejects_empty_nul_and_git_patterns() {
+        assert!(validate_ignore_glob("").is_err());
+        assert!(validate_ignore_glob("foo\0bar").is_err());
+        assert!(validate_ignore_glob(".git").is_err());
+        assert!(validate_ignore_glob(".git/**").is_err());
+        assert!(validate_ignore_glob("**/.git/**").is_err());
+        assert!(validate_ignore_glob("sub/.git/config").is_err());
+        assert!(validate_ignore_glob("*.tmp").is_ok());
+        assert!(validate_ignore_glob("**/.gitignore").is_ok());
+    }
+
+    fn init_git_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir.path())
+                .args([
+                    "-c",
+                    "user.name=Herder test",
+                    "-c",
+                    "user.email=herder@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join(".DS_Store"), "tracked ds store\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "baseline"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        (dir, head)
+    }
+
+    fn test_run(repo: &Path, baseline: &str) -> Run {
+        serde_json::from_value(serde_json::json!({
+            "id": "20261216-000000-0001",
+            "mode": "direct",
+            "name": "worker",
+            "repo": repo,
+            "baseline_commit": baseline,
+            "brief": repo.join("brief.md"),
+            "launch": {"state": "starting", "target": {"executor": "codex"}},
+            "attempt": 1,
+            "authorized_paths": ["src/"],
+            "verifications": [],
+            "created_at": "2026-12-16T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn scope_check_ignores_untracked_pycache_by_default_and_reports_them() {
+        let (dir, head) = init_git_repo();
+        let run = test_run(dir.path(), &head);
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn a() { 1; }\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg/__pycache__")).unwrap();
+        std::fs::write(dir.path().join("pkg/__pycache__/mod.cpython-312.pyc"), b"pyc").unwrap();
+        std::fs::create_dir_all(dir.path().join(".pytest_cache/v/cache")).unwrap();
+        std::fs::write(dir.path().join(".pytest_cache/v/cache/nodeids"), b"[]").unwrap();
+
+        let default_ignores = ScopeIgnores::new(&[], false).unwrap();
+        let check = scope_check(&run, &["src/".into()], None, None, &default_ignores);
+        assert_eq!(check.exit_code, Some(0), "{}", check.output);
+        assert!(check.output.contains("Ignored untracked artifacts:"), "{}", check.output);
+        assert!(check.output.contains("pkg/__pycache__/mod.cpython-312.pyc"), "{}", check.output);
+        assert!(check.output.contains(".pytest_cache/v/cache/nodeids"), "{}", check.output);
+    }
+
+    #[test]
+    fn scope_check_no_default_ignores_flags_untracked_pycache() {
+        let (dir, head) = init_git_repo();
+        let run = test_run(dir.path(), &head);
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn a() { 1; }\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg/__pycache__")).unwrap();
+        std::fs::write(dir.path().join("pkg/__pycache__/mod.cpython-312.pyc"), b"pyc").unwrap();
+
+        let no_ignores = ScopeIgnores::new(&[], true).unwrap();
+        let check = scope_check(&run, &["src/".into()], None, None, &no_ignores);
+        assert_eq!(check.exit_code, Some(1), "{}", check.output);
+        assert!(check.output.contains("pkg/__pycache__/mod.cpython-312.pyc changed outside allowed paths"));
+    }
+
+    #[test]
+    fn scope_check_never_ignores_tracked_file_matching_ignore_glob() {
+        let (dir, head) = init_git_repo();
+        let run = test_run(dir.path(), &head);
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn a() { 1; }\n").unwrap();
+        // Modify tracked .DS_Store (which matches the default **/.DS_Store and .DS_Store globs).
+        std::fs::write(dir.path().join(".DS_Store"), "tampered\n").unwrap();
+
+        let ignores = ScopeIgnores::new(&["**/*.rs".into()], false).unwrap();
+        let check = scope_check(&run, &["src/".into()], None, None, &ignores);
+        assert_eq!(check.exit_code, Some(1), "{}", check.output);
+        assert!(check.output.contains(".DS_Store changed outside allowed paths"), "{}", check.output);
+        assert!(!check.output.contains("Ignored untracked artifacts:"), "{}", check.output);
+
+        // Even if untrack-staged (`git rm --cached .DS_Store`) while keeping the file on disk,
+        // the tracked deletion MUST still fail scope check.
+        let out =
+            Command::new("git").current_dir(dir.path()).args(["rm", "--cached", "-q", ".DS_Store"]).output().unwrap();
+        assert!(out.status.success());
+        let check = scope_check(&run, &["src/".into()], None, None, &ignores);
+        assert_eq!(check.exit_code, Some(1), "{}", check.output);
+        assert!(check.output.contains(".DS_Store changed outside allowed paths"), "{}", check.output);
+        assert!(!check.output.contains("Ignored untracked artifacts:"), "{}", check.output);
     }
 }

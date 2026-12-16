@@ -49,10 +49,16 @@ pub(crate) fn dispatch(
     handoff: bool,
     checks: Vec<String>,
     check_timeout: Option<u32>,
+    ignore_globs: Vec<String>,
+    no_default_ignores: bool,
 ) -> Result<(Output, i32)> {
     let reject = |message: String| Ok((Output::Rejection(message), 2));
     let (extra, models) = match args::validate(&mut args, handoff, &checks) {
         Ok(validated) => validated,
+        Err(message) => return reject(message),
+    };
+    let ignores = match crate::verify::ScopeIgnores::new(&ignore_globs, no_default_ignores) {
+        Ok(ignores) => ignores,
         Err(message) => return reject(message),
     };
     let DispatchArgs {
@@ -114,7 +120,7 @@ pub(crate) fn dispatch(
         };
         let mut dispatch_dirty = std::collections::BTreeMap::new();
         let dispatch_staged = if let Some(head) = &baseline_commit {
-            for path in crate::verify::dirty_paths(&repo, None)? {
+            for path in crate::verify::dirty_paths(&repo, None)?.all() {
                 let hash = crate::verify::content_hash(&repo, &path, None)?;
                 dispatch_dirty.insert(path, hash);
             }
@@ -251,7 +257,7 @@ pub(crate) fn dispatch(
                 Err(anyhow::anyhow!("worker launch failed"))
             } else {
                 let deadline = Instant::now() + Duration::from_secs(check_timeout.unwrap_or(3600).into());
-                verify_launched_attempt(store, &id, &mut launched.run, checks, deadline)
+                verify_launched_attempt(store, &id, &mut launched.run, checks, &ignores, deadline)
             };
             let (verification, check_code) = match result {
                 Ok(verification) => {
@@ -313,6 +319,7 @@ fn verify_launched_attempt(
     id: &RunId,
     dispatched: &mut Run,
     checks: Vec<String>,
+    ignores: &crate::verify::ScopeIgnores,
     deadline: Instant,
 ) -> Result<FreshVerification> {
     let poll_interval = Duration::from_secs(5).min(deadline.saturating_duration_since(Instant::now()) / 3);
@@ -340,7 +347,7 @@ fn verify_launched_attempt(
                         );
                     }
                     drop(lock);
-                    return crate::verify::run(dispatched, vec![], checks, None, store, id, Some(deadline));
+                    return crate::verify::run(dispatched, vec![], checks, None, ignores, store, id, Some(deadline));
                 }
                 State::Failed | State::Stopped | State::Blocked => {
                     anyhow::bail!("worker settled in state {}", state.as_str());

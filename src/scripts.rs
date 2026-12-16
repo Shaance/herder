@@ -111,7 +111,10 @@ impl ScriptExecutor {
                 (cmd, suffix, Some(previous))
             }
         };
-        cmd.env_remove("REX_SESSION").env_remove("REX_BLOCK").env_remove("REX_SERVER");
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+            .env_remove("REX_SESSION")
+            .env_remove("REX_BLOCK")
+            .env_remove("REX_SERVER");
         if let Some(model) = &run.model {
             cmd.arg("--model").arg(model);
         }

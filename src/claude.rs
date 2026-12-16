@@ -118,7 +118,7 @@ pub fn launch(
     };
     let prompt = format!("{}\n\nYour last reply is your final report.\n", fs::read_to_string(brief)?);
     let mut cmd = command(profile);
-    cmd.current_dir(&run.repo).arg("--bg");
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1").current_dir(&run.repo).arg("--bg");
     if let Some(ClaudeNative { id, session_id, .. }) = previous {
         let (_, a) = identity(run, previous, profile, None)?;
         ensure!(

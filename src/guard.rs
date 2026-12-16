@@ -220,7 +220,8 @@ pub fn verify(
         }
     };
 
-    let mut scope = verify::scope_check(&run, &run.authorized_paths, None, Some(deadline));
+    let mut scope =
+        verify::scope_check(&run, &run.authorized_paths, None, Some(deadline), &verify::ScopeIgnores::none());
     let host = (scope.exit_code == Some(0)).then(|| {
         let command = check.display().to_string();
         let (exit_code, output) = match process::bounded_output(Command::new(check).current_dir(&run.repo), deadline) {
@@ -232,7 +233,7 @@ pub fn verify(
     });
     let host_passed = host.as_ref().is_some_and(|check| check.exit_code == Some(0));
     if host_passed {
-        scope = verify::scope_check(&run, &run.authorized_paths, None, Some(deadline));
+        scope = verify::scope_check(&run, &run.authorized_paths, None, Some(deadline), &verify::ScopeIgnores::none());
     }
     let passed = host_passed && scope.exit_code == Some(0);
     let verdict = if passed { Verdict::Pass } else { Verdict::Fail };
