@@ -31,6 +31,7 @@ struct DeadlineContext {
     sd: SoftDeadline,
     started: Instant,
     json_output: bool,
+    source: ScriptSource,
 }
 
 impl DeadlineContext {
@@ -64,14 +65,14 @@ impl DeadlineContext {
                     let stop_result = (|| -> Result<Option<Observation>> {
                         let (guard, loaded) = runs::lock_for_mutation(store, id)?;
                         *run = loaded;
-                        let current = runs::observe(run, Some(&guard.locked));
+                        let current = runs::observe_until(run, Some(&guard.locked), None, self.source);
                         if !matches!(current.state(), State::Running | State::Blocked) {
                             return Ok(Some(current));
                         }
                         if !self.json_output {
                             eprintln!("{id}: soft deadline reached; stopping worker");
                         }
-                        Ok(Some(runs::stop(run, &guard.locked)?))
+                        Ok(Some(runs::stop_with_source(run, &guard.locked, self.source)?))
                     })();
                     match stop_result {
                         Ok(Some(obs)) => {
@@ -102,7 +103,7 @@ impl DeadlineContext {
                 let wrap_result = (|| -> Result<Option<Observation>> {
                     let (guard, loaded) = runs::lock_for_mutation(store, id)?;
                     *run = loaded;
-                    let current = runs::observe(run, Some(&guard.locked));
+                    let current = runs::observe_until(run, Some(&guard.locked), None, self.source);
                     if current.state() != State::Stopped {
                         return Ok(Some(current));
                     }
@@ -114,7 +115,16 @@ impl DeadlineContext {
                         eprintln!("{id}: starting bounded wrap-up attempt {next_attempt} ({remaining_grace}s grace)");
                     }
                     let overrides = runs::ResumeOverrides { time_limit: Some(remaining_grace), ..Default::default() };
-                    Ok(Some(runs::resume(run, &wrapup_path, None, overrides, &guard.locked)?))
+                    match runs::resume_with_source(run, &wrapup_path, None, overrides, &guard.locked, self.source) {
+                        Ok(obs) => Ok(Some(obs)),
+                        Err(error) => {
+                            if let Ok(reloaded) = guard.locked.load() {
+                                *run = reloaded;
+                            }
+                            *observation = runs::observe_until(run, Some(&guard.locked), None, self.source);
+                            Err(error)
+                        }
+                    }
                 })();
                 match wrap_result {
                     Ok(Some(obs)) => {
@@ -126,7 +136,11 @@ impl DeadlineContext {
                         if !self.json_output {
                             eprintln!("{id}: wrap-up resume failed: {error:#}");
                         }
-                        *phase = DeadlinePhase::HardKilled;
+                        *phase = if matches!(observation.state(), State::Starting | State::Running | State::Blocked) {
+                            DeadlinePhase::WrapUpRunning { hard_deadline }
+                        } else {
+                            DeadlinePhase::HardKilled
+                        };
                     }
                 }
             } else if matches!(observation.state(), State::Starting | State::Running | State::Blocked)
@@ -150,18 +164,18 @@ impl DeadlineContext {
         let result = (|| -> Result<Observation> {
             let (guard, loaded) = runs::lock_for_mutation(store, id)?;
             *run = loaded;
-            let current = runs::observe(run, Some(&guard.locked));
+            let current = runs::observe_until(run, Some(&guard.locked), None, self.source);
             if !matches!(current.state(), State::Starting | State::Running | State::Blocked) {
                 return Ok(current);
             }
             if !self.json_output {
                 eprintln!("{id}: wrap-up grace expired; forcing hard stop");
             }
-            let _ = runs::stop(run, &guard.locked);
+            let _ = runs::stop_with_source(run, &guard.locked, self.source);
             let _ = crate::scripts::hard_kill_stopped(run);
             let settle_deadline = Instant::now() + Duration::from_millis(500);
             loop {
-                let obs = runs::observe(run, Some(&guard.locked));
+                let obs = runs::observe_until(run, Some(&guard.locked), None, self.source);
                 if matches!(obs.state(), State::Stopped | State::Finished | State::Failed)
                     || Instant::now() >= settle_deadline
                 {
@@ -317,7 +331,7 @@ pub(crate) fn wait(
     let mut previous = vec![None; ids.len()];
     let mut reported = vec![None; ids.len()];
     let mut phases: Vec<DeadlinePhase> = (0..ids.len()).map(|_| DeadlinePhase::Normal).collect();
-    let deadline_ctx = soft_deadline.map(|sd| DeadlineContext { sd, started, json_output });
+    let deadline_ctx = soft_deadline.map(|sd| DeadlineContext { sd, started, json_output, source });
     loop {
         let mut data = Vec::with_capacity(ids.len());
         let (mut settled, mut finished, mut unknown) = (0, 0, false);

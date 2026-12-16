@@ -3,7 +3,7 @@ use crate::{
         Executor, Intent, Launch, LaunchPhase, Native, Observation, ProcessIdentity, Run, ScriptNative, State, Target,
         UnknownCause, UnknownError,
     },
-    process::{Script, ScriptSource, on_path, output, query, script, script_from},
+    process::{Script, ScriptSource, on_path, output, query, script_from},
     store::LockedRun,
 };
 use anyhow::{Context, Result, ensure};
@@ -97,16 +97,22 @@ impl ScriptExecutor {
             fs::read_to_string(dir.join(self.identity_file))?.trim().into(),
         )
     }
-    pub fn launch(&self, run: &Run, dir: &Path, phase: LaunchPhase<'_, ScriptNative>) -> Result<Option<ScriptNative>> {
+    pub fn launch(
+        &self,
+        run: &Run,
+        dir: &Path,
+        phase: LaunchPhase<'_, ScriptNative>,
+        source: ScriptSource,
+    ) -> Result<Option<ScriptNative>> {
         let (mut cmd, suffix, previous) = match phase {
             LaunchPhase::Initial => {
-                let mut cmd = script(self.launch_script);
+                let mut cmd = script_from(self.launch_script, source);
                 cmd.arg(&run.repo).arg(&run.brief).arg(dir).args(self.launch_separator);
                 (cmd, run.suffix(), None)
             }
             LaunchPhase::Resume { previous, delta } => {
                 let suffix = run.launch_attempt().to_string();
-                let mut cmd = script(self.resume_script.context("executor has no resume script")?);
+                let mut cmd = script_from(self.resume_script.context("executor has no resume script")?, source);
                 cmd.arg(dir).arg(&run.repo).arg(delta).arg(&suffix).arg("--");
                 (cmd, suffix, Some(previous))
             }

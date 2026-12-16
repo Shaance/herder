@@ -373,6 +373,72 @@ fn verify_reuses_user_collector_from_same_goal() {
 }
 
 #[test]
+fn verify_reuses_check_commands_between_direct_and_worktree_runs_in_same_repo() {
+    let mut f = Fixture::new();
+
+    // Direction 1: direct run -> worktree run in same repo & goal.
+    let direct_a =
+        f.dispatch("codex", &["--goal", "goal-a", "--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    let wt_a = f.dispatch("codex", &["--goal", "goal-a", "--path", "src/", "--worktree"], 0)["data"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wt_a_dir = PathBuf::from(f.record(&wt_a)["repo"].as_str().unwrap());
+    f.status("exited", "COMPLETED");
+    f.write_repo("src/direct_a.rs", "direct edit\n");
+    fs::create_dir_all(wt_a_dir.join("src")).unwrap();
+    fs::write(wt_a_dir.join("src/wt_a.rs"), "worktree edit\n").unwrap();
+
+    f.call(&["verify", &direct_a, "--check", "printf from-direct"], 0);
+    let out = f.cmd().args(["verify", &wt_a]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8(out.stdout).unwrap().lines().any(|line| line == format!("checks: reused from {direct_a}")),
+        "worktree run should reuse check command from direct run"
+    );
+    let wt_a_checks = f.record(&wt_a)["verifications"][0]["checks"].as_array().unwrap().clone();
+    assert_eq!(wt_a_checks.len(), 3, "{wt_a_checks:?}");
+    assert_eq!(wt_a_checks[2]["command"], "printf from-direct");
+
+    // Direction 2: worktree run -> direct run in same repo & goal.
+    let wt_b = f.dispatch("codex", &["--goal", "goal-b", "--path", "src/", "--worktree"], 0)["data"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wt_b_dir = PathBuf::from(f.record(&wt_b)["repo"].as_str().unwrap());
+    let direct_b =
+        f.dispatch("codex", &["--goal", "goal-b", "--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.status("exited", "COMPLETED");
+    fs::create_dir_all(wt_b_dir.join("src")).unwrap();
+    fs::write(wt_b_dir.join("src/wt_b.rs"), "worktree edit b\n").unwrap();
+    f.write_repo("src/direct_b.rs", "direct edit b\n");
+
+    f.call(&["verify", &wt_b, "--check", "printf from-worktree"], 0);
+    let out = f.cmd().args(["verify", &direct_b]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8(out.stdout).unwrap().lines().any(|line| line == format!("checks: reused from {wt_b}")),
+        "direct run should reuse check command from worktree run"
+    );
+    let direct_b_checks = f.record(&direct_b)["verifications"][0]["checks"].as_array().unwrap().clone();
+    assert_eq!(direct_b_checks.len(), 3, "{direct_b_checks:?}");
+    assert_eq!(direct_b_checks[2]["command"], "printf from-worktree");
+
+    // Foreign repository with the same goal must not reuse commands.
+    f.repo = f.root.join("foreign-repo");
+    fs::create_dir(&f.repo).unwrap();
+    f.git(&["init", "-q"]);
+    f.git(&["commit", "--allow-empty", "-qm", "baseline"]);
+    let foreign =
+        f.dispatch("codex", &["--goal", "goal-a", "--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.status("exited", "COMPLETED");
+    f.write_repo("src/foreign.rs", "foreign edit\n");
+    let foreign_verified = f.call(&["verify", &foreign], 0);
+    let foreign_checks = foreign_verified["data"]["run"]["verifications"][0]["checks"].as_array().unwrap();
+    assert_eq!(foreign_checks.len(), 2, "{foreign_checks:?}");
+}
+
+#[test]
 fn script_launch_and_resume_do_not_inherit_rex_environment() {
     for (executor, owner, suffix) in [("vibe", "vibe-implementer", "vibe"), ("codex", "codex-implementer", "classic")] {
         let f = Fixture::new();
@@ -1548,4 +1614,32 @@ fn dispatch_worktree_launch_failure_cleans_up_staged_worktree_and_supports_expli
         2,
     );
     assert_eq!(rej["data"]["message"], "--worktree cannot be combined with --accept-with");
+}
+
+#[test]
+fn dispatch_worktree_launch_failure_preserves_worktree_managed_when_remove_fails() {
+    let f = Fixture::new();
+    // Lock the newly created worktree inside launch_classic so `git worktree remove --force` fails.
+    f.script(
+        "codex-implementer",
+        "launch_classic",
+        &format!("git -C '{}' worktree lock \"$1\"\necho 'launch boom' >&2\nexit 1", f.repo.display()),
+    );
+    let failed = f.dispatch("codex", &["--worktree"], 1);
+    let failed_id = failed["data"]["run_id"].as_str().unwrap();
+    let failed_rec = f.record(failed_id);
+    let wt_path = PathBuf::from(failed_rec["repo"].as_str().unwrap());
+
+    assert_eq!(failed_rec["launch"]["state"], "failed");
+    assert!(wt_path.is_dir(), "locked worktree should still exist on disk");
+    assert_eq!(
+        failed_rec["worktree_managed"], true,
+        "worktree_managed must stay true when immediate cleanup fails so herder clean can retry"
+    );
+
+    // Once unlocked, `herder clean` can remove the leaked worktree and flip worktree_managed to false.
+    f.git(&["worktree", "unlock", wt_path.to_str().unwrap()]);
+    let cleaned = f.call(&["clean", failed_id], 0);
+    assert_eq!(cleaned["data"]["run"]["worktree_managed"], false, "{cleaned}");
+    assert!(!wt_path.exists(), "worktree {} still exists after clean", wt_path.display());
 }

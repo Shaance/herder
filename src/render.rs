@@ -163,17 +163,9 @@ fn human(output: &Output) {
                         ListEntry::Incomplete { .. } => {
                             eprintln!("listing incomplete: some run records could not be read")
                         }
-                        ListEntry::Run { run, observation, .. } => println!(
-                            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                            run.id,
-                            if run.name == run.id { "-" } else { &run.name }.escape_debug(),
-                            run.goal.as_deref().unwrap_or("-").escape_debug(),
-                            run.launch.target().executor().as_str(),
-                            observation.state().as_str(),
-                            run.launch_attempt(),
-                            run.model.as_deref().unwrap_or("-").escape_debug(),
-                            run.requested_effort.as_deref().unwrap_or("-").escape_debug()
-                        ),
+                        ListEntry::Run { run, observation, .. } => {
+                            println!("{}", tsv_run_row(run, observation.state()));
+                        }
                     }
                 }
             }
@@ -289,7 +281,7 @@ fn human(output: &Output) {
                 } else {
                     println!("latest verdict: {}", latest.map(|v| v.as_str()).unwrap_or("none"));
                 }
-                println!("requested effort: {}", run.requested_effort.as_deref().unwrap_or("-").escape_debug());
+                println!("{}", status_effort_line(run));
                 match tail {
                     Some(Tail::Unavailable(_, message) | Tail::NoStream(message)) => println!("{message}"),
                     Some(Tail::Lines(path, lines)) => {
@@ -344,6 +336,34 @@ fn paint(text: &str, code: &str, enabled: bool) -> String {
     if enabled && !code.is_empty() { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_owned() }
 }
 
+fn tsv_run_row(run: &Run, state: State) -> String {
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        run.id,
+        if run.name == run.id { "-" } else { &run.name }.escape_debug(),
+        run.goal.as_deref().unwrap_or("-").escape_debug(),
+        run.launch.target().executor().as_str(),
+        state.as_str(),
+        run.launch_attempt(),
+        run.model.as_deref().unwrap_or("-").escape_debug(),
+        run.effective_effort().unwrap_or("-").escape_debug()
+    )
+}
+
+fn status_effort_line(run: &Run) -> String {
+    let effective = run.effective_effort();
+    let initial = run.requested_effort.as_deref();
+    if effective != initial {
+        format!(
+            "requested effort: {} (initial: {})",
+            effective.unwrap_or("-").escape_debug(),
+            initial.unwrap_or("-").escape_debug()
+        )
+    } else {
+        format!("requested effort: {}", effective.unwrap_or("-").escape_debug())
+    }
+}
+
 fn terminal_run_row(run: &Run, state: State, verification: &ObservedVerification) -> [String; 9] {
     let verdict = verification.label();
     [
@@ -355,7 +375,7 @@ fn terminal_run_row(run: &Run, state: State, verification: &ObservedVerification
         run.launch_attempt().to_string(),
         if verification.kind == "protected" { format!("host {verdict}") } else { verdict.into() },
         run.model.as_deref().unwrap_or("-").escape_debug().to_string(),
-        run.requested_effort.as_deref().unwrap_or("-").escape_debug().to_string(),
+        run.effective_effort().unwrap_or("-").escape_debug().to_string(),
     ]
 }
 
@@ -474,6 +494,38 @@ mod tests {
         assert_eq!(&row[6..], &["unchecked", "-", "xhigh"]);
         run.accept_with = Some("check".into());
         assert_eq!(terminal_run_row(&run, State::Starting, &run.observed_verification())[6], "host unchecked");
+    }
+
+    #[test]
+    fn ls_and_status_render_effective_effort_for_resumed_attempt_overrides() {
+        let mut run: Run = serde_json::from_value(json!({
+            "id": "1", "name": "review", "repo": ".", "brief": "brief.md",
+            "launch": {"state": "starting", "target": {"executor": "codex"}},
+            "attempt": 2, "requested_effort": "high",
+            "attempt_overrides": { "2": { "effort": "low" } },
+            "authorized_paths": [],
+            "verifications": [], "created_at": "2026-11-23"
+        }))
+        .unwrap();
+        let row = terminal_run_row(&run, State::Running, &run.observed_verification());
+        assert_eq!(row[8], "low");
+        assert_eq!(tsv_run_row(&run, State::Running), "1\treview\t-\tcodex\trunning\t2\t-\tlow");
+        assert_eq!(status_effort_line(&run), "requested effort: low (initial: high)");
+        // JSON wire field stays attempt 1's requested_effort untouched.
+        assert_eq!(json!(&run)["requested_effort"], "high");
+
+        // When attempt 1 had no explicit effort and attempt 2 overrides it.
+        run.requested_effort = None;
+        assert_eq!(terminal_run_row(&run, State::Running, &run.observed_verification())[8], "low");
+        assert_eq!(tsv_run_row(&run, State::Running), "1\treview\t-\tcodex\trunning\t2\t-\tlow");
+        assert_eq!(status_effort_line(&run), "requested effort: low (initial: -)");
+
+        // When attempt 2 has no effort override, initial requested_effort is shown without parenthetical.
+        run.requested_effort = Some("high".into());
+        run.attempt_overrides.clear();
+        assert_eq!(terminal_run_row(&run, State::Running, &run.observed_verification())[8], "high");
+        assert_eq!(tsv_run_row(&run, State::Running), "1\treview\t-\tcodex\trunning\t2\t-\thigh");
+        assert_eq!(status_effort_line(&run), "requested effort: high");
     }
 
     #[test]

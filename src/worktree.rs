@@ -28,6 +28,11 @@ impl PendingWorktree {
     pub fn defuse(&mut self) -> CreatedWorktree {
         self.worktree.take().expect("pending worktree already defused")
     }
+
+    pub fn remove_now(mut self) -> Result<()> {
+        let wt = self.worktree.take().expect("pending worktree already consumed");
+        remove(&wt.source_repo, &wt.path)
+    }
 }
 
 impl Drop for PendingWorktree {
@@ -81,5 +86,69 @@ pub fn remove(source_repo: &Path, worktree_path: &Path) -> Result<()> {
             }
             Err(error).with_context(|| format!("remove worktree {}", worktree_path.display()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_git_repo(dir: &Path) -> String {
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args([
+                    "-c",
+                    "user.name=Herder test",
+                    "-c",
+                    "user.email=herder@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "--allow-empty", "-qm", "baseline"]);
+        git(&["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn pending_worktree_remove_now_returns_ok_on_success_and_err_when_locked() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let state = root.path().join("state");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let repo = fs::canonicalize(&repo).unwrap();
+        let head = init_git_repo(&repo);
+
+        // Happy path: remove_now removes the worktree and returns Ok(()).
+        let store = crate::store::Store::at(state.clone()).unwrap();
+        let (id1, _staged1) = store.create().unwrap();
+        let wt1 = create(&repo, &state, &id1, &head).unwrap();
+        let path1 = wt1.path().to_path_buf();
+        assert!(path1.is_dir());
+        wt1.remove_now().unwrap();
+        assert!(!path1.exists());
+
+        // Failure path: locked worktree makes remove_now return Err and leaves directory intact.
+        let (id2, _staged2) = store.create().unwrap();
+        let wt2 = create(&repo, &state, &id2, &head).unwrap();
+        let path2 = wt2.path().to_path_buf();
+        let lock = Command::new("git").arg("-C").arg(&repo).args(["worktree", "lock"]).arg(&path2).output().unwrap();
+        assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
+        assert!(wt2.remove_now().is_err());
+        assert!(path2.is_dir());
+
+        // Clean up the locked worktree so TempDir teardown is tidy.
+        let unlock =
+            Command::new("git").arg("-C").arg(&repo).args(["worktree", "unlock"]).arg(&path2).output().unwrap();
+        assert!(unlock.status.success(), "{}", String::from_utf8_lossy(&unlock.stderr));
+        remove(&repo, &path2).unwrap();
+        assert!(!path2.exists());
     }
 }

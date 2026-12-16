@@ -82,11 +82,7 @@ pub fn run(
                 .flatten()
                 .filter_map(|id| store.load(&id).ok())
                 .filter(|other| {
-                    other.id != run.id
-                        && other.goal.as_ref() == Some(goal)
-                        && (other.repo == run.repo
-                            || (run.worktree.source_repo().is_some()
-                                && other.worktree.source_repo() == run.worktree.source_repo()))
+                    other.id != run.id && other.goal.as_ref() == Some(goal) && other.source_root() == run.source_root()
                 })
                 .filter_map(|other| {
                     other.verifications.into_iter().rfind(|v| !user_checks(v).is_empty()).map(|v| (other.id, v))

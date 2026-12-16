@@ -192,7 +192,7 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
             continue;
         };
         let preview = match store.load(&id) {
-            Ok(run) if run.repo == repo && run.goal.as_deref() == Some(&goal) => run,
+            Ok(run) if run.matches_repo(&repo) && run.goal.as_deref() == Some(&goal) => run,
             Ok(_) => continue,
             Err(_) => {
                 incomplete = true;

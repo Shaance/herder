@@ -761,6 +761,75 @@ touch "$root/worker-exiting""#,
 }
 
 #[test]
+fn wait_run_dir_soft_deadline_honors_embedded_script_isolation() {
+    let (f, _) = setup();
+    fs::remove_file(f.bin.join("kill")).unwrap();
+    f.executable(
+        &f.bin.join("codex"),
+        r#"trap 'exit 143' TERM
+resume=0
+report=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) report="$2"; shift 2;;
+    resume) resume=1; shift;;
+    *) shift;;
+  esac
+done
+printf '%s\n' '{"type":"thread.started","thread_id":"stub-thread"}'
+if [ "$resume" -eq 1 ]; then
+  printf '%s\n' 'embedded wrap-up report' > "$report"
+  printf '%s\n' '{"type":"turn.completed"}'
+  exit 0
+fi
+i=0
+while [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done"#,
+    );
+    let out = f
+        .cmd()
+        .env_remove("HERDER_SKILLS_DIR")
+        .args(["dispatch", "--executor", "codex", "--repo", ".", "--json", "--brief"])
+        .arg(f.root.join("brief.md"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let dispatch: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = dispatch["data"]["run_id"].as_str().unwrap();
+    let dir = f.dir(id).canonicalize().unwrap();
+
+    // Point HERDER_SKILLS_DIR at broken override scripts; --run-dir must stay strictly embedded.
+    f.script("codex-implementer", "status_classic", "touch \"$HERDER_SKILLS_DIR/decoy-status-called\"; exit 1");
+    f.script("codex-implementer", "resume_classic", "touch \"$HERDER_SKILLS_DIR/decoy-resume-called\"; exit 1");
+
+    let waited = f
+        .cmd()
+        .args([
+            "wait",
+            "--run-dir",
+            dir.to_str().unwrap(),
+            "--soft-deadline",
+            "1",
+            "--wrap-up",
+            "--wrap-up-grace",
+            "10",
+            "--timeout",
+            "12",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&waited.stdout);
+    let stderr = String::from_utf8_lossy(&waited.stderr);
+    assert!(waited.status.success(), "status={:?}\nstdout={stdout}\nstderr={stderr}", waited.status);
+    let result: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(result["data"]["runs"][0]["state"], "finished", "{result}");
+    assert_eq!(f.record(id)["attempt"], 2);
+    assert_eq!(fs::read_to_string(dir.join("final2.md")).unwrap(), "embedded wrap-up report\n");
+    assert!(!f.skills.join("decoy-status-called").exists(), "status override script was invoked under --run-dir");
+    assert!(!f.skills.join("decoy-resume-called").exists(), "resume override script was invoked under --run-dir");
+}
+
+#[test]
 fn checked_codex_requires_the_latest_complete_turn_event_even_with_a_report() {
     for (events, checked_code, legacy_state) in [
         ("", 1, "finished"),

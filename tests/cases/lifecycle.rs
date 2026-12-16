@@ -530,3 +530,23 @@ fi"#,
         f.call(&["wait", &id, "--wrap-up"], 2);
     }
 }
+
+#[test]
+fn wait_soft_deadline_wrap_up_resume_error_reports_persisted_state_not_stale_stopped() {
+    let f = Fixture::new();
+    let id = f.launch("codex");
+    fs::write(f.skills.join("ps"), format!("codex -o {}\n", f.dir(&id).join("final.md").display())).unwrap();
+    f.script("codex-implementer", "resume_classic", "echo 'wrap-up resume exploded' >&2; exit 1");
+
+    let result =
+        f.call(&["wait", &id, "--soft-deadline", "1", "--wrap-up", "--wrap-up-grace", "1", "--timeout", "2"], 1);
+
+    let record = f.record(&id);
+    assert_eq!(record["launch"]["state"], "pending_resume", "{record}");
+    assert_eq!(record["launch"]["attempt"], 2, "{record}");
+    assert!(record["launch"]["error"]["message"].as_str().unwrap().contains("wrap-up resume exploded"), "{record}");
+
+    assert_eq!(result["data"]["runs"][0]["state"], "unknown", "{result}");
+    assert_eq!(result["data"]["runs"][0]["progress"]["cause"], "unconfirmed", "{result}");
+    assert_eq!(result["data"]["message"], "unknown state at timeout: inspect run evidence", "{result}");
+}

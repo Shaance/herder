@@ -212,11 +212,15 @@ fn launch_staged(
 ) -> (Launched, i32) {
     let outcome = match runs::launch(&mut run, LaunchPhase::Initial, locked) {
         Err(error) => {
-            if matches!(run.launch, Launch::Failed { .. }) && pending_wt.is_some() {
+            if matches!(run.launch, Launch::Failed { .. })
+                && let Some(wt) = pending_wt.take()
+            {
                 // Worker never started; clean up the staged worktree immediately.
-                drop(pending_wt.take());
-                run.worktree.mark_removed();
-                let _ = locked.save(&run);
+                // Keep `worktree_managed` active if removal fails so `herder clean` can retry later.
+                if wt.remove_now().is_ok() {
+                    run.worktree.mark_removed();
+                    let _ = locked.save(&run);
+                }
             } else if let Some(mut wt) = pending_wt.take() {
                 wt.defuse();
             }

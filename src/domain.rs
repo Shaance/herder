@@ -596,6 +596,9 @@ pub struct Run {
     pub created_at: String,
 }
 impl Run {
+    pub fn source_root(&self) -> &Path {
+        self.worktree.source_repo().unwrap_or(self.repo.as_path())
+    }
     pub fn matches_repo(&self, scope: &Path) -> bool {
         self.repo == scope || self.worktree.source_repo() == Some(scope)
     }

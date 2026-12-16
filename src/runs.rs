@@ -31,14 +31,25 @@ pub fn lock_for_mutation(store: &Store, id: &RunId) -> Result<(MutationLock, Run
 }
 
 pub fn launch(run: &mut Run, phase: LaunchPhase<'_>, store: &LockedRun) -> Result<()> {
+    launch_with_source(run, phase, store, ScriptSource::Configured)
+}
+
+pub fn launch_with_source(
+    run: &mut Run,
+    phase: LaunchPhase<'_>,
+    store: &LockedRun,
+    source: ScriptSource,
+) -> Result<()> {
     let target = run.launch.target();
     let outcome = match phase {
         LaunchPhase::Initial => match ScriptExecutor::for_executor(target.executor()) {
-            Some(executor) => executor.launch(run, &store.dir, LaunchPhase::Initial).map(|n| n.map(Native::Script)),
+            Some(executor) => {
+                executor.launch(run, &store.dir, LaunchPhase::Initial, source).map(|n| n.map(Native::Script))
+            }
             None => claude::launch(run, target.profile(), LaunchPhase::Initial, store).map(|n| Some(Native::Claude(n))),
         },
         LaunchPhase::Resume { previous: Native::Script(previous), delta } => ScriptExecutor::for_script(previous)
-            .launch(run, &store.dir, LaunchPhase::Resume { previous, delta })
+            .launch(run, &store.dir, LaunchPhase::Resume { previous, delta }, source)
             .map(|n| n.map(Native::Script)),
         LaunchPhase::Resume { previous: Native::Claude(previous), delta } => {
             claude::launch(run, previous.profile.as_deref(), LaunchPhase::Resume { previous, delta }, store)
@@ -272,7 +283,11 @@ fn observe_with_deadlines(
     })
 }
 pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
-    let observed = observe(run, Some(store));
+    stop_with_source(run, store, ScriptSource::Configured)
+}
+
+pub fn stop_with_source(run: &mut Run, store: &LockedRun, source: ScriptSource) -> Result<Observation> {
+    let observed = observe_until(run, Some(store), None, source);
     ensure!(matches!(observed.state(), State::Running | State::Blocked), "cannot stop: {observed}");
     let script_worker = match &run.launch {
         Launch::PendingResume { previous: Native::Claude(native), .. }
@@ -286,7 +301,7 @@ pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
         }
         Launch::Launched { native: Native::Script(_), .. } => {
             if !scripts::stop(run, store)? {
-                let mut observed = observe(run, Some(store));
+                let mut observed = observe_until(run, Some(store), None, source);
                 observed
                     .prefix_evidence("Child processes could not be checked because the worker had already exited.\n");
                 return Ok(observed);
@@ -316,7 +331,7 @@ pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
             Some(ObservationStore::Write(store)),
             script_worker.then_some(observe_by),
             None,
-            ScriptSource::Configured,
+            source,
         );
         if observed.state() == State::Stopped
             || (script_worker && matches!(observed.state(), State::Finished | State::Failed | State::Unknown))
@@ -393,6 +408,17 @@ pub fn resume(
     overrides: ResumeOverrides,
     store: &LockedRun,
 ) -> Result<Observation> {
+    resume_with_source(run, delta, request_id, overrides, store, ScriptSource::Configured)
+}
+
+pub fn resume_with_source(
+    run: &mut Run,
+    delta: &Path,
+    request_id: Option<&str>,
+    overrides: ResumeOverrides,
+    store: &LockedRun,
+    source: ScriptSource,
+) -> Result<Observation> {
     let executor = run.launch.target().executor();
     ensure!(executor != Executor::Agy, "agy does not support resume; dispatch a new run");
     if let Some(id) = request_id {
@@ -417,7 +443,7 @@ pub fn resume(
             recorded_overrides == resolved_overrides,
             "request id {request_id:?} already owns attempt {attempt} with different resume overrides"
         );
-        return Ok(observe(run, Some(store)));
+        return Ok(observe_until(run, Some(store), None, source));
     }
     ensure!(!contents.is_empty(), "delta brief missing or empty");
     let dir = &store.dir;
@@ -440,8 +466,7 @@ pub fn resume(
         match &previous {
             Native::Claude(native) => settled(claude::query(run, native.profile.as_deref(), None)?.0)?,
             Native::Script(native) => {
-                let (observed, identity) =
-                    ScriptExecutor::for_script(native).query(run, dir, None, None, ScriptSource::Configured)?;
+                let (observed, identity) = ScriptExecutor::for_script(native).query(run, dir, None, None, source)?;
                 settled(observed)?;
                 let recorded = identity?;
                 let (pid, id) = recorded.process();
@@ -462,7 +487,7 @@ pub fn resume(
         }
         (previous, attempt)
     } else {
-        let observed = observe(run, Some(store));
+        let observed = observe_until(run, Some(store), None, source);
         ensure!(
             matches!(observed.state(), State::Finished | State::Failed | State::Stopped),
             "cannot resume: {observed}"
@@ -500,8 +525,8 @@ pub fn resume(
         Native::Claude(_) => None,
     };
     store.save(run)?;
-    launch(run, LaunchPhase::Resume { previous: &native, delta: &delta }, store)?;
-    let observed = observe(run, Some(store));
+    launch_with_source(run, LaunchPhase::Resume { previous: &native, delta: &delta }, store, source)?;
+    let observed = observe_until(run, Some(store), None, source);
     // The stream can gain its opening event between the launch gate and observation.
     if matches!(native, Native::Script(ScriptNative::Codex { .. }))
         && matches!(run.launch, Launch::PendingResume { .. })

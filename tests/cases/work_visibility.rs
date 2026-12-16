@@ -451,3 +451,45 @@ fn compact_work_history_keeps_recent_native_observations_at_the_probe_limit() {
     }
     assert_eq!(data["history"], json!({"terminal":0,"uninspected":14}));
 }
+
+#[test]
+fn work_show_link_and_update_find_worktree_runs_via_source_repo() {
+    let mut f = work_fixture();
+    let goal = "wt-work";
+    work(&f, &["assign", goal, "--task", "implement in worktree", "--owner", "coordinator"], 0);
+    let dispatched = f.dispatch("codex", &["--goal", goal, "--worktree"], 0);
+    let id = dispatched["data"]["run_id"].as_str().unwrap();
+    let rec = f.record(id);
+    assert_eq!(rec["source_repo"], json!(f.repo));
+    assert_ne!(rec["repo"], json!(f.repo));
+
+    let shown = &work(&f, &["show", goal], 0)["data"];
+    assert_eq!(shown["runs"].as_array().unwrap().len(), 1, "{shown}");
+    assert_eq!(shown["runs"][0]["id"], id);
+    assert_eq!(shown["runs"][0]["observation"]["state"], "running");
+
+    work(&f, &["link", goal, "--revision", "1", "--run", id, "--attempt", "1"], 0);
+    work(&f, &["update", id, "--attempt", "1", "--actor", "worker", "--step", "editing in worktree"], 0);
+
+    let linked = &work(&f, &["show", goal], 0)["data"];
+    assert_eq!(linked["assignment"]["link"]["run_id"], id);
+    assert_eq!(linked["assignment"]["link_status"], "current");
+    assert_eq!(linked["runs"][0]["step"]["text"], "editing in worktree");
+    assert_eq!(linked["next_action"], json!({"kind":"none","owner":null}));
+
+    // An unrelated checkout still cannot see, link, or update the worktree run.
+    f.repo = f.root.join("other-checkout");
+    fs::create_dir(&f.repo).unwrap();
+    f.git(&["init", "-q"]);
+    f.git(&["commit", "--allow-empty", "-qm", "baseline"]);
+    assert_eq!(work(&f, &["show", goal], 0)["data"]["runs"], json!([]));
+    work(&f, &["assign", goal, "--task", "other", "--owner", "coordinator"], 0);
+    assert_eq!(
+        work(&f, &["link", goal, "--revision", "1", "--run", id, "--attempt", "1"], 1)["data"]["outcome"],
+        "not_found"
+    );
+    assert_eq!(
+        work(&f, &["update", id, "--attempt", "1", "--actor", "worker", "--step", "nope"], 1)["data"]["outcome"],
+        "not_found"
+    );
+}
