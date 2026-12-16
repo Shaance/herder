@@ -62,17 +62,16 @@ impl DeadlineContext {
                 };
                 if self.started.elapsed() >= self.sd.soft_after + vibe_buffer {
                     let stop_result = (|| -> Result<Option<Observation>> {
-                        let _lifecycle = crate::claude::lock_lifecycle(store, id)?;
-                        let locked = store.lock(id)?;
-                        *run = locked.load()?;
-                        let current = runs::observe(run, Some(&locked));
+                        let (guard, loaded) = runs::lock_for_mutation(store, id)?;
+                        *run = loaded;
+                        let current = runs::observe(run, Some(&guard.locked));
                         if !matches!(current.state(), State::Running | State::Blocked) {
                             return Ok(Some(current));
                         }
                         if !self.json_output {
                             eprintln!("{id}: soft deadline reached; stopping worker");
                         }
-                        Ok(Some(runs::stop(run, &locked)?))
+                        Ok(Some(runs::stop(run, &guard.locked)?))
                     })();
                     match stop_result {
                         Ok(Some(obs)) => {
@@ -101,22 +100,21 @@ impl DeadlineContext {
                 && Instant::now() < hard_deadline
             {
                 let wrap_result = (|| -> Result<Option<Observation>> {
-                    let _lifecycle = crate::claude::lock_lifecycle(store, id)?;
-                    let locked = store.lock(id)?;
-                    *run = locked.load()?;
-                    let current = runs::observe(run, Some(&locked));
+                    let (guard, loaded) = runs::lock_for_mutation(store, id)?;
+                    *run = loaded;
+                    let current = runs::observe(run, Some(&guard.locked));
                     if current.state() != State::Stopped {
                         return Ok(Some(current));
                     }
                     let next_attempt = run.attempt.checked_add(1).unwrap_or(run.attempt);
-                    let wrapup_path = locked.dir.join(format!("wrapup{next_attempt}.md"));
+                    let wrapup_path = guard.locked.dir.join(format!("wrapup{next_attempt}.md"));
                     store::atomic(&wrapup_path, WRAP_UP_BRIEF.as_bytes())?;
                     let remaining_grace = hard_deadline.saturating_duration_since(Instant::now()).as_secs().max(1);
                     if !self.json_output {
                         eprintln!("{id}: starting bounded wrap-up attempt {next_attempt} ({remaining_grace}s grace)");
                     }
                     let overrides = runs::ResumeOverrides { time_limit: Some(remaining_grace), ..Default::default() };
-                    Ok(Some(runs::resume(run, &wrapup_path, None, overrides, &locked)?))
+                    Ok(Some(runs::resume(run, &wrapup_path, None, overrides, &guard.locked)?))
                 })();
                 match wrap_result {
                     Ok(Some(obs)) => {
@@ -150,21 +148,20 @@ impl DeadlineContext {
 
     fn hard_kill(&self, store: &Store, id: &RunId, run: &mut Run, observation: &mut Observation) {
         let result = (|| -> Result<Observation> {
-            let _lifecycle = crate::claude::lock_lifecycle(store, id)?;
-            let locked = store.lock(id)?;
-            *run = locked.load()?;
-            let current = runs::observe(run, Some(&locked));
+            let (guard, loaded) = runs::lock_for_mutation(store, id)?;
+            *run = loaded;
+            let current = runs::observe(run, Some(&guard.locked));
             if !matches!(current.state(), State::Starting | State::Running | State::Blocked) {
                 return Ok(current);
             }
             if !self.json_output {
                 eprintln!("{id}: wrap-up grace expired; forcing hard stop");
             }
-            let _ = runs::stop(run, &locked);
+            let _ = runs::stop(run, &guard.locked);
             let _ = crate::scripts::hard_kill_stopped(run);
             let settle_deadline = Instant::now() + Duration::from_millis(500);
             loop {
-                let obs = runs::observe(run, Some(&locked));
+                let obs = runs::observe(run, Some(&guard.locked));
                 if matches!(obs.state(), State::Stopped | State::Finished | State::Failed)
                     || Instant::now() >= settle_deadline
                 {

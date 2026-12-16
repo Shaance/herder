@@ -151,9 +151,9 @@ pub(crate) fn dispatch(
                    dispatch_snapshot,
                    accept_with| {
         let (baseline_commit, dispatch_dirty, dispatch_staged) = dispatch_snapshot;
-        let (run_repo, source_repo, worktree_managed) = match pending_wt {
-            Some(wt) => (wt.path().to_path_buf(), Some(repo.clone()), Some(true)),
-            None => (repo.clone(), None, None),
+        let (run_repo, worktree) = match pending_wt {
+            Some(wt) => (wt.path().to_path_buf(), WorktreeRecord::managed(repo.clone())),
+            None => (repo.clone(), WorktreeRecord(None)),
         };
         Run {
             name: name.unwrap_or_else(|| id.to_string()),
@@ -165,8 +165,7 @@ pub(crate) fn dispatch(
             time_limit_seconds: time_limit,
             attempt_overrides: Default::default(),
             repo: run_repo,
-            source_repo,
-            worktree_managed,
+            worktree,
             baseline_commit,
             dispatch_dirty,
             dispatch_staged,
@@ -189,7 +188,7 @@ pub(crate) fn dispatch(
                 if matches!(run.launch, Launch::Failed { .. }) && pending_wt.is_some() {
                     // Worker never started; clean up the staged worktree immediately.
                     drop(pending_wt.take());
-                    run.worktree_managed = Some(false);
+                    run.worktree.mark_removed();
                     let _ = locked.save(&run);
                 } else if let Some(mut wt) = pending_wt.take() {
                     wt.defuse();

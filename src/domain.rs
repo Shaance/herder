@@ -7,6 +7,80 @@ use std::{
 pub const EFFORT_LEVELS: &[&str] = &["off", "low", "medium", "high", "xhigh", "max", "ultra"];
 pub const RESUME_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
 
+pub fn validate_request_id(id: &str) -> Result<(), &'static str> {
+    if !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err("request id must be 1-200 bytes without control characters")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedWorktree {
+    pub source_repo: PathBuf,
+    pub active: bool,
+}
+
+/// Flattened `run.json` worktree metadata preserving flat `source_repo` / `worktree_managed` keys
+/// while rejecting half-populated or mistyped records instead of silently dropping them to `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorktreeRecord(pub Option<ManagedWorktree>);
+
+impl WorktreeRecord {
+    pub fn managed(source_repo: PathBuf) -> Self {
+        Self(Some(ManagedWorktree { source_repo, active: true }))
+    }
+
+    pub fn as_ref(&self) -> Option<&ManagedWorktree> {
+        self.0.as_ref()
+    }
+
+    pub fn source_repo(&self) -> Option<&Path> {
+        self.0.as_ref().map(|wt| wt.source_repo.as_path())
+    }
+
+    pub fn mark_removed(&mut self) {
+        if let Some(wt) = &mut self.0 {
+            wt.active = false;
+        }
+    }
+}
+
+impl Serialize for WorktreeRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match &self.0 {
+            None => serializer.serialize_map(Some(0))?.end(),
+            Some(wt) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("source_repo", &wt.source_repo)?;
+                map.serialize_entry("worktree_managed", &wt.active)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WorktreeRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            source_repo: Option<PathBuf>,
+            #[serde(default)]
+            worktree_managed: Option<bool>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        match (raw.source_repo, raw.worktree_managed) {
+            (None, None) => Ok(Self(None)),
+            (Some(source_repo), Some(active)) => Ok(Self(Some(ManagedWorktree { source_repo, active }))),
+            (Some(_), None) | (None, Some(_)) => Err(serde::de::Error::custom(
+                "run.json worktree metadata must provide both source_repo and worktree_managed",
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Executor {
@@ -495,10 +569,8 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub attempt_overrides: std::collections::BTreeMap<NonZeroU32, AttemptOverrides>,
     pub repo: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_repo: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree_managed: Option<bool>,
+    #[serde(flatten)]
+    pub worktree: WorktreeRecord,
     pub baseline_commit: Option<String>,
     #[serde(default)]
     pub dispatch_dirty: std::collections::BTreeMap<String, Option<String>>,
@@ -525,7 +597,7 @@ pub struct Run {
 }
 impl Run {
     pub fn matches_repo(&self, scope: &Path) -> bool {
-        self.repo == scope || self.source_repo.as_deref() == Some(scope)
+        self.repo == scope || self.worktree.source_repo() == Some(scope)
     }
     pub fn effective_effort(&self) -> Option<&str> {
         self.attempt_overrides
@@ -776,6 +848,52 @@ mod tests {
             let Launch::Launched { native: parsed_native, .. } = &parsed else { panic!("{launch}") };
             assert_eq!(matches!(parsed_native, Native::Claude(_)), claude, "{native}");
             assert_eq!(serde_json::to_string(&parsed).unwrap(), launch);
+        }
+    }
+
+    #[test]
+    fn worktree_record_preserves_flat_json_and_rejects_partial_or_mistyped_records() {
+        #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+        struct Wrapper {
+            repo: PathBuf,
+            #[serde(flatten)]
+            worktree: WorktreeRecord,
+        }
+        let plain: Wrapper = serde_json::from_str(r#"{"repo":"/r"}"#).unwrap();
+        assert_eq!(plain.worktree, WorktreeRecord(None));
+        assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"repo":"/r"}"#);
+
+        let nulls: Wrapper =
+            serde_json::from_str(r#"{"repo":"/r","source_repo":null,"worktree_managed":null}"#).unwrap();
+        assert_eq!(nulls.worktree, WorktreeRecord(None));
+        assert_eq!(serde_json::to_string(&nulls).unwrap(), r#"{"repo":"/r"}"#);
+
+        let managed: Wrapper =
+            serde_json::from_str(r#"{"repo":"/wt","source_repo":"/src","worktree_managed":true}"#).unwrap();
+        assert_eq!(managed.worktree, WorktreeRecord::managed(PathBuf::from("/src")));
+        assert_eq!(
+            serde_json::to_string(&managed).unwrap(),
+            r#"{"repo":"/wt","source_repo":"/src","worktree_managed":true}"#
+        );
+
+        let cleaned: Wrapper =
+            serde_json::from_str(r#"{"repo":"/wt","source_repo":"/src","worktree_managed":false}"#).unwrap();
+        assert_eq!(
+            cleaned.worktree,
+            WorktreeRecord(Some(ManagedWorktree { source_repo: PathBuf::from("/src"), active: false }))
+        );
+        assert_eq!(
+            serde_json::to_string(&cleaned).unwrap(),
+            r#"{"repo":"/wt","source_repo":"/src","worktree_managed":false}"#
+        );
+
+        for invalid in [
+            r#"{"repo":"/wt","source_repo":"/src"}"#,
+            r#"{"repo":"/wt","worktree_managed":true}"#,
+            r#"{"repo":"/wt","source_repo":"/src","worktree_managed":"yes"}"#,
+            r#"{"repo":"/wt","source_repo":123,"worktree_managed":true}"#,
+        ] {
+            assert!(serde_json::from_str::<Wrapper>(invalid).is_err(), "expected error for {invalid}");
         }
     }
 }

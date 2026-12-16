@@ -1,14 +1,34 @@
-use crate::{claude, domain::*, process, scripts, store::LockedRun};
+use crate::{
+    claude,
+    domain::*,
+    process, scripts,
+    store::{LockedRun, RunId, Store},
+};
 use crate::{
     process::ScriptSource,
     scripts::{ScriptExecutor, StopProgress},
 };
 use anyhow::{Result, bail, ensure};
 use std::{
+    fs::File,
     path::Path,
     process::Command,
     time::{Duration, Instant},
 };
+
+/// Enforces the crate's lock acquisition order (`claude-worker.lock` -> `run.lock`) and
+/// reverse drop order (`locked` drops before `_lifecycle` because Rust drops fields in order).
+pub struct MutationLock {
+    pub locked: LockedRun,
+    _lifecycle: Option<File>,
+}
+
+pub fn lock_for_mutation(store: &Store, id: &RunId) -> Result<(MutationLock, Run)> {
+    let lifecycle = claude::lock_lifecycle(store, id)?;
+    let locked = store.lock(id)?;
+    let run = locked.load()?;
+    Ok((MutationLock { locked, _lifecycle: lifecycle }, run))
+}
 
 pub fn launch(run: &mut Run, phase: LaunchPhase<'_>, store: &LockedRun) -> Result<()> {
     let target = run.launch.target();
@@ -376,10 +396,7 @@ pub fn resume(
     let executor = run.launch.target().executor();
     ensure!(executor != Executor::Agy, "agy does not support resume; dispatch a new run");
     if let Some(id) = request_id {
-        ensure!(
-            !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control),
-            "request id must be 1-200 bytes without control characters"
-        );
+        validate_request_id(id).map_err(anyhow::Error::msg)?;
     }
     let resolved_overrides = validate_resume_overrides(run, executor, overrides)?;
     let replay_attempt = request_id.and_then(|id| run.request_attempts.get(id).copied());

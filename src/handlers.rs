@@ -212,21 +212,17 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
         }
         Action::Stop { run } => {
             let id = store.resolve(&run)?;
-            let _lifecycle = crate::claude::lock_lifecycle(&store, &id)?;
-            let locked = store.lock(&id)?;
-            let mut run = locked.load()?;
+            let (guard, mut run) = runs::lock_for_mutation(&store, &id)?;
             // Preserve identity recovery before stop checks the current executor state.
-            runs::observe(&mut run, Some(&locked));
-            let observation = runs::stop(&mut run, &locked)?;
+            runs::observe(&mut run, Some(&guard.locked));
+            let observation = runs::stop(&mut run, &guard.locked)?;
             (run, observation, RunDetail::Stop, 0)
         }
         Action::Resume { run, brief, request_id, time_limit, effort, override_extra, extra } => {
             let id = store.resolve(&run)?;
-            let _lifecycle = crate::claude::lock_lifecycle(&store, &id)?;
-            let locked = store.lock(&id)?;
-            let mut run = locked.load()?;
+            let (guard, mut run) = runs::lock_for_mutation(&store, &id)?;
             let overrides = runs::ResumeOverrides { time_limit, effort, extra: override_extra.then_some(extra) };
-            let observation = runs::resume(&mut run, &brief, request_id.as_deref(), overrides, &locked)?;
+            let observation = runs::resume(&mut run, &brief, request_id.as_deref(), overrides, &guard.locked)?;
             (run, observation, RunDetail::Resume, 0)
         }
         Action::Verify { run, paths, checks, baseline, accept_with, ignore_globs, no_default_ignores, .. } => {
@@ -283,17 +279,12 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
         }
         Action::Clean { run } => {
             let id = store.resolve(&run)?;
-            let _lifecycle = crate::claude::lock_lifecycle(&store, &id)?;
-            let locked = store.lock(&id)?;
-            let mut run = locked.load()?;
-            let Some(source_repo) = run.source_repo.clone() else {
+            let (guard, mut run) = runs::lock_for_mutation(&store, &id)?;
+            let Some(wt) = run.worktree.as_ref().cloned() else {
                 return Ok((Output::Message(format!("run {} does not have a managed worktree", run.id)), 2));
             };
-            let Some(managed) = run.worktree_managed else {
-                return Ok((Output::Message(format!("run {} does not have a managed worktree", run.id)), 2));
-            };
-            let observation = runs::observe(&mut run, Some(&locked));
-            if !managed {
+            let observation = runs::observe(&mut run, Some(&guard.locked));
+            if !wt.active {
                 return Ok((
                     Output::Run { run: Box::new(run), observation, detail: RunDetail::Clean { removed: false } },
                     0,
@@ -309,9 +300,9 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
                     2,
                 ));
             }
-            crate::worktree::remove(&source_repo, &run.repo)?;
-            run.worktree_managed = Some(false);
-            locked.save(&run)?;
+            crate::worktree::remove(&wt.source_repo, &run.repo)?;
+            run.worktree.mark_removed();
+            guard.locked.save(&run)?;
             (run, observation, RunDetail::Clean { removed: true }, 0)
         }
     };
