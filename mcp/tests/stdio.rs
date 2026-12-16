@@ -1674,3 +1674,113 @@ async fn preserves_v012_write_binding_and_supports_optional_implement_route() {
 
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn worktree_runs_in_shared_state_are_observable_and_do_not_break_unkeyed_delegate() {
+    let f = Fixture::new();
+    git(&f.repo, &["init", "-q", "-b", "fixture-main"]);
+    initial_commit(&f.repo);
+    let brief = f.tmp.join("worktree-brief.md");
+    fs::write(
+        &brief,
+        "<task>\nReview HEAD in an isolated worktree.\n</task>\n\
+         <action_safety>\nStay read-only. Do not edit files, commit, push, or delegate.\n</action_safety>\n\
+         <default_follow_through_policy>\nInspect the checkout and report any limits.\n</default_follow_through_policy>\n\
+         <structured_output_contract>\nReturn findings with evidence.\n</structured_output_contract>\n",
+    )
+    .unwrap();
+
+    let (code, dispatched) = f.cli(
+        "success",
+        &[
+            "dispatch",
+            "--mode",
+            "review",
+            "--executor",
+            "codex",
+            "--repo",
+            f.repo.to_str().unwrap(),
+            "--brief",
+            brief.to_str().unwrap(),
+            "--worktree",
+            "from-head",
+            "--goal",
+            "G",
+            "--name",
+            "wt-run",
+        ],
+    );
+    assert_eq!(code, 0, "{dispatched}");
+    let wt_run_id = dispatched["data"]["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(dispatched["data"]["run"]["source_repo"], json!(f.repo));
+    assert_ne!(dispatched["data"]["run"]["repo"], json!(f.repo));
+
+    let (client, _) = f.connect(&f.repo, "success").await;
+
+    let by_id = response(&client, "status", json!({"run_id": wt_run_id})).await;
+    assert_eq!(by_id["outcome"], "found");
+    assert_eq!(by_id["run_id"], wt_run_id);
+    assert_eq!(by_id["observation"]["state"], "finished");
+
+    let by_name = response(&client, "status", json!({"goal": "G", "name": "wt-run"})).await;
+    assert_eq!(by_name["outcome"], "found");
+    assert_eq!(by_name["run_id"], wt_run_id);
+    assert_eq!(by_name["observation"]["state"], "finished");
+
+    let report = response(&client, "report", json!({"run_id": wt_run_id})).await;
+    assert_eq!(report["outcome"], "available");
+    assert_eq!(report["run_id"], wt_run_id);
+    assert_eq!(report["report"], REPORT);
+
+    let mut delegate_args = parameters();
+    delegate_args["goal"] = json!("G");
+    delegate_args["name"] = json!("other");
+    let launched = response(&client, "delegate", delegate_args).await;
+    assert_eq!(launched["outcome"], "launched", "{launched}");
+    let other_id = launched["run_id"].as_str().unwrap();
+    assert_ne!(other_id, wt_run_id);
+
+    let mut dup_args = parameters();
+    dup_args["goal"] = json!("G");
+    dup_args["name"] = json!("wt-run");
+    let dup = response(&client, "delegate", dup_args).await;
+    assert_eq!(dup, json!({"outcome": "name_in_use", "run_ids": [wt_run_id]}));
+
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn implement_and_verify_normalize_curdir_write_paths_and_reject_git_paths() {
+    let f = Fixture::new();
+    git(&f.repo, &["init", "-q", "-b", "fixture-main"]);
+    let head = initial_commit(&f.repo);
+    let check = f.repo.with_file_name("host-check");
+    fs::write(&check, "#!/bin/sh\nset -eu\ntest -f src/implemented.txt\n").unwrap();
+    fs::set_permissions(&check, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (client, _) = f
+        .connect_with(&f.repo, "implement", &["--write-check".as_ref(), check.as_os_str(), "--write-path=src".as_ref()])
+        .await;
+
+    let mut args = parameters();
+    args["request_id"] = json!("curdir-impl");
+    args["expected_checkout"] = json!({"repo": f.repo, "head": head});
+
+    for bad_path in ["src/.git", "./src-other", "."] {
+        args["paths"] = json!([bad_path]);
+        let denied = call(&client, "implement", args.clone()).await;
+        assert_eq!(denied.is_error, Some(true), "expected rejection for path {bad_path:?}");
+    }
+    assert!(f.launches().is_empty());
+
+    args["paths"] = json!(["./src"]);
+    let launched = response(&client, "implement", args).await;
+    assert_eq!(launched["outcome"], "launched", "{launched}");
+    let id = launched["run_id"].as_str().unwrap();
+    assert_eq!(response(&client, "wait", json!({"run_id": id})).await["state"], "finished");
+    let verified = response(&client, "verify", json!({"run_id": id})).await;
+    assert_eq!(verified["outcome"], "verified", "{verified}");
+    assert_eq!(verified["verdict"], "pass", "{verified}");
+
+    client.cancel().await.unwrap();
+}

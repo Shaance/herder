@@ -59,6 +59,16 @@ pub(super) struct WritePolicy {
     pub(super) paths: Vec<PathBuf>,
 }
 
+impl WritePolicy {
+    pub(super) fn allows_path(&self, path: &Path) -> bool {
+        if !relative_path(path) {
+            return false;
+        }
+        let normalized = normalize_relative_path(path);
+        self.paths.iter().any(|allowed| normalized.starts_with(normalize_relative_path(allowed)))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ResolvedRoute {
     pub(super) executor: Executor,
@@ -84,7 +94,11 @@ pub struct Companion {
 impl Companion {
     pub fn from_cli(cli: CliArgs) -> Result<Self> {
         let herder = cli.herder.canonicalize().context("resolve --herder")?;
-        ensure!(herder.is_file(), "--herder must be an executable file");
+        let metadata = herder.metadata().context("read --herder metadata")?;
+        ensure!(
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+            "--herder must be an executable file"
+        );
 
         ensure!(
             cli.repo.is_some() || !cli.allow_roots.is_empty(),
@@ -250,14 +264,12 @@ impl Companion {
                 executor.validate_effort(requested)?;
                 Some(requested.to_owned())
             }
-            None if executor == Executor::Agy => None,
-            None => match self.effort.as_deref() {
-                Some(default_effort) => {
-                    executor.validate_effort(default_effort)?;
-                    Some(default_effort.to_owned())
-                }
-                None => None,
-            },
+            None if executor == self.executor => self.effort.clone(),
+            None => self
+                .effort
+                .as_deref()
+                .filter(|default_effort| executor.validate_effort(default_effort).is_ok())
+                .map(str::to_owned),
         };
 
         Ok(ResolvedRoute { executor, model, effort })
@@ -271,9 +283,22 @@ impl Companion {
 }
 
 pub(super) fn relative_path(path: &Path) -> bool {
-    !path.as_os_str().is_empty()
-        && !path.as_os_str().as_encoded_bytes().contains(&0)
-        && path.components().all(|component| matches!(component, Component::Normal(_)))
+    if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return false;
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(name) if name != ".git" => has_normal = true,
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
+pub(super) fn normalize_relative_path(path: &Path) -> PathBuf {
+    path.components().filter(|component| !matches!(component, Component::CurDir)).collect()
 }
 
 fn model_glob_match(pattern: &str, value: &str) -> bool {
@@ -535,6 +560,159 @@ mod tests {
             assert!(claude_server.resolve_route(Some("claude"), Some("claude-opus-4-6"), Some(level)).is_ok());
         }
         assert!(claude_server.resolve_route(Some("claude"), Some("claude-opus-4-6"), Some("off")).is_err());
+    }
+
+    #[test]
+    fn relative_path_rejects_git_escapes_and_empty_while_allowing_curdir() {
+        for valid in ["src", "./src", "./src/foo", "src/./foo", ".gitignore"] {
+            assert!(relative_path(Path::new(valid)), "expected valid relative path: {valid:?}");
+        }
+        for invalid in [
+            "",
+            "a\0b",
+            ".",
+            "./",
+            ".git",
+            "./.git",
+            "sub/.git",
+            "sub/.git/config",
+            "../src",
+            "src/../other",
+            "/abs",
+            "/",
+        ] {
+            assert!(!relative_path(Path::new(invalid)), "expected rejected path: {invalid:?}");
+        }
+
+        let env = TestEnv::new();
+        let repo = env.repo.display().to_string();
+        let check = env.check.display().to_string();
+        for bad_write_path in [".git", "sub/.git", "../src", "/abs", "."] {
+            assert!(
+                env.build(&["--repo", &repo, "--write-check", &check, "--write-path", bad_write_path]).is_err(),
+                "expected --write-path {bad_write_path:?} to be rejected"
+            );
+        }
+        let with_curdir = env
+            .build(&["--repo", &repo, "--write-check", &check, "--write-path", "./src"])
+            .unwrap()
+            .write_policy
+            .unwrap();
+        let plain = env
+            .build(&["--repo", &repo, "--write-check", &check, "--write-path", "src"])
+            .unwrap()
+            .write_policy
+            .unwrap();
+        for policy in [&plain, &with_curdir] {
+            assert!(policy.allows_path(Path::new("src")));
+            assert!(policy.allows_path(Path::new("./src")));
+            assert!(policy.allows_path(Path::new("src/foo")));
+            assert!(policy.allows_path(Path::new("./src/foo")));
+            assert!(policy.allows_path(Path::new("src/./foo")));
+            assert!(!policy.allows_path(Path::new("./src-other")));
+            assert!(!policy.allows_path(Path::new("src/.git")));
+            assert!(!policy.allows_path(Path::new("src/../other")));
+            assert!(!policy.allows_path(Path::new(".")));
+        }
+    }
+
+    #[test]
+    fn resolve_route_drops_incompatible_default_effort_when_switching_executors() {
+        let env = TestEnv::new();
+        let repo = env.repo.display().to_string();
+
+        let codex_ultra = env
+            .build(&[
+                "--repo",
+                &repo,
+                "--executor",
+                "codex",
+                "--allow-executor",
+                "codex",
+                "--allow-executor",
+                "vibe",
+                "--allow-model",
+                "mistral-*",
+                "--effort",
+                "ultra",
+            ])
+            .unwrap();
+        assert_eq!(
+            codex_ultra.resolve_route(None, None, None).unwrap(),
+            ResolvedRoute { executor: Executor::Codex, model: None, effort: Some("ultra".into()) }
+        );
+        assert_eq!(
+            codex_ultra.resolve_route(Some("vibe"), Some("mistral-large"), None).unwrap(),
+            ResolvedRoute { executor: Executor::Vibe, model: Some("mistral-large".into()), effort: None }
+        );
+        assert!(codex_ultra.resolve_route(Some("vibe"), Some("mistral-large"), Some("ultra")).is_err());
+
+        let vibe_off = env
+            .build(&[
+                "--repo",
+                &repo,
+                "--executor",
+                "vibe",
+                "--allow-executor",
+                "vibe",
+                "--allow-executor",
+                "codex",
+                "--effort",
+                "off",
+            ])
+            .unwrap();
+        assert_eq!(
+            vibe_off.resolve_route(None, None, None).unwrap(),
+            ResolvedRoute { executor: Executor::Vibe, model: None, effort: Some("off".into()) }
+        );
+        assert_eq!(
+            vibe_off.resolve_route(Some("codex"), None, None).unwrap(),
+            ResolvedRoute { executor: Executor::Codex, model: None, effort: None }
+        );
+        assert!(vibe_off.resolve_route(Some("codex"), None, Some("off")).is_err());
+
+        let codex_high = env
+            .build(&[
+                "--repo",
+                &repo,
+                "--executor",
+                "codex",
+                "--allow-executor",
+                "codex",
+                "--allow-executor",
+                "vibe",
+                "--allow-model",
+                "mistral-*",
+                "--effort",
+                "high",
+            ])
+            .unwrap();
+        assert_eq!(
+            codex_high.resolve_route(Some("vibe"), Some("mistral-large"), None).unwrap(),
+            ResolvedRoute {
+                executor: Executor::Vibe,
+                model: Some("mistral-large".into()),
+                effort: Some("high".into())
+            }
+        );
+    }
+
+    #[test]
+    fn from_cli_rejects_non_executable_herder() {
+        let env = TestEnv::new();
+        let non_exec = env.root.join("herder-non-exec");
+        fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        let cli = CliArgs::try_parse_from([
+            "herder-mcp",
+            "--herder",
+            &non_exec.display().to_string(),
+            "--repo",
+            &env.repo.display().to_string(),
+        ])
+        .unwrap();
+        let err = Companion::from_cli(cli).unwrap_err();
+        assert_eq!(err.to_string(), "--herder must be an executable file");
     }
 
     #[test]

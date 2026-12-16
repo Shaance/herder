@@ -2,7 +2,7 @@ use super::{
     CLI_PROTOCOL_ERROR, Companion, Executor, WorkerState,
     checkout::{CheckoutMismatch, matches_checkout_root},
     dispatch::brief_value,
-    policy::relative_path,
+    policy::normalize_relative_path,
 };
 use crate::ImplementArgs;
 use anyhow::{Context, Result, ensure};
@@ -30,14 +30,12 @@ impl Companion {
         ensure!(!args.task.trim().is_empty(), "task must be nonempty");
         ensure!(!args.acceptance_criteria.trim().is_empty(), "acceptance_criteria must be nonempty");
         ensure!(
-            !args.paths.is_empty()
-                && args.paths.iter().all(|path| {
-                    relative_path(path) && policy.paths.iter().any(|allowed| path.starts_with(allowed))
-                }),
+            !args.paths.is_empty() && args.paths.iter().all(|path| policy.allows_path(path)),
             "paths must be nonempty and within the host's configured write prefixes"
         );
 
-        let paths: Vec<_> = args.paths.iter().map(|path| format!("--path={}", path.display())).collect();
+        let paths: Vec<_> =
+            args.paths.iter().map(|path| format!("--path={}", normalize_relative_path(path).display())).collect();
         let mut flags = vec![
             "--mode=direct".as_ref(),
             "--accept-with".as_ref(),
@@ -58,7 +56,8 @@ impl Companion {
 
     pub fn verify_implementation(&self, id: &str) -> Result<Value> {
         let policy = self.write_policy.as_ref().context("Implementation verification is disabled for this server")?;
-        let paths: Vec<_> = policy.paths.iter().map(|path| format!("--path={}", path.display())).collect();
+        let paths: Vec<_> =
+            policy.paths.iter().map(|path| format!("--path={}", normalize_relative_path(path).display())).collect();
         let mut flags = vec!["--accept-with".as_ref(), policy.check.as_os_str()];
         flags.extend(paths.iter().map(OsStr::new));
         let reply = self.observe_exact_run(&policy.repo, "verify", id, &flags)?;

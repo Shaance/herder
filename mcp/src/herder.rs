@@ -107,7 +107,15 @@ impl Envelope {
 struct Run {
     id: String,
     repo: PathBuf,
+    #[serde(default)]
+    source_repo: Option<PathBuf>,
     attempt: NonZeroU32,
+}
+
+impl Run {
+    fn matches_repo(&self, scope: &Path) -> bool {
+        self.repo == scope || self.source_repo.as_deref() == Some(scope)
+    }
 }
 
 // The CLI reply decodes with `Option` so an older CLI gets a version diagnostic after the reply otherwise validates.
@@ -303,7 +311,7 @@ impl Companion {
         let reply = self.observe_exact_run(repo, action, id, &[])?;
         let ok = reply.ok;
         let ObservedRun::<Option<_>> { run, observation, observed_attempt, report } = reply.decode()?;
-        ensure!(run.id == id && run.repo == repo, CLI_PROTOCOL_ERROR);
+        ensure!(run.id == id && run.matches_repo(repo), CLI_PROTOCOL_ERROR);
         let observed_attempt = observed_attempt.context(CLI_OBSERVED_ATTEMPT_MISSING)?;
         let missing_report = matches!(report, Some(Report::Missing { .. }));
         ensure!(ok || (action == "report" && missing_report), CLI_PROTOCOL_ERROR);
@@ -327,7 +335,7 @@ impl Companion {
         for entry in listing.runs {
             match entry {
                 ListEntry::Readable { run, observation, observed_attempt } => {
-                    ensure!(run.run.repo == repo, CLI_PROTOCOL_ERROR);
+                    ensure!(run.run.matches_repo(repo), CLI_PROTOCOL_ERROR);
                     let observed_attempt = observed_attempt.context(CLI_OBSERVED_ATTEMPT_MISSING)?;
                     if run.name == name {
                         lookup.matches.push(ObservedRun { run: run.run, observation, observed_attempt, report: None });
