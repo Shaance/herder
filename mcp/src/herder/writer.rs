@@ -1,4 +1,8 @@
-use super::{CLI_PROTOCOL_ERROR, Companion, WorkerState, checkout::CheckoutMismatch, dispatch::brief_value};
+use super::{
+    CLI_PROTOCOL_ERROR, Companion, Executor, WorkerState,
+    checkout::{CheckoutMismatch, matches_checkout_root},
+    dispatch::brief_value,
+};
 use crate::ImplementArgs;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -13,25 +17,40 @@ use std::{
 impl Companion {
     pub fn validate_write_config(&mut self) -> Result<()> {
         if let Some(check) = &mut self.write_check {
+            let repo = self.repo.as_ref().context("--write-check requires --repo")?;
+            ensure!(!self.write_paths.is_empty(), "--write-check requires at least one --write-path");
+            ensure!(
+                self.allow_executors.iter().any(|exec| exec == Executor::Codex.as_str()),
+                "--write-check requires 'codex' to be an allowed executor"
+            );
             ensure!(check.is_absolute(), "--write-check must be an absolute executable path");
             *check = check.canonicalize().context("resolve --write-check")?;
             let metadata = check.metadata().context("read --write-check metadata")?;
             ensure!(
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 && !check.starts_with(&self.repo),
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 && !check.starts_with(repo),
                 "--write-check must be an executable file outside the configured checkout"
             );
             ensure!(
                 self.write_paths.iter().all(|path| relative_path(path)),
                 "--write-path must be a relative path within the checkout"
             );
+        } else {
+            ensure!(self.write_paths.is_empty(), "--write-path requires --write-check");
         }
         Ok(())
     }
 
     pub fn start_implementation(&self, args: ImplementArgs) -> Result<Value> {
         let check = self.write_check.as_ref().context("Implementation is disabled for this server")?;
+        let repo = self.repo.as_ref().context("Implementation requires a configured --repo")?;
+        let requested_executor = args.executor.as_deref().unwrap_or(Executor::Codex.as_str());
+        ensure!(
+            requested_executor == Executor::Codex.as_str(),
+            "guarded implementation requires executor 'codex' while Herder's --accept-with requires Codex"
+        );
+        let route = self.resolve_route(Some(requested_executor), args.model.as_deref(), args.effort.as_deref())?;
         let expected = &args.expected_checkout;
-        if !self.matches_checkout_root(&expected.repo)? {
+        if !matches_checkout_root(repo, &expected.repo)? {
             return Ok(CheckoutMismatch::Root.response());
         }
         ensure!(
@@ -57,15 +76,23 @@ impl Companion {
             expected.head.as_ref(),
         ];
         flags.extend(paths.iter().map(OsStr::new));
-        self.launch_worker((&args.goal, &args.name), &implementation_brief(&args), Some(&args.request_id), &flags)
+        self.launch_worker(
+            repo,
+            &route,
+            (&args.goal, &args.name),
+            &implementation_brief(&args),
+            Some(&args.request_id),
+            &flags,
+        )
     }
 
     pub fn verify_implementation(&self, id: &str) -> Result<Value> {
         let check = self.write_check.as_ref().context("Implementation verification is disabled for this server")?;
+        let repo = self.repo.as_ref().context("Implementation verification requires a configured --repo")?;
         let paths: Vec<_> = self.write_paths.iter().map(|path| format!("--path={}", path.display())).collect();
         let mut flags = vec!["--accept-with".as_ref(), check.as_os_str()];
         flags.extend(paths.iter().map(OsStr::new));
-        let reply = self.observe_exact_run("verify", id, &flags)?;
+        let reply = self.observe_exact_run(repo, "verify", id, &flags)?;
         if reply.data["outcome"] == "not_eligible" {
             return Ok(json!({
                 "outcome": "not_eligible", "run_id": id, "attempt": null, "state": null,

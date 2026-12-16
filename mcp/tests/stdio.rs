@@ -43,6 +43,9 @@ impl Fixture {
         let codex = bin.join("codex");
         fs::write(&codex, include_str!("fixtures/codex.sh")).unwrap();
         fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        let vibe = bin.join("vibe");
+        fs::write(&vibe, include_str!("fixtures/vibe.sh")).unwrap();
+        fs::set_permissions(&vibe, fs::Permissions::from_mode(0o755)).unwrap();
         let path = env::join_paths([bin].into_iter().chain(env::split_paths(&env::var_os("PATH").unwrap()))).unwrap();
         let herder = env::var_os("HERDER_TEST_BIN")
             .map(PathBuf::from)
@@ -68,14 +71,15 @@ impl Fixture {
     }
 
     async fn connect_with(&self, repo: &Path, worker: &str, flags: &[&OsStr]) -> (RunningService<RoleClient, ()>, u32) {
+        let mut all =
+            vec!["--repo".as_ref(), repo.as_os_str(), "--model=fixture-model".as_ref(), "--effort=high".as_ref()];
+        all.extend_from_slice(flags);
+        self.connect_raw(worker, &all).await
+    }
+
+    async fn connect_raw(&self, worker: &str, flags: &[&OsStr]) -> (RunningService<RoleClient, ()>, u32) {
         let mut cmd = self.command(Path::new(env!("CARGO_BIN_EXE_herder-mcp")), worker);
-        cmd.current_dir(&self.home)
-            .arg("--herder")
-            .arg(&self.herder)
-            .arg("--repo")
-            .arg(repo)
-            .args(["--model=fixture-model", "--effort=high"])
-            .args(flags);
+        cmd.current_dir(&self.home).arg("--herder").arg(&self.herder).args(flags);
         let transport = TokioChildProcess::new(tokio::process::Command::from(cmd)).unwrap();
         let pid = transport.id().unwrap();
         let client = timeout(Duration::from_secs(10), ().serve(transport)).await.unwrap().unwrap();
@@ -216,6 +220,8 @@ async fn discovery_review_and_exact_name_lookup() {
         json!({
             "configured_dir": f.repo, "repo": null, "branch": null, "head": null, "checkout_state": "non_git",
             "state_dir": f.state, "herder": f.herder, "executor": "codex", "model": "fixture-model", "effort": "high",
+            "default_executor": "codex", "default_model": "fixture-model", "default_effort": "high",
+            "allow_roots": [], "allow_executors": ["codex"], "write_enabled_repo": null,
             "write_paths": [],
         })
     );
@@ -228,7 +234,7 @@ async fn discovery_review_and_exact_name_lookup() {
     let id = launched["run_id"].as_str().unwrap();
     assert_eq!(
         launched,
-        json!({"outcome": "launched", "run_id": id, "executor": "codex", "model": "fixture-model", "effort": "high", "error": null})
+        json!({"outcome": "launched", "run_id": id, "repo": f.repo, "executor": "codex", "model": "fixture-model", "effort": "high", "error": null})
     );
     let [run]: [PathBuf; 1] = f.launches().try_into().unwrap();
     let brief = run.join("input.md");
@@ -1173,5 +1179,498 @@ async fn pending_resume_keeps_report_and_observed_attempt_distinct() {
     assert_eq!(report["attempt"], 2);
     assert!(report.get("observed_attempt").is_none());
     assert_eq!(report["report"], REPORT);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_repo_outside_allow_roots_including_sibling_prefix_attack() {
+    let f = Fixture::new();
+    let root = f.repo.parent().unwrap();
+    let proj = root.join("proj");
+    let subrepo = proj.join("subrepo");
+    let evil = root.join("proj-evil");
+    fs::create_dir_all(&subrepo).unwrap();
+    fs::create_dir(&evil).unwrap();
+    let escape = proj.join("escape");
+    std::os::unix::fs::symlink(&evil, &escape).unwrap();
+
+    let (client, _) =
+        f.connect_raw("success", &["--allow-root".as_ref(), proj.as_os_str(), "--allow-any-model".as_ref()]).await;
+
+    // Omitting repo fails when server has no default --repo.
+    let omitted = call(&client, "checkout", json!({})).await;
+    assert_eq!(omitted.is_error, Some(true));
+    assert!(omitted.structured_content.unwrap()["error"].as_str().unwrap().contains("repo is required"));
+
+    // Sibling prefix attack (/tmp/.../proj-evil vs /tmp/.../proj), path traversal, and symlink escape are rejected
+    // across every tool that accepts a per-call repo.
+    for forbidden in [&evil, &proj.join("../proj-evil"), &escape] {
+        let mut delegate_args = parameters();
+        delegate_args["repo"] = json!(forbidden);
+        for (tool, params) in [
+            ("checkout", json!({"repo": forbidden})),
+            ("delegate", delegate_args),
+            ("status", json!({"run_id": "any", "repo": forbidden})),
+            ("work_status", json!({"goal": GOAL, "repo": forbidden})),
+            ("report", json!({"run_id": "any", "repo": forbidden})),
+            ("wait", json!({"run_id": "any", "timeout_seconds": 1, "repo": forbidden})),
+        ] {
+            let result = call(&client, tool, params).await;
+            assert_eq!(result.is_error, Some(true), "{tool} accepted forbidden repo {}", forbidden.display());
+            assert!(
+                result.structured_content.unwrap()["error"].as_str().unwrap().contains("outside"),
+                "unexpected error for {tool} with {}",
+                forbidden.display()
+            );
+        }
+    }
+    assert!(f.launches().is_empty());
+
+    // Exact allow_root and nested directory inside allow_root succeed.
+    assert_eq!(response(&client, "checkout", json!({"repo": proj})).await["configured_dir"], json!(proj));
+    assert_eq!(response(&client, "checkout", json!({"repo": subrepo})).await["configured_dir"], json!(subrepo));
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn delegates_to_vibe_and_codex_across_two_repos_on_one_server() {
+    let f = Fixture::new();
+    let projects = f.repo.parent().unwrap().join("projects");
+    let repo_a = projects.join("repo-a");
+    let repo_b = projects.join("repo-b");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+
+    let (client, _) = f
+        .connect_raw(
+            "success",
+            &[
+                "--allow-root".as_ref(),
+                projects.as_os_str(),
+                "--executor".as_ref(),
+                "vibe".as_ref(),
+                "--allow-executor".as_ref(),
+                "vibe".as_ref(),
+                "--allow-executor".as_ref(),
+                "codex".as_ref(),
+                "--allow-any-model".as_ref(),
+            ],
+        )
+        .await;
+
+    let checkout_a = response(&client, "checkout", json!({"repo": repo_a})).await;
+    assert_eq!(checkout_a["configured_dir"], json!(repo_a));
+    assert_eq!(checkout_a["allow_roots"], json!([projects]));
+    assert_eq!(checkout_a["allow_executors"], json!(["vibe", "codex"]));
+    assert_eq!(checkout_a["default_executor"], "vibe");
+    assert!(checkout_a["default_model"].is_null());
+    assert!(checkout_a["default_effort"].is_null());
+    assert!(checkout_a["write_enabled_repo"].is_null());
+    assert_eq!(checkout_a["write_paths"], json!([]));
+
+    let checkout_b = response(&client, "checkout", json!({"repo": repo_b})).await;
+    assert_eq!(checkout_b["configured_dir"], json!(repo_b));
+
+    // Dispatch Vibe review in repo_a (uses default executor "vibe", no effort flag).
+    let mut vibe_args = parameters();
+    vibe_args["name"] = json!("vibe-review");
+    vibe_args["repo"] = json!(repo_a);
+    vibe_args["model"] = json!("vibe-fixture-model");
+    let vibe_launched = response(&client, "delegate", vibe_args).await;
+    let vibe_id = vibe_launched["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        vibe_launched,
+        json!({
+            "outcome": "launched",
+            "run_id": vibe_id,
+            "repo": repo_a,
+            "executor": "vibe",
+            "model": "vibe-fixture-model",
+            "effort": null,
+            "error": null,
+        })
+    );
+
+    // Dispatch Codex review in repo_b on the same MCP server instance.
+    let mut codex_args = parameters();
+    codex_args["name"] = json!("codex-review");
+    codex_args["repo"] = json!(repo_b);
+    codex_args["executor"] = json!("codex");
+    codex_args["model"] = json!("codex-fixture-model");
+    codex_args["effort"] = json!("high");
+    let codex_launched = response(&client, "delegate", codex_args).await;
+    let codex_id = codex_launched["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        codex_launched,
+        json!({
+            "outcome": "launched",
+            "run_id": codex_id,
+            "repo": repo_b,
+            "executor": "codex",
+            "model": "codex-fixture-model",
+            "effort": "high",
+            "error": null,
+        })
+    );
+
+    // Wait, inspect status, work_status, and read reports scoped to each respective repo.
+    assert_eq!(
+        response(&client, "wait", json!({"run_id": vibe_id, "repo": repo_a, "timeout_seconds": 10})).await["state"],
+        "finished"
+    );
+    assert_eq!(
+        response(&client, "wait", json!({"run_id": codex_id, "repo": repo_b, "timeout_seconds": 10})).await["state"],
+        "finished"
+    );
+
+    let vibe_status = response(&client, "status", json!({"goal": GOAL, "name": "vibe-review", "repo": repo_a})).await;
+    assert_eq!(vibe_status["run_id"], vibe_id);
+    assert_eq!(vibe_status["observation"]["state"], "finished");
+
+    let codex_status = response(&client, "status", json!({"goal": GOAL, "name": "codex-review", "repo": repo_b})).await;
+    assert_eq!(codex_status["run_id"], codex_id);
+    assert_eq!(codex_status["observation"]["state"], "finished");
+
+    let vibe_report = response(&client, "report", json!({"run_id": vibe_id, "repo": repo_a})).await;
+    assert_eq!(vibe_report["report"], "A finding from the vibe review.\n");
+    let codex_report = response(&client, "report", json!({"run_id": codex_id, "repo": repo_b})).await;
+    assert_eq!(codex_report["report"], REPORT);
+
+    let work_a = response(&client, "work_status", json!({"goal": GOAL, "repo": repo_a})).await;
+    assert_eq!(work_a["repo"], json!(repo_a));
+    assert_eq!(work_a["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(work_a["runs"][0]["id"], vibe_id);
+    assert_eq!(work_a["runs"][0]["executor"], "vibe");
+
+    let work_b = response(&client, "work_status", json!({"goal": GOAL, "repo": repo_b})).await;
+    assert_eq!(work_b["repo"], json!(repo_b));
+    assert_eq!(work_b["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(work_b["runs"][0]["id"], codex_id);
+    assert_eq!(work_b["runs"][0]["executor"], "codex");
+
+    // Cross-repo isolation: querying repo_a's run under repo_b returns not_found.
+    let cross = call(&client, "status", json!({"run_id": vibe_id, "repo": repo_b})).await;
+    assert_eq!(cross.is_error, Some(true));
+    assert_eq!(cross.structured_content.unwrap()["outcome"], "not_found");
+
+    assert_eq!(f.launches().len(), 2);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_disallowed_executors_models_and_invalid_effort_combos() {
+    let f = Fixture::new();
+    let projects = f.repo.parent().unwrap().join("projects");
+    fs::create_dir(&projects).unwrap();
+
+    // Verify startup CLI rejection of invalid flag combinations.
+    let bin = Path::new(env!("CARGO_BIN_EXE_herder-mcp"));
+    let check = f.repo.with_file_name("startup-check");
+    fs::write(&check, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&check, fs::Permissions::from_mode(0o755)).unwrap();
+    for bad_args in [
+        vec!["--herder", f.herder.to_str().unwrap()],
+        vec![
+            "--herder",
+            f.herder.to_str().unwrap(),
+            "--allow-root",
+            projects.to_str().unwrap(),
+            "--write-check",
+            check.to_str().unwrap(),
+            "--write-path",
+            "src",
+        ],
+        vec!["--herder", f.herder.to_str().unwrap(), "--repo", f.repo.to_str().unwrap(), "--executor", "agy"],
+        vec![
+            "--herder",
+            f.herder.to_str().unwrap(),
+            "--repo",
+            f.repo.to_str().unwrap(),
+            "--executor",
+            "codex",
+            "--effort",
+            "off",
+        ],
+        vec![
+            "--herder",
+            f.herder.to_str().unwrap(),
+            "--repo",
+            f.repo.to_str().unwrap(),
+            "--executor",
+            "vibe",
+            "--allow-executor",
+            "codex",
+        ],
+    ] {
+        let output = f.command(bin, "success").args(&bad_args).output().unwrap();
+        assert!(!output.status.success(), "expected startup failure for {bad_args:?}");
+    }
+
+    let (client, _) = f
+        .connect_raw(
+            "success",
+            &[
+                "--allow-root".as_ref(),
+                projects.as_os_str(),
+                "--executor".as_ref(),
+                "codex".as_ref(),
+                "--allow-executor".as_ref(),
+                "codex".as_ref(),
+                "--allow-executor".as_ref(),
+                "vibe".as_ref(),
+                "--allow-executor".as_ref(),
+                "agy".as_ref(),
+                "--model".as_ref(),
+                "gpt-5.4".as_ref(),
+                "--allow-model".as_ref(),
+                "mistral-*".as_ref(),
+                "--allow-model".as_ref(),
+                "gemini-*-high".as_ref(),
+            ],
+        )
+        .await;
+
+    let cases = [
+        // Disallowed / unknown executors
+        (Some("claude"), None, None, "not permitted"),
+        (Some("unknown"), None, None, "unsupported executor"),
+        // Disallowed models
+        (Some("codex"), Some("claude-opus-4-6"), None, "model policy"),
+        (Some("agy"), Some("gemini-4-neon-low"), None, "model policy"),
+        // Invalid executor + effort combos
+        (Some("codex"), None, Some("off"), "not supported"),
+        (Some("vibe"), Some("mistral-large-4-0"), Some("ultra"), "not supported"),
+        (Some("agy"), Some("gemini-4-neon-high"), Some("high"), "does not accept effort"),
+        (Some("agy"), Some("gemini-4-neon-high"), Some("off"), "does not accept effort"),
+    ];
+    for (executor, model, effort, expected_substr) in cases {
+        let mut args = parameters();
+        args["repo"] = json!(projects);
+        if let Some(e) = executor {
+            args["executor"] = json!(e);
+        }
+        if let Some(m) = model {
+            args["model"] = json!(m);
+        }
+        if let Some(ef) = effort {
+            args["effort"] = json!(ef);
+        }
+        let result = call(&client, "delegate", args).await;
+        assert_eq!(result.is_error, Some(true), "expected rejection for ({executor:?}, {model:?}, {effort:?})");
+        let err = result.structured_content.unwrap()["error"].as_str().unwrap().to_owned();
+        assert!(err.contains(expected_substr), "expected {expected_substr:?} in {err:?}");
+    }
+    assert!(f.launches().is_empty());
+    client.cancel().await.unwrap();
+
+    // Agy requires an explicit model when server has no default --model.
+    let (agy_client, _) = f
+        .connect_raw(
+            "success",
+            &[
+                "--allow-root".as_ref(),
+                projects.as_os_str(),
+                "--executor".as_ref(),
+                "agy".as_ref(),
+                "--allow-model".as_ref(),
+                "gemini-*".as_ref(),
+            ],
+        )
+        .await;
+    let mut missing_model = parameters();
+    missing_model["repo"] = json!(projects);
+    let result = call(&agy_client, "delegate", missing_model).await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(result.structured_content.unwrap()["error"].as_str().unwrap().contains("requires a model"));
+    agy_client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn forwards_only_present_model_and_effort_flags_for_all_executors() {
+    let mut f = Fixture::new();
+    let projects = f.repo.parent().unwrap().join("projects");
+    fs::create_dir(&projects).unwrap();
+    let argv_log = f.state.join("recorded-argv.log");
+    f.herder = f.repo.with_file_name("recording-herder");
+    fs::write(
+        &f.herder,
+        r#"#!/bin/sh
+set -eu
+case "$2" in
+    ls)
+        printf '%s\n' '{"ok":true,"data":{"runs":[]},"error":null}'
+        ;;
+    dispatch)
+        printf '%s\n' "$*" >> "$HERDER_STATE_DIR/recorded-argv.log"
+        printf '%s\n' '{"ok":true,"data":{"run_id":"recorded-run","run":{"launch":{"state":"launched"}}},"error":null}'
+        ;;
+    *)
+        exit 2
+        ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&f.herder, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (client, _) = f
+        .connect_raw(
+            "success",
+            &[
+                "--allow-root".as_ref(),
+                projects.as_os_str(),
+                "--executor".as_ref(),
+                "codex".as_ref(),
+                "--allow-executor".as_ref(),
+                "codex".as_ref(),
+                "--allow-executor".as_ref(),
+                "vibe".as_ref(),
+                "--allow-executor".as_ref(),
+                "claude".as_ref(),
+                "--allow-executor".as_ref(),
+                "agy".as_ref(),
+                "--effort".as_ref(),
+                "high".as_ref(),
+                "--allow-any-model".as_ref(),
+            ],
+        )
+        .await;
+
+    // 1. vibe with no model and effort=off -> omits --model, passes --executor=vibe --effort=off
+    let mut args = parameters();
+    args["repo"] = json!(projects);
+    args["executor"] = json!("vibe");
+    args["effort"] = json!("off");
+    let reply = response(&client, "delegate", args).await;
+    assert_eq!(reply["executor"], "vibe");
+    assert!(reply["model"].is_null());
+    assert_eq!(reply["effort"], "off");
+    assert_eq!(reply["repo"], json!(projects));
+
+    // 2. claude with model and effort=ultra -> passes --executor=claude --model=... --effort=ultra
+    let mut args = parameters();
+    args["repo"] = json!(projects);
+    args["executor"] = json!("claude");
+    args["model"] = json!("claude-opus-4-6");
+    args["effort"] = json!("ultra");
+    let reply = response(&client, "delegate", args).await;
+    assert_eq!(reply["executor"], "claude");
+    assert_eq!(reply["model"], "claude-opus-4-6");
+    assert_eq!(reply["effort"], "ultra");
+
+    // 3. agy with model and omitted effort (server default effort=high is NOT applied to agy) -> omits --effort
+    let mut args = parameters();
+    args["repo"] = json!(projects);
+    args["executor"] = json!("agy");
+    args["model"] = json!("gemini-4-neon-high");
+    let reply = response(&client, "delegate", args).await;
+    assert_eq!(reply["executor"], "agy");
+    assert_eq!(reply["model"], "gemini-4-neon-high");
+    assert!(reply["effort"].is_null());
+
+    let log = fs::read_to_string(&argv_log).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 3, "{log}");
+
+    assert!(lines[0].contains("--executor=vibe"), "{}", lines[0]);
+    assert!(!lines[0].contains("--model="), "{}", lines[0]);
+    assert!(lines[0].contains("--effort=off"), "{}", lines[0]);
+
+    assert!(lines[1].contains("--executor=claude"), "{}", lines[1]);
+    assert!(lines[1].contains("--model=claude-opus-4-6"), "{}", lines[1]);
+    assert!(lines[1].contains("--effort=ultra"), "{}", lines[1]);
+
+    assert!(lines[2].contains("--executor=agy"), "{}", lines[2]);
+    assert!(lines[2].contains("--model=gemini-4-neon-high"), "{}", lines[2]);
+    assert!(!lines[2].contains("--effort="), "{}", lines[2]);
+
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn preserves_v012_write_binding_and_supports_optional_implement_route() {
+    let f = Fixture::new();
+    git(&f.repo, &["init", "-q", "-b", "fixture-main"]);
+    let head = initial_commit(&f.repo);
+    let projects = f.repo.parent().unwrap().join("projects");
+    let other_repo = projects.join("other");
+    fs::create_dir_all(&other_repo).unwrap();
+    git(&other_repo, &["init", "-q", "-b", "fixture-main"]);
+    let other_head = initial_commit(&other_repo);
+
+    let check = f.repo.with_file_name("host-check");
+    fs::write(&check, "#!/bin/sh\nset -eu\ntest -f src/implemented.txt\n").unwrap();
+    fs::set_permissions(&check, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (client, _) = f
+        .connect_with(
+            &f.repo,
+            "implement",
+            &[
+                "--allow-root".as_ref(),
+                projects.as_os_str(),
+                "--allow-executor".as_ref(),
+                "codex".as_ref(),
+                "--allow-executor".as_ref(),
+                "vibe".as_ref(),
+                "--allow-model".as_ref(),
+                "custom-*".as_ref(),
+                "--write-check".as_ref(),
+                check.as_os_str(),
+                "--write-path=src".as_ref(),
+            ],
+        )
+        .await;
+
+    // Checkout with omitted arguments object works and reports write_paths only for write_enabled_repo.
+    let no_args_checkout = timeout(Duration::from_secs(12), client.call_tool(CallToolRequestParams::new("checkout")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(no_args_checkout.is_error, Some(false), "{no_args_checkout:?}");
+    let default_checkout = no_args_checkout.structured_content.unwrap();
+    assert_eq!(default_checkout["write_enabled_repo"], json!(f.repo));
+    assert_eq!(default_checkout["write_paths"], json!(["src"]));
+
+    let other_checkout = response(&client, "checkout", json!({"repo": other_repo})).await;
+    assert_eq!(other_checkout["write_enabled_repo"], json!(f.repo));
+    assert_eq!(other_checkout["write_paths"], json!([]));
+
+    // Implement targeting an allow-root repo (not write-enabled --repo) is rejected with checkout_mismatch.
+    let mut args = parameters();
+    args["request_id"] = json!("impl-wrong-repo");
+    args["expected_checkout"] = json!({"repo": other_repo, "head": other_head});
+    args["paths"] = json!(["src"]);
+    let mismatch = response(&client, "implement", args.clone()).await;
+    assert_eq!(mismatch["outcome"], "checkout_mismatch");
+    assert_eq!(mismatch["reason"], "root");
+
+    // Implement rejects non-codex executor, disallowed model, and invalid codex effort.
+    args["expected_checkout"] = json!({"repo": f.repo, "head": head});
+    for (field, value) in [("executor", "vibe"), ("model", "disallowed-model"), ("effort", "off")] {
+        let mut bad = args.clone();
+        bad[field] = json!(value);
+        let result = call(&client, "implement", bad).await;
+        assert_eq!(result.is_error, Some(true), "expected implement rejection for {field}={value}");
+    }
+    assert!(f.launches().is_empty());
+
+    // Implement on --repo with allowed custom model and xhigh effort succeeds and passes verify.
+    args["request_id"] = json!("impl-custom-route");
+    args["executor"] = json!("codex");
+    args["model"] = json!("custom-codex");
+    args["effort"] = json!("xhigh");
+    let launched = response(&client, "implement", args).await;
+    assert_eq!(launched["outcome"], "launched", "{launched}");
+    assert_eq!(launched["repo"], json!(f.repo));
+    assert_eq!(launched["executor"], "codex");
+    assert_eq!(launched["model"], "custom-codex");
+    assert_eq!(launched["effort"], "xhigh");
+    let id = launched["run_id"].as_str().unwrap();
+    assert_eq!(response(&client, "wait", json!({"run_id": id})).await["state"], "finished");
+    let verified = response(&client, "verify", json!({"run_id": id})).await;
+    assert_eq!(verified["outcome"], "verified");
+    assert_eq!(verified["verdict"], "pass");
+
     client.cancel().await.unwrap();
 }

@@ -1,4 +1,4 @@
-use super::{CLI_PROTOCOL_ERROR, CLI_START_ERROR, Companion, Envelope, HerderUnavailable, WorkerState};
+use super::{CLI_PROTOCOL_ERROR, CLI_START_ERROR, Companion, Envelope, HerderUnavailable, WorkerState, exact_args};
 use crate::WaitArgs;
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
@@ -21,12 +21,13 @@ struct WaitRun {
 
 impl Companion {
     pub async fn wait_for_run(&self, args: WaitArgs) -> Result<Value> {
+        let repo = self.resolve_repo(args.repo.as_deref())?;
         let seconds = args.timeout_seconds.unwrap_or(15);
         ensure!((1..=30).contains(&seconds), "timeout_seconds must be between 1 and 30");
         let timeout_arg = seconds.to_string();
         let flags = ["--timeout".as_ref(), timeout_arg.as_ref()];
-        let cli_args = self.exact_args("wait", &args.run_id, &flags)?;
-        let mut child = Command::from(self.cli_command(&cli_args))
+        let cli_args = exact_args(&repo, "wait", &args.run_id, &flags)?;
+        let mut child = Command::from(self.cli_command(&repo, &cli_args))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
