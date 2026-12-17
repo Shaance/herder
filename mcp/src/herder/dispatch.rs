@@ -121,6 +121,20 @@ impl Companion {
             result["effort"] = json!(route.effort);
             return Ok(result);
         }
+        if !reply.ok && run_id.is_none() && reply.data["outcome"] == "isolated_repo" {
+            let executor = reply.data["executor"].as_str().ok_or(CLI_PROTOCOL_ERROR)?;
+            let matched = reply.data["matched"].as_str().ok_or(CLI_PROTOCOL_ERROR)?;
+            return Ok(json!({
+                "outcome": "isolated_repo",
+                "run_id": null,
+                "repo": repo,
+                "executor": executor,
+                "model": route.model,
+                "effort": route.effort,
+                "matched": matched,
+                "error": format!("Executor {executor} is not allowed for this checkout: it matches {matched}; use vibe or codex"),
+            }));
+        }
         let (outcome, error) = match (reply.ok, run_id, reply.data["outcome"].as_str()) {
             (true, Some(_), Some("replayed")) => ("replayed", None),
             (false, None, Some("request_conflict")) => {

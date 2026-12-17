@@ -58,6 +58,9 @@ impl Fixture {
     fn command(&self, executable: &Path, worker: &str) -> Command {
         let mut cmd = Command::new(executable);
         cmd.env_remove("HERDER_SKILLS_DIR")
+            .env_remove("REPORT_CONFIG")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("ANTHROPIC_BASE_URL")
             .env("HERDER_STATE_DIR", &self.state)
             .env("HERDER_TEST_WORKER", worker)
             .env("HOME", &self.home)
@@ -1781,6 +1784,32 @@ async fn implement_and_verify_normalize_curdir_write_paths_and_reject_git_paths(
     let verified = response(&client, "verify", json!({"run_id": id})).await;
     assert_eq!(verified["outcome"], "verified", "{verified}");
     assert_eq!(verified["verdict"], "pass", "{verified}");
+
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn delegate_surfaces_isolated_repo_outcome_from_cli() {
+    let f = Fixture::new();
+    git(&f.repo, &["init", "-q", "-b", "fixture-main"]);
+    let _head = initial_commit(&f.repo);
+    git(&f.repo, &["remote", "add", "origin", "git@github.com:acme/x.git"]);
+    let cfg_dir = f.home.join(".config/agent-report");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(cfg_dir.join("config.json"), r#"{"localRemotes":["github.com/acme/"]}"#).unwrap();
+
+    let (client, _) = f
+        .connect_raw(
+            "review",
+            &["--repo".as_ref(), f.repo.as_os_str(), "--executor=agy".as_ref(), "--model=gemini-3.1-pro-high".as_ref()],
+        )
+        .await;
+    let denied = response(&client, "delegate", parameters()).await;
+    assert_eq!(denied["outcome"], "isolated_repo", "{denied}");
+    assert_eq!(denied["executor"], "agy", "{denied}");
+    assert_eq!(denied["matched"], "github.com/acme", "{denied}");
+    assert!(denied["error"].as_str().unwrap().contains("github.com/acme"), "{denied}");
+    assert!(f.launches().is_empty());
 
     client.cancel().await.unwrap();
 }

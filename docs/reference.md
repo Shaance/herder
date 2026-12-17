@@ -163,6 +163,8 @@ For executors other than `agy`, extra dispatch arguments after `--` go to the ex
 
 Dispatch and handoff accept `--effort <LEVEL>` for Codex and Claude. Accepted levels are `low`, `medium`, `high`, `xhigh`, `max` and `ultra`. The executor determines which levels a model supports. Its configured default applies when both herder's `--effort` and native effort arguments are omitted. With the herder flag omitted, native effort arguments after `--` are forwarded and `requested_effort` remains empty. Vibe uses the selected model alias's `thinking` setting in `config.toml`. Herder rejects a request that also sets native effort after `--`. Codex receives the requested effort on each launch and resume. Claude receives it at launch and resumes with the saved session options.
 
+Before staging anything, dispatch, handoff, and resume check the agent-report isolation config (`REPORT_CONFIG`, else `$XDG_CONFIG_HOME/agent-report/config.json`, else `~/.config/agent-report/config.json`; absent means no check). When the checkout lies under a `localPaths` entry or one of its configured Git remote URLs matches a `localRemotes` fragment, `agy` arms and `claude` arms without an `ANTHROPIC_BASE_URL` gateway (environment or the profile's `settings.json`) are refused with the JSON outcome `isolated_repo` naming the `executor` and the `matched` path or remote fragment; `vibe`, `codex`, and gatewayed `claude` arms are never refused on their own and never read the config, while a matrix containing any refused arm launches no arm. A malformed or unreadable config fails a gated request with an error naming the config file.
+
 ## Dispatch with verification
 
 ```sh

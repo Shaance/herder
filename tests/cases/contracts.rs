@@ -1363,3 +1363,207 @@ print('{"type":"turn.completed"}')
     assert!(resume_args.contains("-c\napproval_policy=\"never\"\n"), "{resume_args}");
     assert_eq!(fs::read_to_string(f.state.join("codex-bytecode")).unwrap(), "1");
 }
+
+fn isolation_config(f: &Fixture, value: Value) -> PathBuf {
+    let path = f.root.join("agent-report-config.json");
+    fs::write(&path, value.to_string()).unwrap();
+    path
+}
+
+fn dispatch_with_config(f: &Fixture, cmd: &mut Command, extra: &[&str], expected: i32) -> Value {
+    let brief = f.root.join("brief.md");
+    let mut args = vec!["dispatch", "--brief", brief.to_str().unwrap(), "--repo", "."];
+    args.extend(extra);
+    Fixture::call_with(cmd, &args, expected)
+}
+
+#[test]
+fn dispatch_refuses_agy_on_an_isolated_remote() {
+    let f = Fixture::new();
+    f.git(&["remote", "add", "origin", "git@github.com:acme/x.git"]);
+    let config = isolation_config(&f, json!({"localRemotes": ["github.com/acme/"] }));
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config);
+    let refused = dispatch_with_config(&f, &mut cmd, &["--executor", "agy", "--model", AGY_MODEL], 1);
+    assert_eq!(refused["data"], json!({"outcome": "isolated_repo", "executor": "agy", "matched": "github.com/acme"}));
+    assert!(!f.state.join("runs").exists());
+
+    // Inherited GIT_DIR from an enclosing hook pointing at another repo cannot bypass remote matching.
+    let other = Fixture::new();
+    other.git(&["remote", "add", "origin", "git@github.com:octocat/herder.git"]);
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("GIT_DIR", other.repo.join(".git"));
+    let refused = dispatch_with_config(&f, &mut cmd, &["--executor", "agy", "--model", AGY_MODEL], 1);
+    assert_eq!(refused["data"]["outcome"], "isolated_repo");
+    assert!(!f.state.join("runs").exists());
+}
+
+#[test]
+fn dispatch_refuses_agy_on_an_isolated_path() {
+    let f = Fixture::new();
+    let root = f.root.to_str().unwrap().to_owned();
+    let config = isolation_config(&f, json!({"localPaths": [root] }));
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config);
+    let refused = dispatch_with_config(&f, &mut cmd, &["--executor", "agy", "--model", AGY_MODEL], 1);
+    assert_eq!(refused["data"]["outcome"], "isolated_repo");
+    assert_eq!(refused["data"]["matched"], json!(root));
+    assert!(!f.state.join("runs").exists());
+}
+
+#[test]
+fn dispatch_allows_vibe_and_unlisted_remotes_under_an_isolation_config() {
+    let f = Fixture::new();
+    f.git(&["remote", "add", "origin", "git@github.com:acme/x.git"]);
+    let config = isolation_config(&f, json!({"localRemotes": ["github.com/acme/"] }));
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config);
+    let launched = dispatch_with_config(&f, &mut cmd, &["--executor", "vibe"], 0);
+    assert!(launched["data"]["run_id"].as_str().is_some(), "{launched}");
+
+    let g = Fixture::new();
+    g.git(&["remote", "add", "origin", "git@github.com:octocat/herder.git"]);
+    let config = isolation_config(&g, json!({"localRemotes": ["github.com/acme/"] }));
+    let mut cmd = g.cmd();
+    cmd.env("REPORT_CONFIG", &config);
+    let launched = dispatch_with_config(&g, &mut cmd, &["--executor", "agy", "--model", AGY_MODEL], 0);
+    assert!(launched["data"]["run_id"].as_str().is_some(), "{launched}");
+
+    // A local-only repo with no configured remotes is allowed under a localRemotes config.
+    let h = Fixture::new();
+    let config = isolation_config(&h, json!({"localRemotes": ["github.com/acme/"] }));
+    let mut cmd = h.cmd();
+    cmd.env("REPORT_CONFIG", &config);
+    let launched = dispatch_with_config(&h, &mut cmd, &["--executor", "agy", "--model", AGY_MODEL], 0);
+    assert!(launched["data"]["run_id"].as_str().is_some(), "{launched}");
+}
+
+#[test]
+fn dispatch_gates_claude_on_an_isolated_repo_without_a_gateway() {
+    let f = Fixture::new();
+    f.git(&["remote", "add", "origin", "git@github.com:acme/x.git"]);
+    let config = isolation_config(&f, json!({"localRemotes": ["github.com/acme/"] }));
+
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config);
+    let refused = dispatch_with_config(&f, &mut cmd, &["--executor", "claude"], 1);
+    assert_eq!(refused["data"]["outcome"], "isolated_repo");
+    assert_eq!(refused["data"]["executor"], "claude");
+    assert!(!f.state.join("runs").exists());
+
+    // A gateway in the profile's settings.json allows the dispatch.
+    let profile = f.root.join("claude-profile");
+    fs::create_dir(&profile).unwrap();
+    fs::write(profile.join("settings.json"), r#"{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example.test"}}"#)
+        .unwrap();
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config);
+    let launched =
+        dispatch_with_config(&f, &mut cmd, &["--executor", "claude", "--profile", profile.to_str().unwrap()], 0);
+    assert!(launched["data"]["run_id"].as_str().is_some(), "{launched}");
+
+    // A gateway in the environment allows dispatch, but resuming without the gateway is refused.
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let launched = dispatch_with_config(&f, &mut cmd, &["--executor", "claude"], 0);
+    let run_id = launched["data"]["run_id"].as_str().unwrap();
+    let delta = f.root.join("delta.md");
+    fs::write(&delta, "follow up\n").unwrap();
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config);
+    let resumed = Fixture::call_with(&mut cmd, &["resume", run_id, "--brief", delta.to_str().unwrap()], 1);
+    assert_eq!(resumed["data"]["outcome"], "isolated_repo", "{resumed}");
+    assert_eq!(resumed["data"]["executor"], "claude", "{resumed}");
+}
+
+#[test]
+fn dispatch_refuses_an_isolated_matrix_before_any_arm_launches() {
+    let f = Fixture::new();
+    f.git(&["remote", "add", "origin", "git@github.com:acme/x.git"]);
+    let config = isolation_config(&f, json!({"localRemotes": ["github.com/acme/"] }));
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config);
+    let agy_arm = format!("agy:{AGY_MODEL}");
+    let refused =
+        dispatch_with_config(&f, &mut cmd, &["--mode", "review", "--arm", "vibe:model-x@low", "--arm", &agy_arm], 1);
+    assert_eq!(refused["data"], json!({"outcome": "isolated_repo", "executor": "agy", "matched": "github.com/acme"}));
+    assert!(!f.state.join("runs").exists());
+    assert!(!f.state.join("launch-args").exists());
+}
+
+#[test]
+fn dispatch_discovers_isolation_config_via_xdg_and_expands_tilde_paths() {
+    let f = Fixture::new();
+    f.git(&["remote", "add", "origin", "git@github.com:acme/x.git"]);
+
+    // No config (and relative XDG_CONFIG_HOME ignored per XDG spec) leaves dispatch unchanged.
+    let mut cmd = f.cmd();
+    cmd.env("XDG_CONFIG_HOME", "relative-xdg");
+    let launched = dispatch_with_config(&f, &mut cmd, &["--executor", "agy", "--model", AGY_MODEL], 0);
+    assert!(launched["data"]["run_id"].as_str().is_some(), "{launched}");
+
+    // Absolute XDG_CONFIG_HOME discovers $XDG_CONFIG_HOME/agent-report/config.json.
+    let xdg = f.root.join("xdg");
+    fs::create_dir_all(xdg.join("agent-report")).unwrap();
+    fs::write(xdg.join("agent-report/config.json"), r#"{"localRemotes":["github.com/acme/"]}"#).unwrap();
+    let mut cmd = f.cmd();
+    cmd.env("XDG_CONFIG_HOME", &xdg);
+    let refused = dispatch_with_config(&f, &mut cmd, &["--executor", "agy", "--model", AGY_MODEL], 1);
+    assert_eq!(refused["data"]["outcome"], "isolated_repo", "{refused}");
+}
+
+#[test]
+fn malformed_agent_report_config_fails_closed_for_gated_executors_only() {
+    let f = Fixture::new();
+    f.git(&["remote", "add", "origin", "git@github.com:acme/x.git"]);
+    let config = f.root.join("agent-report-config.json");
+    for body in [
+        "not json",
+        r#"["array"]"#,
+        r#"{"localPaths": "nope"}"#,
+        r#"{"localRemotes": [""]}"#,
+        r#"{"localRemotes": ["https://"]}"#,
+    ] {
+        fs::write(&config, body).unwrap();
+        let mut cmd = f.cmd();
+        cmd.env("REPORT_CONFIG", &config);
+        let failed = dispatch_with_config(&f, &mut cmd, &["--executor", "agy", "--model", AGY_MODEL], 1);
+        assert!(failed["data"].is_null(), "{body}: {failed}");
+        let error = failed["error"].as_str().unwrap();
+        assert!(error.contains(config.to_str().unwrap()), "{body}: {error}");
+        assert!(!error.contains("isolated_repo"), "{body}: {error}");
+        assert!(!f.state.join("runs").exists(), "{body}");
+    }
+
+    // Vibe never reads the config, even when it is malformed.
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config);
+    let launched = dispatch_with_config(&f, &mut cmd, &["--executor", "vibe"], 0);
+    assert!(launched["data"]["run_id"].as_str().is_some(), "{launched}");
+
+    // REPORT_CONFIG must point at an existing file and expands `~`.
+    let g = Fixture::new();
+    let missing = g.root.join("missing-config.json");
+    let mut cmd = g.cmd();
+    cmd.env("REPORT_CONFIG", &missing);
+    let failed = dispatch_with_config(&g, &mut cmd, &["--executor", "agy", "--model", AGY_MODEL], 1);
+    assert!(failed["error"].as_str().unwrap().contains(missing.to_str().unwrap()), "{failed}");
+    assert!(!g.state.join("runs").exists());
+
+    let home = g.root.join("fixture-home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("custom-report.json"), json!({"localPaths": [g.root]}).to_string()).unwrap();
+    let mut cmd = g.cmd();
+    cmd.env("REPORT_CONFIG", "~/custom-report.json");
+    let refused = dispatch_with_config(&g, &mut cmd, &["--executor", "agy", "--model", AGY_MODEL], 1);
+    assert_eq!(refused["data"]["outcome"], "isolated_repo");
+    assert!(!g.state.join("runs").exists());
+
+    // An unreadable default config path (e.g. a directory) fails closed instead of bypassing.
+    let bad_default = home.join(".config/agent-report/config.json");
+    fs::create_dir_all(&bad_default).unwrap();
+    let mut cmd = g.cmd();
+    let failed = dispatch_with_config(&g, &mut cmd, &["--executor", "agy", "--model", AGY_MODEL], 1);
+    assert!(failed["error"].as_str().unwrap().contains(bad_default.to_str().unwrap()), "{failed}");
+    assert!(!g.state.join("runs").exists());
+}

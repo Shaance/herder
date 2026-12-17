@@ -75,13 +75,13 @@ fn lint_snapshot(bytes: &[u8], mode: &str, repo: &Path, state: &Path) -> Result<
     Ok(())
 }
 
-fn resolve_target(executor: Executor, profile: &Option<PathBuf>) -> Result<Target> {
-    Ok(match executor {
-        Executor::Claude => Target::Claude { profile: process::profile(profile.clone())? },
+fn resolve_target(executor: Executor, profile: &Option<PathBuf>) -> Target {
+    match executor {
+        Executor::Claude => Target::Claude { profile: profile.clone() },
         Executor::Vibe => Target::Vibe,
         Executor::Codex => Target::Codex,
         Executor::Agy => Target::Agy,
-    })
+    }
 }
 
 fn read_unkeyed_brief(brief: &Path, mode: DispatchMode) -> Result<Vec<u8>> {
@@ -258,7 +258,7 @@ fn dispatch_single(
     if accept_with.is_some() {
         store::require_external_state(&spec.repo, spec.store.root())?;
     }
-    let target = resolve_target(arm.executor, &spec.profile)?;
+    let target = resolve_target(arm.executor, &spec.profile);
     let bytes = if handoff {
         // Validate the continuation document before any staging or launch side effect.
         let document = match crate::handoff::document(&spec.brief) {
@@ -369,7 +369,7 @@ fn dispatch_matrix(spec: DispatchSpec<'_>, arms: Vec<ResolvedArm>) -> Result<(Ou
         let arm_label = arm.label.clone();
         let run_name = spec.name.as_ref().map(|base| format!("{base}-{arm_label}"));
         let result = (|| -> Result<_> {
-            let target = resolve_target(arm.executor, &spec.profile)?;
+            let target = resolve_target(arm.executor, &spec.profile);
             let mut staged = stage_run(&spec, &bytes, false, target.executor(), pinned_head.as_deref())?;
             let snapshot = std::mem::replace(
                 &mut staged.snapshot,
@@ -430,7 +430,7 @@ pub(crate) fn dispatch(
         time_limit,
         ..
     } = args;
-    let spec = DispatchSpec {
+    let mut spec = DispatchSpec {
         store,
         repo: store::repo(&repo)?,
         mode,
@@ -445,6 +445,14 @@ pub(crate) fn dispatch(
         worktree,
         time_limit,
     };
+    let executors = match &plan {
+        DispatchPlan::Single(arm) => vec![arm.executor],
+        DispatchPlan::Matrix(arms) => arms.iter().map(|arm| arm.executor).collect(),
+    };
+    if executors.contains(&Executor::Claude) {
+        spec.profile = process::profile(spec.profile.clone())?;
+    }
+    crate::isolation::require_dispatch_allowed(&spec.repo, &executors, spec.profile.as_deref())?;
     match plan {
         DispatchPlan::Single(arm) => {
             dispatch_single(spec, arm, handoff, request_id, accept_with, checks, check_timeout, &ignores)
