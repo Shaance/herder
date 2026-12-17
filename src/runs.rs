@@ -445,6 +445,7 @@ pub fn resume_with_source(
         );
         return Ok(observe_until(run, Some(store), None, source));
     }
+    crate::isolation::require_dispatch_allowed(run.source_root(), &[executor], run.launch.target().profile())?;
     ensure!(!contents.is_empty(), "delta brief missing or empty");
     let dir = &store.dir;
     let (native, attempt) = if let Launch::PendingResume { previous, attempt, error } = &run.launch

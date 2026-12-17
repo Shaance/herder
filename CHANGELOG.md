@@ -4,6 +4,10 @@ All notable changes to herder are listed here. herder follows [Semantic Versioni
 
 ## Unreleased
 
+## 0.13.1 (2026-12-17)
+
+- `herder dispatch`, `herder handoff`, and `herder resume` refuse executors that must stay off isolated checkouts: when the agent-report config (`REPORT_CONFIG`, `$XDG_CONFIG_HOME/agent-report/config.json` or `~/.config/agent-report/config.json`) lists the checkout's path or a normalized Git remote, `agy` arms and `claude` arms without an `ANTHROPIC_BASE_URL` gateway are denied with the JSON outcome `isolated_repo` before anything is staged or launched, and `herder-mcp` surfaces the `isolated_repo` outcome directly. `vibe`, `codex`, and gatewayed `claude` arms never read the config on their own, and without a config dispatch is unchanged.
+
 ## 0.13.0 (2026-12-16)
 
 - `herder dispatch` now accepts repeatable `--arm <executor>:<model>[@<effort>]` specifications for heterogeneous multi-model and cross-executor matrices, and maps `--effort` (`off..max`) natively to Vibe's `--thinking` flag.

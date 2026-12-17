@@ -283,6 +283,9 @@ echo "RUN_DIR=$1 PID=$pid {key}=native-1""#
             .env("HERDER_SKILLS_DIR", &self.skills)
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("REPORT_CONFIG")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("ANTHROPIC_BASE_URL")
             .env("REX_BLOCK", "test-block");
         cmd
     }

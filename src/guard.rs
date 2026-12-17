@@ -28,8 +28,19 @@ pub fn host_check(repo: &Path, path: &Path) -> Result<PathBuf> {
 #[derive(Debug, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum DispatchDenied {
-    CheckoutBusy { run_id: Option<String>, message: &'static str },
-    CheckoutMismatch { reason: CheckoutMismatch },
+    CheckoutBusy {
+        run_id: Option<String>,
+        message: &'static str,
+    },
+    CheckoutMismatch {
+        reason: CheckoutMismatch,
+    },
+    IsolatedRepo {
+        executor: &'static str,
+        matched: String,
+        #[serde(skip_serializing)]
+        config: PathBuf,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -41,17 +52,22 @@ pub enum CheckoutMismatch {
 
 impl fmt::Display for DispatchDenied {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::CheckoutBusy { message, .. } => message,
-            Self::CheckoutMismatch { reason } => match reason {
+        match self {
+            Self::CheckoutBusy { message, .. } => f.write_str(message),
+            Self::CheckoutMismatch { reason } => f.write_str(match reason {
                 CheckoutMismatch::Branch => {
                     "the checkout branch differs from --expected-branch; inspect it with herder context"
                 }
                 CheckoutMismatch::Head => {
                     "the checkout HEAD differs from --expected-head; inspect it with herder context"
                 }
-            },
-        })
+            }),
+            Self::IsolatedRepo { executor, matched, config } => write!(
+                f,
+                "executor {executor} is not allowed for this checkout: it matches {matched} in {}; use --executor vibe",
+                config.display()
+            ),
+        }
     }
 }
 
