@@ -1,26 +1,58 @@
 mod args;
 
-use self::args::Models;
+use self::args::{DispatchPlan, ResolvedArm};
 use crate::{
-    DispatchArgs,
+    cli::DispatchArgs,
     dispatch_request::DispatchRequest,
     domain::*,
     output::{CheckedLaunchVerification, LaunchOutcome, Launched, Output},
     process::{self, ScriptSource},
     runs,
     store::{self, LockedRun, RunId, Store},
+    worktree::PendingWorktree,
     writer_slot::Slot,
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::{
-    fs,
+    collections::BTreeMap,
+    fs::{self, File},
     io::{Read, Write},
     num::NonZeroU32,
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+struct DispatchSnapshot {
+    baseline_commit: Option<String>,
+    dirty: BTreeMap<String, Option<String>>,
+    staged: Option<BTreeMap<String, StagedState>>,
+}
+
+struct StagedRun {
+    id: RunId,
+    locked: LockedRun,
+    lifecycle: Option<File>,
+    pending_wt: Option<PendingWorktree>,
+    snapshot: DispatchSnapshot,
+}
+
+struct DispatchSpec<'a> {
+    store: &'a Store,
+    repo: PathBuf,
+    mode: DispatchMode,
+    brief: PathBuf,
+    goal: Option<String>,
+    name: Option<String>,
+    profile: Option<PathBuf>,
+    pane: bool,
+    paths: Vec<String>,
+    expected_head: Option<String>,
+    expected_branch: Option<String>,
+    worktree: Option<String>,
+    time_limit: Option<u64>,
+}
 
 fn lint_snapshot(bytes: &[u8], mode: &str, repo: &Path, state: &Path) -> Result<()> {
     let state = state.canonicalize().unwrap_or_else(|_| state.to_owned());
@@ -43,24 +75,348 @@ fn lint_snapshot(bytes: &[u8], mode: &str, repo: &Path, state: &Path) -> Result<
     Ok(())
 }
 
+fn resolve_target(executor: Executor, profile: &Option<PathBuf>) -> Result<Target> {
+    Ok(match executor {
+        Executor::Claude => Target::Claude { profile: process::profile(profile.clone())? },
+        Executor::Vibe => Target::Vibe,
+        Executor::Codex => Target::Codex,
+        Executor::Agy => Target::Agy,
+    })
+}
+
+fn read_unkeyed_brief(brief: &Path, mode: DispatchMode) -> Result<Vec<u8>> {
+    let nonempty_file = |m: fs::Metadata| m.is_file() && m.len() > 0;
+    let mut failure = None;
+    if fs::metadata(brief).is_ok_and(nonempty_file) {
+        // The path can be replaced between the metadata check and open.
+        let read = || -> std::io::Result<Option<Vec<u8>>> {
+            let mut file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(brief)?;
+            let mut bytes = Vec::new();
+            Ok((file.metadata().is_ok_and(nonempty_file) && file.read_to_end(&mut bytes)? > 0).then_some(bytes))
+        };
+        match read() {
+            Ok(Some(bytes)) => return Ok(bytes),
+            Ok(None) => {}
+            Err(error) => failure = Some(error),
+        }
+    }
+    // Let the linter describe a brief that cannot be read, as before the snapshot.
+    process::lint(brief, mode.as_str())?;
+    match failure {
+        Some(error) => Err(error).with_context(|| format!("read dispatch brief {}", brief.display())),
+        None => anyhow::bail!("brief '{}' must be a regular, nonempty file", brief.display()),
+    }
+}
+
+fn resolve_worktree_pin(spec: &DispatchSpec<'_>) -> Result<Option<String>> {
+    let Some(wt_spec) = &spec.worktree else {
+        return Ok(None);
+    };
+    crate::guard::check_pins(&spec.repo, spec.store, spec.expected_head.as_deref(), spec.expected_branch.as_deref())?;
+    Ok(Some(crate::worktree::resolve_pin(&spec.repo, wt_spec)?))
+}
+
+fn stage_run(
+    spec: &DispatchSpec<'_>,
+    bytes: &[u8],
+    protected: bool,
+    executor: Executor,
+    pinned_head: Option<&str>,
+) -> Result<StagedRun> {
+    let snapshot = if let Some(head) = pinned_head {
+        DispatchSnapshot {
+            baseline_commit: Some(head.to_owned()),
+            dirty: BTreeMap::new(),
+            staged: Some(BTreeMap::new()),
+        }
+    } else {
+        let baseline_commit = if !protected {
+            process::checked(std::process::Command::new("git").arg("-C").arg(&spec.repo).args(["rev-parse", "HEAD"]))
+                .ok()
+                .map(|s| s.trim().to_owned())
+        } else {
+            None
+        };
+        let mut dirty = BTreeMap::new();
+        let staged = if let Some(head) = &baseline_commit {
+            for path in crate::verify::dirty_paths(&spec.repo, None)?.all() {
+                let hash = crate::verify::content_hash(&spec.repo, &path, None)?;
+                dirty.insert(path, hash);
+            }
+            Some(crate::verify::staged_states(&spec.repo, head, dirty.keys(), None)?)
+        } else {
+            None
+        };
+        DispatchSnapshot { baseline_commit, dirty, staged }
+    };
+    let (id, locked) = spec.store.create()?;
+    let lifecycle = if executor == Executor::Claude {
+        Some(crate::claude::try_lock_lifecycle(&locked.dir)?.context("new Claude worker is already locked")?)
+    } else {
+        None
+    };
+    store::atomic(&locked.dir.join("input.md"), bytes)?;
+    let pending_wt =
+        pinned_head.map(|head| crate::worktree::create(&spec.repo, spec.store.root(), &id, head)).transpose()?;
+    Ok(StagedRun { id, locked, lifecycle, pending_wt, snapshot })
+}
+
+impl DispatchSpec<'_> {
+    fn build_run(
+        &self,
+        staged: &StagedRun,
+        name: Option<String>,
+        arm: &ResolvedArm,
+        target: &Target,
+        snapshot: DispatchSnapshot,
+        accept_with: Option<PathBuf>,
+    ) -> Run {
+        let (run_repo, worktree) = match &staged.pending_wt {
+            Some(wt) => (wt.path().to_path_buf(), WorktreeRecord::managed(self.repo.clone())),
+            None => (self.repo.clone(), WorktreeRecord(None)),
+        };
+        Run {
+            name: name.unwrap_or_else(|| staged.id.to_string()),
+            id: staged.id.to_string(),
+            mode: Some(self.mode),
+            model: arm.model.clone(),
+            requested_effort: arm.effort.clone(),
+            extra: arm.extra.clone(),
+            time_limit_seconds: self.time_limit,
+            attempt_overrides: Default::default(),
+            repo: run_repo,
+            worktree,
+            baseline_commit: snapshot.baseline_commit,
+            dispatch_dirty: snapshot.dirty,
+            dispatch_staged: snapshot.staged,
+            brief: self.store.dir(&staged.id).join("input.md"),
+            goal: self.goal.clone(),
+            launch: Launch::Starting { target: target.clone() },
+            attempt: NonZeroU32::MIN,
+            resume_worker_dir: None,
+            request_attempts: Default::default(),
+            authorized_paths: self.paths.clone(),
+            accept_with,
+            protected_verification: None,
+            verifications: vec![],
+            created_at: store::timestamp(),
+        }
+    }
+}
+
+fn launch_staged(
+    mut run: Run,
+    locked: &LockedRun,
+    mut pending_wt: Option<PendingWorktree>,
+    pane: bool,
+) -> (Launched, i32) {
+    let outcome = match runs::launch(&mut run, LaunchPhase::Initial, locked) {
+        Err(error) => {
+            if matches!(run.launch, Launch::Failed { .. })
+                && let Some(wt) = pending_wt.take()
+            {
+                // Worker never started; clean up the staged worktree immediately.
+                // Keep `worktree_managed` active if removal fails so `herder clean` can retry later.
+                if wt.remove_now().is_ok() {
+                    run.worktree.mark_removed();
+                    let _ = locked.save(&run);
+                }
+            } else if let Some(mut wt) = pending_wt.take() {
+                wt.defuse();
+            }
+            LaunchOutcome::LaunchFailed(format!("{error:#}"))
+        }
+        Ok(()) => {
+            if let Some(mut wt) = pending_wt.take() {
+                wt.defuse();
+            }
+            if pane {
+                match runs::pane(&run, &locked.dir) {
+                    Ok(()) => LaunchOutcome::Started,
+                    Err(error) => LaunchOutcome::PaneFailed(format!("worker recorded; pane failed: {error:#}")),
+                }
+            } else {
+                LaunchOutcome::Started
+            }
+        }
+    };
+    let code = i32::from(!matches!(outcome, LaunchOutcome::Started));
+    (Launched { run: Box::new(run), outcome }, code)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_single(
+    spec: DispatchSpec<'_>,
+    arm: ResolvedArm,
+    handoff: bool,
+    request_id: Option<String>,
+    accept_with: Option<PathBuf>,
+    checks: Vec<String>,
+    check_timeout: Option<u32>,
+    ignores: &crate::verify::ScopeIgnores,
+) -> Result<(Output, i32)> {
+    if accept_with.is_some() {
+        store::require_external_state(&spec.repo, spec.store.root())?;
+    }
+    let target = resolve_target(arm.executor, &spec.profile)?;
+    let bytes = if handoff {
+        // Validate the continuation document before any staging or launch side effect.
+        let document = match crate::handoff::document(&spec.brief) {
+            Ok(document) => document,
+            Err(error) => return Ok((Output::Rejection(format!("{error:#}")), 2)),
+        };
+        crate::handoff::prompt(spec.mode, &document).into_bytes()
+    } else if request_id.is_some() {
+        fs::read(&spec.brief).context("read dispatch brief")?
+    } else {
+        read_unkeyed_brief(&spec.brief, spec.mode)?
+    };
+    let request = if let Some(key) = &request_id {
+        let payload = DispatchPayload {
+            mode: spec.mode.as_str(),
+            target: &target,
+            model: arm.model.as_deref(),
+            effort: arm.effort.as_deref(),
+            goal: spec.goal.as_deref(),
+            name: spec.name.as_deref(),
+            extra: &arm.extra,
+            paths: &spec.paths,
+            accept_with: accept_with.as_deref(),
+            expected_head: spec.expected_head.as_deref(),
+            expected_branch: spec.expected_branch.as_deref(),
+            worktree: spec.worktree.as_deref(),
+            time_limit: spec.time_limit,
+            brief: &bytes,
+        };
+        let request = DispatchRequest::new(spec.store, &spec.repo, key, &payload)?;
+        if let Some(run_id) = request.existing()? {
+            return Ok((Output::Replayed { run_id }, 0));
+        }
+        Some(request)
+    } else {
+        None
+    };
+    let accept_with = accept_with.as_deref().map(|path| crate::guard::host_check(&spec.repo, path)).transpose()?;
+    lint_snapshot(&bytes, spec.mode.as_str(), &spec.repo, spec.store.root())?;
+    let pinned_head = resolve_worktree_pin(&spec)?;
+    let mut staged = stage_run(&spec, &bytes, accept_with.is_some(), target.executor(), pinned_head.as_deref())?;
+    let slot = accept_with.is_some().then(|| Slot::lock(spec.store, &spec.repo)).transpose()?;
+    if let Some(request) = &request
+        && let Some(run_id) = request.existing()?
+    {
+        return Ok((Output::Replayed { run_id }, 0));
+    }
+    if let Some(slot) = &slot {
+        crate::guard::require_available(slot, spec.store, &spec.repo)?;
+        crate::guard::require_clean(&spec.repo, &spec.paths)?;
+        staged.snapshot.baseline_commit = spec.expected_head.clone();
+    }
+    if pinned_head.is_none() {
+        crate::guard::check_pins(
+            &spec.repo,
+            spec.store,
+            spec.expected_head.as_deref(),
+            spec.expected_branch.as_deref(),
+        )?;
+    }
+    let snapshot = std::mem::replace(
+        &mut staged.snapshot,
+        DispatchSnapshot { baseline_commit: None, dirty: BTreeMap::new(), staged: None },
+    );
+    let run = spec.build_run(&staged, spec.name.clone(), &arm, &target, snapshot, accept_with);
+    let StagedRun { id, mut locked, lifecycle, pending_wt, .. } = staged;
+    if let Some(request) = &request
+        && let Some(run_id) = request.claim(&mut locked, &run.id)?
+    {
+        return Ok((Output::Replayed { run_id }, 0));
+    }
+    spec.store.publish(&mut locked, &run, &spec.store.dir(&id))?;
+    if let Some(slot) = slot {
+        slot.assign(&run.id)?;
+    }
+    let (mut launched, code) = launch_staged(run, &locked, pending_wt, spec.pane);
+    // Checked dispatch acquires the published run lock again.
+    drop(locked);
+    drop(lifecycle);
+
+    if checks.is_empty() {
+        return Ok((Output::Launch(launched), code));
+    }
+    let attempt = launched.run.attempt;
+    let result = if matches!(launched.outcome, LaunchOutcome::LaunchFailed(_)) {
+        Err(anyhow::anyhow!("worker launch failed"))
+    } else {
+        let deadline = Instant::now() + Duration::from_secs(check_timeout.unwrap_or(3600).into());
+        verify_launched_attempt(spec.store, &id, &mut launched.run, checks, ignores, deadline)
+    };
+    let (verification, check_code) = match result {
+        Ok(verification) => {
+            let code = i32::from(matches!(verification.verdict, Verdict::Fail));
+            (CheckedLaunchVerification::Verified(verification), code)
+        }
+        Err(error) => (CheckedLaunchVerification::Skipped { attempt, message: format!("{error:#}") }, 1),
+    };
+    Ok((Output::CheckedLaunch { launched, verification }, code.max(check_code)))
+}
+
+fn dispatch_matrix(spec: DispatchSpec<'_>, arms: Vec<ResolvedArm>) -> Result<(Output, i32)> {
+    let bytes = read_unkeyed_brief(&spec.brief, spec.mode)?;
+    lint_snapshot(&bytes, spec.mode.as_str(), &spec.repo, spec.store.root())?;
+    // Resolve pinned_head ONCE before launching arms so every arm branches from the exact same SHA.
+    let pinned_head = resolve_worktree_pin(&spec)?;
+    let (mut runs, mut code, mut error) = (vec![], 0, None);
+    for arm in arms {
+        let arm_label = arm.label.clone();
+        let run_name = spec.name.as_ref().map(|base| format!("{base}-{arm_label}"));
+        let result = (|| -> Result<_> {
+            let target = resolve_target(arm.executor, &spec.profile)?;
+            let mut staged = stage_run(&spec, &bytes, false, target.executor(), pinned_head.as_deref())?;
+            let snapshot = std::mem::replace(
+                &mut staged.snapshot,
+                DispatchSnapshot { baseline_commit: None, dirty: BTreeMap::new(), staged: None },
+            );
+            let run = spec.build_run(&staged, run_name, &arm, &target, snapshot, None);
+            let StagedRun { id, mut locked, lifecycle: _lifecycle, pending_wt, .. } = staged;
+            spec.store.publish(&mut locked, &run, &spec.store.dir(&id))?;
+            Ok(launch_staged(run, &locked, pending_wt, spec.pane))
+        })();
+        match result {
+            Ok((launched, one_code)) => {
+                runs.push(launched);
+                code = code.max(one_code);
+            }
+            // Earlier runs may already be working, so their ids must still be reported.
+            Err(e) => {
+                error = Some(format!("{arm_label}: {e:#}"));
+                code = 1;
+                break;
+            }
+        }
+    }
+    Ok((Output::Launches { runs, error }, code))
+}
+
 pub(crate) fn dispatch(
     mut args: DispatchArgs,
     store: &Store,
     handoff: bool,
     checks: Vec<String>,
     check_timeout: Option<u32>,
+    ignore_globs: Vec<String>,
+    no_default_ignores: bool,
 ) -> Result<(Output, i32)> {
-    let reject = |message: String| Ok((Output::Rejection(message), 2));
-    let (extra, models) = match args::validate(&mut args, handoff, &checks) {
-        Ok(validated) => validated,
-        Err(message) => return reject(message),
+    let plan = match args::validate(&mut args, handoff, &checks) {
+        Ok(plan) => plan,
+        Err(message) => return Ok((Output::Rejection(message), 2)),
+    };
+    let ignores = match crate::verify::ScopeIgnores::new(&ignore_globs, no_default_ignores) {
+        Ok(ignores) => ignores,
+        Err(message) => return Ok((Output::Rejection(message), 2)),
     };
     let DispatchArgs {
         mode,
-        executor,
         brief,
         repo,
-        effort,
         goal,
         name,
         profile,
@@ -70,226 +426,31 @@ pub(crate) fn dispatch(
         accept_with,
         expected_head,
         expected_branch,
+        worktree,
+        time_limit,
         ..
     } = args;
-    let repo = store::repo(&repo)?;
-    let resolve_target = || -> Result<Target> {
-        Ok(match executor {
-            Executor::Claude => Target::Claude { profile: process::profile(profile)? },
-            Executor::Vibe => Target::Vibe,
-            Executor::Codex => Target::Codex,
-            Executor::Agy => Target::Agy,
-        })
+    let spec = DispatchSpec {
+        store,
+        repo: store::repo(&repo)?,
+        mode,
+        brief,
+        goal,
+        name,
+        profile,
+        pane,
+        paths,
+        expected_head,
+        expected_branch,
+        worktree,
+        time_limit,
     };
-    let read_unkeyed = || -> Result<Vec<u8>> {
-        let nonempty_file = |m: fs::Metadata| m.is_file() && m.len() > 0;
-        let mut failure = None;
-        if fs::metadata(&brief).is_ok_and(nonempty_file) {
-            // The path can be replaced between the metadata check and open.
-            let read = || -> std::io::Result<Option<Vec<u8>>> {
-                let mut file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&brief)?;
-                let mut bytes = Vec::new();
-                Ok((file.metadata().is_ok_and(nonempty_file) && file.read_to_end(&mut bytes)? > 0).then_some(bytes))
-            };
-            match read() {
-                Ok(Some(bytes)) => return Ok(bytes),
-                Ok(None) => {}
-                Err(error) => failure = Some(error),
-            }
+    match plan {
+        DispatchPlan::Single(arm) => {
+            dispatch_single(spec, arm, handoff, request_id, accept_with, checks, check_timeout, &ignores)
         }
-        // Let the linter describe a brief that cannot be read, as before the snapshot.
-        process::lint(&brief, mode.as_str())?;
-        match failure {
-            Some(error) => Err(error).with_context(|| format!("read dispatch brief {}", brief.display())),
-            None => anyhow::bail!("brief '{}' must be a regular, nonempty file", brief.display()),
-        }
-    };
-    let stage = |bytes: &[u8], protected: bool, executor: Executor| -> Result<_> {
-        let baseline_commit = if !protected {
-            process::checked(std::process::Command::new("git").arg("-C").arg(&repo).args(["rev-parse", "HEAD"]))
-                .ok()
-                .map(|s| s.trim().to_owned())
-        } else {
-            None
-        };
-        let mut dispatch_dirty = std::collections::BTreeMap::new();
-        let dispatch_staged = if let Some(head) = &baseline_commit {
-            for path in crate::verify::dirty_paths(&repo, None)? {
-                let hash = crate::verify::content_hash(&repo, &path, None)?;
-                dispatch_dirty.insert(path, hash);
-            }
-            Some(crate::verify::staged_states(&repo, head, dispatch_dirty.keys(), None)?)
-        } else {
-            None
-        };
-        let (id, locked) = store.create()?;
-        let lifecycle = if executor == Executor::Claude {
-            Some(crate::claude::try_lock_lifecycle(&locked.dir)?.context("new Claude worker is already locked")?)
-        } else {
-            None
-        };
-        store::atomic(&locked.dir.join("input.md"), bytes)?;
-        Ok((id, locked, lifecycle, (baseline_commit, dispatch_dirty, dispatch_staged)))
-    };
-    let new_run =
-        |id: &RunId, name: Option<String>, model: Option<String>, target: &Target, dispatch_snapshot, accept_with| {
-            let (baseline_commit, dispatch_dirty, dispatch_staged) = dispatch_snapshot;
-            Run {
-                name: name.unwrap_or_else(|| id.to_string()),
-                id: id.to_string(),
-                mode: Some(mode),
-                model,
-                requested_effort: effort.clone(),
-                extra: extra.clone(),
-                repo: repo.clone(),
-                baseline_commit,
-                dispatch_dirty,
-                dispatch_staged,
-                brief: store.dir(id).join("input.md"),
-                goal: goal.clone(),
-                launch: Launch::Starting { target: target.clone() },
-                attempt: NonZeroU32::MIN,
-                resume_worker_dir: None,
-                request_attempts: Default::default(),
-                authorized_paths: paths.clone(),
-                accept_with,
-                protected_verification: None,
-                verifications: vec![],
-                created_at: store::timestamp(),
-            }
-        };
-    let launch = |mut run: Run, locked: &LockedRun| {
-        let outcome = match runs::launch(&mut run, LaunchPhase::Initial, locked) {
-            Err(error) => LaunchOutcome::LaunchFailed(format!("{error:#}")),
-            Ok(()) if pane => match runs::pane(&run, &locked.dir) {
-                Ok(()) => LaunchOutcome::Started,
-                Err(error) => LaunchOutcome::PaneFailed(format!("worker recorded; pane failed: {error:#}")),
-            },
-            Ok(()) => LaunchOutcome::Started,
-        };
-        let code = i32::from(!matches!(outcome, LaunchOutcome::Started));
-        (Launched { run: Box::new(run), outcome }, code)
-    };
-    let models = match models {
-        Models::Single(model) => {
-            if accept_with.is_some() {
-                crate::guard::require_external_state(&repo, store.root())?;
-            }
-            let target = resolve_target()?;
-            let bytes = if handoff {
-                // Validate the continuation document before any staging or launch side effect.
-                let document = match crate::handoff::document(&brief) {
-                    Ok(document) => document,
-                    Err(error) => return reject(format!("{error:#}")),
-                };
-                crate::handoff::prompt(mode, &document).into_bytes()
-            } else if request_id.is_some() {
-                fs::read(&brief).context("read dispatch brief")?
-            } else {
-                read_unkeyed()?
-            };
-            let request = if let Some(key) = &request_id {
-                let payload = DispatchPayload {
-                    mode: mode.as_str(),
-                    target: &target,
-                    model: model.as_deref(),
-                    effort: effort.as_deref(),
-                    goal: goal.as_deref(),
-                    name: name.as_deref(),
-                    extra: &extra,
-                    paths: &paths,
-                    accept_with: accept_with.as_deref(),
-                    expected_head: expected_head.as_deref(),
-                    expected_branch: expected_branch.as_deref(),
-                    brief: &bytes,
-                };
-                let request = DispatchRequest::new(store, &repo, key, &payload)?;
-                if let Some(run_id) = request.existing()? {
-                    return Ok((Output::Replayed { run_id }, 0));
-                }
-                Some(request)
-            } else {
-                None
-            };
-            let accept_with = accept_with.as_deref().map(|path| crate::guard::host_check(&repo, path)).transpose()?;
-            lint_snapshot(&bytes, mode.as_str(), &repo, store.root())?;
-            let (id, mut locked, lifecycle, (mut baseline_commit, dispatch_dirty, dispatch_staged)) =
-                stage(&bytes, accept_with.is_some(), target.executor())?;
-            let slot = accept_with.is_some().then(|| Slot::lock(store, &repo)).transpose()?;
-            if let Some(request) = &request
-                && let Some(run_id) = request.existing()?
-            {
-                return Ok((Output::Replayed { run_id }, 0));
-            }
-            if let Some(slot) = &slot {
-                crate::guard::require_available(slot, store, &repo)?;
-                crate::guard::require_clean(&repo, &paths)?;
-                baseline_commit = expected_head.clone();
-            }
-            crate::guard::check_pins(&repo, store, expected_head.as_deref(), expected_branch.as_deref())?;
-            let run =
-                new_run(&id, name, model, &target, (baseline_commit, dispatch_dirty, dispatch_staged), accept_with);
-            if let Some(request) = &request
-                && let Some(run_id) = request.claim(&mut locked, &run.id)?
-            {
-                return Ok((Output::Replayed { run_id }, 0));
-            }
-            store.publish(&mut locked, &run, &store.dir(&id))?;
-            if let Some(slot) = slot {
-                slot.assign(&run.id)?;
-            }
-            let (mut launched, code) = launch(run, &locked);
-            // Checked dispatch acquires the published run lock again.
-            drop(locked);
-            drop(lifecycle);
-
-            if checks.is_empty() {
-                return Ok((Output::Launch(launched), code));
-            }
-            let attempt = launched.run.attempt;
-            let result = if matches!(launched.outcome, LaunchOutcome::LaunchFailed(_)) {
-                Err(anyhow::anyhow!("worker launch failed"))
-            } else {
-                let deadline = Instant::now() + Duration::from_secs(check_timeout.unwrap_or(3600).into());
-                verify_launched_attempt(store, &id, &mut launched.run, checks, deadline)
-            };
-            let (verification, check_code) = match result {
-                Ok(verification) => {
-                    let code = i32::from(matches!(verification.verdict, Verdict::Fail));
-                    (CheckedLaunchVerification::Verified(verification), code)
-                }
-                Err(error) => (CheckedLaunchVerification::Skipped { attempt, message: format!("{error:#}") }, 1),
-            };
-            return Ok((Output::CheckedLaunch { launched, verification }, code.max(check_code)));
-        }
-        Models::Review(models) => models,
-    };
-    let target = resolve_target()?;
-    let bytes = read_unkeyed()?;
-    lint_snapshot(&bytes, mode.as_str(), &repo, store.root())?;
-    let (mut runs, mut code, mut error) = (vec![], 0, None);
-    for model in models {
-        let name = name.as_ref().map(|name| format!("{name}-{model}"));
-        let result = (|| -> Result<_> {
-            let (id, mut locked, _lifecycle, snapshot) = stage(&bytes, false, target.executor())?;
-            let run = new_run(&id, name, Some(model.clone()), &target, snapshot, None);
-            store.publish(&mut locked, &run, &store.dir(&id))?;
-            Ok(launch(run, &locked))
-        })();
-        match result {
-            Ok((launched, one_code)) => {
-                runs.push(launched);
-                code = code.max(one_code);
-            }
-            // Earlier runs may already be working, so their ids must still be reported.
-            Err(e) => {
-                error = Some(format!("{model}: {e:#}"));
-                code = 1;
-                break;
-            }
-        }
+        DispatchPlan::Matrix(arms) => dispatch_matrix(spec, arms),
     }
-    Ok((Output::Launches { runs, error }, code))
 }
 
 #[derive(Serialize)]
@@ -305,6 +466,10 @@ struct DispatchPayload<'a> {
     accept_with: Option<&'a Path>,
     expected_head: Option<&'a str>,
     expected_branch: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_limit: Option<u64>,
     brief: &'a [u8],
 }
 
@@ -313,6 +478,7 @@ fn verify_launched_attempt(
     id: &RunId,
     dispatched: &mut Run,
     checks: Vec<String>,
+    ignores: &crate::verify::ScopeIgnores,
     deadline: Instant,
 ) -> Result<FreshVerification> {
     let poll_interval = Duration::from_secs(5).min(deadline.saturating_duration_since(Instant::now()) / 3);
@@ -340,7 +506,7 @@ fn verify_launched_attempt(
                         );
                     }
                     drop(lock);
-                    return crate::verify::run(dispatched, vec![], checks, None, store, id, Some(deadline));
+                    return crate::verify::run(dispatched, vec![], checks, None, ignores, store, id, Some(deadline));
                 }
                 State::Failed | State::Stopped | State::Blocked => {
                     anyhow::bail!("worker settled in state {}", state.as_str());

@@ -23,6 +23,35 @@ case " $* " in
 *) set -- --sandbox workspace-write "$@" ;;
 esac
 
+# Non-interactive codex exec immediately rejects human approval prompts; default
+# to approval_policy="never" unless the caller explicitly configured approvals.
+HAS_APPROVAL_POLICY=0
+PREV_IS_CONFIG=0
+for arg in "$@"; do
+	if (( PREV_IS_CONFIG )); then
+		PREV_IS_CONFIG=0
+		[[ "${arg//[[:space:]]/}" == approval_policy=* ]] && HAS_APPROVAL_POLICY=1
+		continue
+	fi
+	case "$arg" in
+		--) break ;;
+		-c|--config) PREV_IS_CONFIG=1 ;;
+		-c*)
+			val=${arg#-c}
+			val=${val#=}
+			[[ "${val//[[:space:]]/}" == approval_policy=* ]] && HAS_APPROVAL_POLICY=1
+			;;
+		--config=*)
+			val=${arg#--config=}
+			[[ "${val//[[:space:]]/}" == approval_policy=* ]] && HAS_APPROVAL_POLICY=1
+			;;
+		--dangerously-bypass-approvals-and-sandbox|--yolo|--approve-for-me|--full-auto) HAS_APPROVAL_POLICY=1 ;;
+	esac
+done
+if (( ! HAS_APPROVAL_POLICY )); then
+	set -- -c 'approval_policy="never"' "$@"
+fi
+
 THREAD_ID=$(cat "$RUN_DIR/thread-id" 2>/dev/null || true)
 [[ -n "$THREAD_ID" ]] || { echo "error: no thread-id in $RUN_DIR" >&2; exit 1; }
 
@@ -32,10 +61,15 @@ THREAD_ID=$(cat "$RUN_DIR/thread-id" 2>/dev/null || true)
 OLD_PID=$(cat "$RUN_DIR/run.pid" 2>/dev/null || true)
 if [[ -n "$OLD_PID" ]] && kill -0 "$OLD_PID" 2>/dev/null; then
 	echo "error: run.pid $OLD_PID is still alive — refusing a second writer" >&2
+	echo "check the live attempt with status_classic.sh $RUN_DIR" >&2
 	exit 4
 fi
 [[ -s "$DELTA" ]] || { echo "error: delta brief missing or empty" >&2; exit 1; }
 cp "$DELTA" "$RUN_DIR/delta${SUFFIX}.md"
+
+# Prevent Python test/verify commands inside the worker from leaving untracked
+# __pycache__/*.pyc files that fail post-run Git scope verification.
+export PYTHONDONTWRITEBYTECODE=1
 
 # Keep the recorded pid across exec, outside the coordinator's process group.
 # The wrapper records its own pid, which exec keeps, before Codex starts, so a

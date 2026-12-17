@@ -1,6 +1,6 @@
 mod herder;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Parser;
 use rmcp::{
     ServerHandler, ServiceExt,
@@ -12,38 +12,61 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
-#[derive(Clone, Parser)]
+#[derive(Clone, Debug, Parser)]
 #[command(version, about = "Local stdio MCP companion for Herder reviews and guarded implementation")]
-struct Companion {
+struct CliArgs {
     /// Path to the Herder executable.
     #[arg(long)]
     herder: PathBuf,
-    /// Root of the one checkout available to callers.
+    /// Optional default checkout root when a tool call omits `repo`.
+    #[arg(long, required_unless_present = "allow_roots")]
+    repo: Option<PathBuf>,
+    /// Directory prefix under which callers may pass a per-call `repo` (repeatable).
+    /// Required unless `--repo` is set.
+    #[arg(long = "allow-root")]
+    allow_roots: Vec<PathBuf>,
+    /// Default executor when a tool call omits `executor`.
+    #[arg(long, default_value = "codex", value_parser = ["codex", "vibe", "claude", "agy"])]
+    executor: String,
+    /// Allowed executors for per-call selection (repeatable; defaults to `[--executor]`).
+    #[arg(long = "allow-executor", value_parser = ["codex", "vibe", "claude", "agy"])]
+    allow_executors: Vec<String>,
+    /// Optional default worker model.
     #[arg(long)]
-    repo: PathBuf,
-    /// Codex worker model for dispatches.
+    model: Option<String>,
+    /// Allowed model names or globs (repeatable; when omitted, only `--model` is allowed unless `--allow-any-model` is set).
+    #[arg(long = "allow-model")]
+    allow_models: Vec<String>,
+    /// Permit callers to pass any model name to allowed executors.
     #[arg(long)]
-    model: String,
-    /// Codex worker reasoning effort for the configured model.
-    #[arg(long, value_parser = ["low", "medium", "high", "xhigh", "max", "ultra"])]
-    effort: String,
-    /// Host-owned executable for verifying guarded writes.
-    #[arg(long, requires = "write_paths")]
+    allow_any_model: bool,
+    /// Optional default reasoning effort or thinking level.
+    #[arg(long, value_parser = ["off", "low", "medium", "high", "xhigh", "max", "ultra"])]
+    effort: Option<String>,
+    /// Host-owned executable for verifying guarded writes (applies only to `--repo`).
+    #[arg(long, requires_all = ["repo", "write_paths"])]
     write_check: Option<PathBuf>,
-    /// Relative prefix allowed in the post-run Git change audit. Repeat to allow multiple prefixes.
+    /// Relative prefix allowed in the post-run Git change audit for `--repo`. Repeat to allow multiple prefixes.
     #[arg(long = "write-path", requires = "write_check")]
     write_paths: Vec<PathBuf>,
 }
 
 struct McpServer {
-    companion: Companion,
+    companion: Arc<herder::Companion>,
     router: ToolRouter<Self>,
 }
 
 #[tool_handler(router = self.router, name = "herder-mcp")]
 impl ServerHandler for McpServer {}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CheckoutArgs {
+    /// Optional checkout root within the server's allowed roots. Defaults to the server's configured --repo.
+    repo: Option<PathBuf>,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -54,19 +77,32 @@ struct StatusArgs {
     goal: Option<String>,
     /// Exact run name originally supplied to delegate. Supply with goal.
     name: Option<String>,
+    /// Optional checkout root within the server's allowed roots. Defaults to the server's configured --repo.
+    repo: Option<PathBuf>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WorkStatusArgs {
-    /// Exact coordination goal label in the configured checkout.
+    /// Exact coordination goal label in the target checkout.
     goal: String,
+    /// Optional checkout root within the server's allowed roots. Defaults to the server's configured --repo.
+    repo: Option<PathBuf>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReportArgs {
     /// Canonical Herder run ID returned by delegate or status.
+    run_id: String,
+    /// Optional checkout root within the server's allowed roots. Defaults to the server's configured --repo.
+    repo: Option<PathBuf>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct VerifyArgs {
+    /// Canonical Herder run ID returned by implement or status.
     run_id: String,
 }
 
@@ -78,6 +114,8 @@ struct WaitArgs {
     /// Maximum seconds to wait, from 1 to 30. Defaults to 15.
     #[schemars(range(min = 1, max = 30))]
     timeout_seconds: Option<u64>,
+    /// Optional checkout root within the server's allowed roots. Defaults to the server's configured --repo.
+    repo: Option<PathBuf>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -104,6 +142,14 @@ struct DelegateArgs {
     acceptance_criteria: String,
     /// Additional limits on the review's scope or actions.
     constraints: Option<String>,
+    /// Optional checkout root within the server's allowed roots. Defaults to the server's configured --repo.
+    repo: Option<PathBuf>,
+    /// Optional executor within the server's allowed executors. Defaults to the server's configured --executor.
+    executor: Option<String>,
+    /// Optional worker model permitted by the server's model policy. Defaults to the server's configured --model.
+    model: Option<String>,
+    /// Optional reasoning effort or thinking level compatible with the selected executor. Defaults to --effort.
+    effort: Option<String>,
     /// Verify this worktree identity and any supplied branch or HEAD before launch.
     expected_checkout: Option<ExpectedCheckout>,
     /// Stable identity for this dispatch. Replay the identical request with the same key after a lost reply.
@@ -132,21 +178,27 @@ struct ImplementArgs {
     expected_checkout: WriteCheckout,
     /// Repository-relative prefixes for auditing Git-visible changes after the run, within the host's write_paths.
     paths: Vec<PathBuf>,
+    /// Optional executor (must be "codex" while Herder's --accept-with requires Codex).
+    executor: Option<String>,
+    /// Optional worker model permitted by the server's model policy. Defaults to the server's configured --model.
+    model: Option<String>,
+    /// Optional reasoning effort compatible with Codex. Defaults to the server's configured --effort.
+    effort: Option<String>,
 }
 
 #[tool_router]
 impl McpServer {
     #[tool(
-        description = "Inspect the server's canonical configured directory and Git worktree root, branch or checkout state, full HEAD if available, and configured worker model and effort. Compare both paths with your intended worktree root. A registration below the Git root cannot dispatch. Set --repo to the intended worktree root and reconnect. An empty write_paths array means implementation is disabled. Otherwise Codex can write to the workspace, and Herder applies these prefixes in a post-run Git change audit. This tool launches no worker.",
+        description = "Inspect a checkout's canonical directory and Git worktree root, branch or checkout state, full HEAD if available, and the server's host dispatch policy (allowed roots, allowed executors, default executor/model/effort, and write authority). Compare both paths with your intended worktree root. A directory below the Git root cannot dispatch. An empty write_paths array means implementation is disabled for the inspected checkout. Otherwise Codex can write to the workspace, and Herder applies these prefixes in a post-run Git change audit. This tool launches no worker.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn checkout(&self) -> CallToolResult {
+    async fn checkout(&self, Parameters(args): Parameters<CheckoutArgs>) -> CallToolResult {
         let companion = self.companion.clone();
-        run_cli(move || companion.read_checkout()).await
+        run_cli(move || companion.read_checkout(args)).await
     }
 
     #[tool(
-        description = "Commission one independent read-only review of the configured checkout. Launches a Codex worker and uses its quota; call only when the coordinator has permission for this goal. If the reply is lost or uncertain, use status with the original goal and name, or replay identical arguments if you supplied request_id.",
+        description = "Commission one independent read-only review of the target checkout within the host's allowed roots, executors, and model/effort policy. Launches a worker and uses its quota; call only when the coordinator has permission for this goal. If the reply is lost or uncertain, use status with the original goal and name, or replay identical arguments if you supplied request_id.",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = true)
     )]
     async fn delegate(&self, Parameters(args): Parameters<DelegateArgs>) -> CallToolResult {
@@ -164,12 +216,12 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Read one exact goal in the configured checkout. Returns the next action, coordinator assignment, linked run, worker states, and observed progress. Declared blockers can name what is needed. Previous worker steps are historical. An empty run list is normal before any work is recorded. This tool launches no worker.",
+        description = "Read one exact goal in the target checkout. Returns the next action, coordinator assignment, linked run, worker states, and observed progress. Declared blockers can name what is needed. Previous worker steps are historical. An empty run list is normal before any work is recorded. This tool launches no worker.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn work_status(&self, Parameters(args): Parameters<WorkStatusArgs>) -> CallToolResult {
         let companion = self.companion.clone();
-        run_cli(move || companion.read_work_status(&args.goal)).await
+        run_cli(move || companion.read_work_status(args)).await
     }
 
     #[tool(
@@ -178,11 +230,11 @@ impl McpServer {
     )]
     async fn report(&self, Parameters(args): Parameters<ReportArgs>) -> CallToolResult {
         let companion = self.companion.clone();
-        run_cli(move || companion.read_report(&args.run_id)).await
+        run_cli(move || companion.read_report(args)).await
     }
 
     #[tool(
-        description = "Wait up to the requested number of seconds for one run in the configured checkout to settle. Returns the observed attempt and state, including on timeout or worker failure. Use report to read available findings.",
+        description = "Wait up to the requested number of seconds for one run in the target checkout to settle. Returns the observed attempt and state, including on timeout or worker failure. Use report to read available findings.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn wait(&self, Parameters(args): Parameters<WaitArgs>) -> CallToolResult {
@@ -190,7 +242,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Launch a Codex worker with workspace write access. Herder audits Git-visible changes against paths after execution. Edits stay in the worktree if verification fails. Uses Codex quota. Supply the expected Git root and full HEAD, and keep request_id for safe replay. Use wait to observe worker completion and verify to check the result.",
+        description = "Launch a Codex worker with workspace write access in the server's write-enabled --repo. Herder audits Git-visible changes against paths after execution. Edits stay in the worktree if verification fails. Uses Codex quota. Supply the expected Git root and full HEAD, and keep request_id for safe replay. Use wait to observe worker completion and verify to check the result.",
         annotations(read_only_hint = false, idempotent_hint = false, open_world_hint = true)
     )]
     async fn implement(&self, Parameters(args): Parameters<ImplementArgs>) -> CallToolResult {
@@ -202,7 +254,7 @@ impl McpServer {
         description = "Audit a guarded implementation's Git-visible changes and run the configured host check. Later requests return the first stored verdict for that attempt. Use wait separately to observe worker completion.",
         annotations(read_only_hint = false, idempotent_hint = false, open_world_hint = true)
     )]
-    async fn verify(&self, Parameters(args): Parameters<ReportArgs>) -> CallToolResult {
+    async fn verify(&self, Parameters(args): Parameters<VerifyArgs>) -> CallToolResult {
         let companion = self.companion.clone();
         run_cli(move || companion.verify_implementation(&args.run_id)).await
     }
@@ -231,15 +283,9 @@ fn tool_result(result: Result<Value>) -> CallToolResult {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut companion = Companion::parse();
-    companion.repo = companion.repo.canonicalize().context("resolve --repo")?;
-    anyhow::ensure!(companion.repo.is_dir(), "--repo must be a directory");
-    companion.herder = companion.herder.canonicalize().context("resolve --herder")?;
-    anyhow::ensure!(companion.herder.is_file(), "--herder must be an executable file");
-    anyhow::ensure!(!companion.model.trim().is_empty(), "--model must be nonempty");
-    companion.validate_write_config()?;
+    let companion = Arc::new(herder::Companion::from_cli(CliArgs::parse())?);
     let mut router = McpServer::tool_router();
-    if companion.write_check.is_none() {
+    if !companion.has_write_policy() {
         router.remove_route("implement");
         router.remove_route("verify");
     }

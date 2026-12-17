@@ -210,8 +210,8 @@ fn dispatch_argument_rejections_keep_their_precedence() {
         (
             "dispatch",
             "vibe",
-            &["--effort", "high", "--model", "same", "--model", "same"],
-            "Vibe has no per-run effort; effort comes from the model alias's `thinking` setting in Vibe's config.toml, choose an alias with --model",
+            &["--effort", "ultra", "--model", "same", "--model", "same"],
+            "Vibe does not support --effort ultra; choose one of off, low, medium, high, xhigh, max",
         ),
         (
             "dispatch",

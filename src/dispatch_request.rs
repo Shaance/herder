@@ -34,10 +34,7 @@ impl std::error::Error for Conflict {}
 
 impl DispatchRequest {
     pub fn new(store: &Store, repo: &Path, key: &str, payload: &impl Serialize) -> Result<Self> {
-        ensure!(
-            !key.is_empty() && key.len() <= 200 && !key.chars().any(char::is_control),
-            "request id must be 1-200 bytes without control characters"
-        );
+        crate::domain::validate_request_id(key).map_err(anyhow::Error::msg)?;
         // A canonical filesystem path cannot contain NUL, so path and key have an unambiguous boundary.
         let address =
             Sha256::new().chain_update(repo.as_os_str().as_encoded_bytes()).chain_update([0]).chain_update(key);

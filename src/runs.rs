@@ -1,24 +1,55 @@
-use crate::{claude, domain::*, process, scripts, store::LockedRun};
+use crate::{
+    claude,
+    domain::*,
+    process, scripts,
+    store::{LockedRun, RunId, Store},
+};
 use crate::{
     process::ScriptSource,
     scripts::{ScriptExecutor, StopProgress},
 };
 use anyhow::{Result, bail, ensure};
 use std::{
+    fs::File,
     path::Path,
     process::Command,
     time::{Duration, Instant},
 };
 
+/// Enforces the crate's lock acquisition order (`claude-worker.lock` -> `run.lock`) and
+/// reverse drop order (`locked` drops before `_lifecycle` because Rust drops fields in order).
+pub struct MutationLock {
+    pub locked: LockedRun,
+    _lifecycle: Option<File>,
+}
+
+pub fn lock_for_mutation(store: &Store, id: &RunId) -> Result<(MutationLock, Run)> {
+    let lifecycle = claude::lock_lifecycle(store, id)?;
+    let locked = store.lock(id)?;
+    let run = locked.load()?;
+    Ok((MutationLock { locked, _lifecycle: lifecycle }, run))
+}
+
 pub fn launch(run: &mut Run, phase: LaunchPhase<'_>, store: &LockedRun) -> Result<()> {
+    launch_with_source(run, phase, store, ScriptSource::Configured)
+}
+
+pub fn launch_with_source(
+    run: &mut Run,
+    phase: LaunchPhase<'_>,
+    store: &LockedRun,
+    source: ScriptSource,
+) -> Result<()> {
     let target = run.launch.target();
     let outcome = match phase {
         LaunchPhase::Initial => match ScriptExecutor::for_executor(target.executor()) {
-            Some(executor) => executor.launch(run, &store.dir, LaunchPhase::Initial).map(|n| n.map(Native::Script)),
+            Some(executor) => {
+                executor.launch(run, &store.dir, LaunchPhase::Initial, source).map(|n| n.map(Native::Script))
+            }
             None => claude::launch(run, target.profile(), LaunchPhase::Initial, store).map(|n| Some(Native::Claude(n))),
         },
         LaunchPhase::Resume { previous: Native::Script(previous), delta } => ScriptExecutor::for_script(previous)
-            .launch(run, &store.dir, LaunchPhase::Resume { previous, delta })
+            .launch(run, &store.dir, LaunchPhase::Resume { previous, delta }, source)
             .map(|n| n.map(Native::Script)),
         LaunchPhase::Resume { previous: Native::Claude(previous), delta } => {
             claude::launch(run, previous.profile.as_deref(), LaunchPhase::Resume { previous, delta }, store)
@@ -252,7 +283,11 @@ fn observe_with_deadlines(
     })
 }
 pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
-    let observed = observe(run, Some(store));
+    stop_with_source(run, store, ScriptSource::Configured)
+}
+
+pub fn stop_with_source(run: &mut Run, store: &LockedRun, source: ScriptSource) -> Result<Observation> {
+    let observed = observe_until(run, Some(store), None, source);
     ensure!(matches!(observed.state(), State::Running | State::Blocked), "cannot stop: {observed}");
     let script_worker = match &run.launch {
         Launch::PendingResume { previous: Native::Claude(native), .. }
@@ -266,7 +301,7 @@ pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
         }
         Launch::Launched { native: Native::Script(_), .. } => {
             if !scripts::stop(run, store)? {
-                let mut observed = observe(run, Some(store));
+                let mut observed = observe_until(run, Some(store), None, source);
                 observed
                     .prefix_evidence("Child processes could not be checked because the worker had already exited.\n");
                 return Ok(observed);
@@ -296,7 +331,7 @@ pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
             Some(ObservationStore::Write(store)),
             script_worker.then_some(observe_by),
             None,
-            ScriptSource::Configured,
+            source,
         );
         if observed.state() == State::Stopped
             || (script_worker && matches!(observed.state(), State::Finished | State::Failed | State::Unknown))
@@ -312,14 +347,84 @@ pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
         std::thread::sleep(poll_by.saturating_duration_since(Instant::now()).min(poll));
     }
 }
-pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &LockedRun) -> Result<Observation> {
-    ensure!(run.launch.target().executor() != Executor::Agy, "agy does not support resume; dispatch a new run");
-    if let Some(id) = request_id {
-        ensure!(
-            !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control),
-            "request id must be 1-200 bytes without control characters"
-        );
+#[derive(Clone, Debug, Default)]
+pub struct ResumeOverrides {
+    pub time_limit: Option<u64>,
+    pub effort: Option<String>,
+    pub extra: Option<Vec<String>>,
+}
+
+fn validate_resume_overrides(run: &Run, executor: Executor, overrides: ResumeOverrides) -> Result<AttemptOverrides> {
+    match executor {
+        Executor::Claude => {
+            ensure!(
+                overrides.effort.is_none() && overrides.extra.is_none(),
+                "Claude --resume forks the session when launch flags are passed; start a fresh dispatch or handoff to change effort/extra"
+            );
+            Ok(AttemptOverrides { effort: None, time_limit_seconds: overrides.time_limit, extra: None })
+        }
+        Executor::Vibe => {
+            ensure!(
+                overrides.effort.is_none(),
+                "Vibe --thinking applies to new sessions only; start a fresh dispatch to change thinking level"
+            );
+            Ok(AttemptOverrides { effort: None, time_limit_seconds: overrides.time_limit, extra: overrides.extra })
+        }
+        Executor::Codex => {
+            let extra = if let Some(mut extra) = overrides.extra {
+                if run.mode == Some(DispatchMode::Review) {
+                    validate_codex_review_extra(&mut extra).map_err(anyhow::Error::msg)?;
+                }
+                let has_native_effort =
+                    codex_config_assignments(&extra).any(|(key, _)| key == "model_reasoning_effort");
+                if has_native_effort {
+                    ensure!(overrides.effort.is_none(), "--effort conflicts with native effort arguments after --");
+                    ensure!(
+                        run.requested_effort.is_none(),
+                        "--override-extra conflicts with recorded effort; pass --effort instead"
+                    );
+                }
+                Some(extra)
+            } else {
+                if overrides.effort.is_some()
+                    && codex_config_assignments(&run.extra).any(|(key, _)| key == "model_reasoning_effort")
+                {
+                    bail!(
+                        "--effort conflicts with native effort arguments in recorded extra; pass --override-extra to replace them"
+                    );
+                }
+                None
+            };
+            Ok(AttemptOverrides { effort: overrides.effort, time_limit_seconds: overrides.time_limit, extra })
+        }
+        Executor::Agy => bail!("agy does not support resume; dispatch a new run"),
     }
+}
+
+pub fn resume(
+    run: &mut Run,
+    delta: &Path,
+    request_id: Option<&str>,
+    overrides: ResumeOverrides,
+    store: &LockedRun,
+) -> Result<Observation> {
+    resume_with_source(run, delta, request_id, overrides, store, ScriptSource::Configured)
+}
+
+pub fn resume_with_source(
+    run: &mut Run,
+    delta: &Path,
+    request_id: Option<&str>,
+    overrides: ResumeOverrides,
+    store: &LockedRun,
+    source: ScriptSource,
+) -> Result<Observation> {
+    let executor = run.launch.target().executor();
+    ensure!(executor != Executor::Agy, "agy does not support resume; dispatch a new run");
+    if let Some(id) = request_id {
+        validate_request_id(id).map_err(anyhow::Error::msg)?;
+    }
+    let resolved_overrides = validate_resume_overrides(run, executor, overrides)?;
     let replay_attempt = request_id.and_then(|id| run.request_attempts.get(id).copied());
     ensure!(
         replay_attempt.is_some() || run.accept_with.is_none(),
@@ -333,7 +438,12 @@ pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &Loc
             std::fs::read(&input).ok().as_deref() == Some(contents.as_slice()),
             "request id {request_id:?} already owns attempt {attempt} with different brief bytes"
         );
-        return Ok(observe(run, Some(store)));
+        let recorded_overrides = run.attempt_overrides.get(&attempt).cloned().unwrap_or_default();
+        ensure!(
+            recorded_overrides == resolved_overrides,
+            "request id {request_id:?} already owns attempt {attempt} with different resume overrides"
+        );
+        return Ok(observe_until(run, Some(store), None, source));
     }
     ensure!(!contents.is_empty(), "delta brief missing or empty");
     let dir = &store.dir;
@@ -356,8 +466,7 @@ pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &Loc
         match &previous {
             Native::Claude(native) => settled(claude::query(run, native.profile.as_deref(), None)?.0)?,
             Native::Script(native) => {
-                let (observed, identity) =
-                    ScriptExecutor::for_script(native).query(run, dir, None, None, ScriptSource::Configured)?;
+                let (observed, identity) = ScriptExecutor::for_script(native).query(run, dir, None, None, source)?;
                 settled(observed)?;
                 let recorded = identity?;
                 let (pid, id) = recorded.process();
@@ -378,7 +487,7 @@ pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &Loc
         }
         (previous, attempt)
     } else {
-        let observed = observe(run, Some(store));
+        let observed = observe_until(run, Some(store), None, source);
         ensure!(
             matches!(observed.state(), State::Finished | State::Failed | State::Stopped),
             "cannot resume: {observed}"
@@ -395,10 +504,20 @@ pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &Loc
             std::fs::read(&delta).ok().as_deref() == Some(contents.as_slice()),
             "input for attempt {attempt} is reserved by a request id with different content"
         );
+        let recorded_overrides = run.attempt_overrides.get(&attempt).cloned().unwrap_or_default();
+        ensure!(
+            recorded_overrides == resolved_overrides,
+            "attempt {attempt} is reserved by a request id with different resume overrides"
+        );
     }
     crate::store::atomic(&delta, &contents)?;
     if let Some(id) = request_id {
         run.request_attempts.insert(id.to_owned(), attempt);
+    }
+    if resolved_overrides.is_empty() {
+        run.attempt_overrides.remove(&attempt);
+    } else {
+        run.attempt_overrides.insert(attempt, resolved_overrides);
     }
     run.launch = Launch::PendingResume { previous: native.clone(), attempt, error: None };
     run.resume_worker_dir = match &native {
@@ -406,8 +525,8 @@ pub fn resume(run: &mut Run, delta: &Path, request_id: Option<&str>, store: &Loc
         Native::Claude(_) => None,
     };
     store.save(run)?;
-    launch(run, LaunchPhase::Resume { previous: &native, delta: &delta }, store)?;
-    let observed = observe(run, Some(store));
+    launch_with_source(run, LaunchPhase::Resume { previous: &native, delta: &delta }, store, source)?;
+    let observed = observe_until(run, Some(store), None, source);
     // The stream can gain its opening event between the launch gate and observation.
     if matches!(native, Native::Script(ScriptNative::Codex { .. }))
         && matches!(run.launch, Launch::PendingResume { .. })

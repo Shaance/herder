@@ -1,9 +1,12 @@
 mod checkout;
 mod dispatch;
+mod policy;
 mod wait;
 mod writer;
 
-use crate::{Companion, StatusArgs};
+pub use self::policy::Companion;
+use self::policy::{Executor, ResolvedRoute};
+use crate::{ReportArgs, StatusArgs, WorkStatusArgs};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -11,7 +14,7 @@ use std::{
     ffi::OsStr,
     fmt,
     num::NonZeroU32,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
 
@@ -104,7 +107,15 @@ impl Envelope {
 struct Run {
     id: String,
     repo: PathBuf,
+    #[serde(default)]
+    source_repo: Option<PathBuf>,
     attempt: NonZeroU32,
+}
+
+impl Run {
+    fn matches_repo(&self, scope: &Path) -> bool {
+        self.repo == scope || self.source_repo.as_deref() == Some(scope)
+    }
 }
 
 // The CLI reply decodes with `Option` so an older CLI gets a version diagnostic after the reply otherwise validates.
@@ -203,26 +214,27 @@ struct WorkHistory {
 }
 
 impl Companion {
-    fn cli_command(&self, args: &[&OsStr]) -> Command {
+    fn cli_command(&self, repo: &Path, args: &[&OsStr]) -> Command {
         let mut command = Command::new(&self.herder);
-        command.current_dir(&self.repo).arg("--json").args(args);
+        command.current_dir(repo).arg("--json").args(args);
         command
     }
 
-    fn cli(&self, args: &[&OsStr]) -> Result<Envelope> {
-        let output = self.cli_command(args).output().map_err(|_| CLI_START_ERROR)?;
+    fn cli(&self, repo: &Path, args: &[&OsStr]) -> Result<Envelope> {
+        let output = self.cli_command(repo, args).output().map_err(|_| CLI_START_ERROR)?;
         Envelope::parse(output.status, &output.stdout)
     }
 
-    fn observation_cli(&self, args: &[&OsStr]) -> Result<Envelope> {
-        self.cli(args)?.observation()
+    fn observation_cli(&self, repo: &Path, args: &[&OsStr]) -> Result<Envelope> {
+        self.cli(repo, args)?.observation()
     }
 
     pub fn read_status(&self, args: StatusArgs) -> Result<Value> {
-        match args {
-            StatusArgs { run_id: Some(id), goal: None, name: None } => Ok(self.read_run("status", &id)?.status()),
-            StatusArgs { run_id: None, goal: Some(goal), name: Some(name) } => {
-                let lookup = self.lookup(&goal, &name)?;
+        let repo = self.resolve_repo(args.repo.as_deref())?;
+        match (args.run_id, args.goal, args.name) {
+            (Some(id), None, None) => Ok(self.read_run(&repo, "status", &id)?.status()),
+            (None, Some(goal), Some(name)) => {
+                let lookup = self.lookup(&repo, &goal, &name)?;
                 Ok(match (lookup.matches.as_slice(), lookup.incomplete) {
                     (runs, true) => {
                         json!({ "outcome": "incomplete", "run_ids": ids(runs), "error": INCOMPLETE_LOOKUP })
@@ -236,19 +248,16 @@ impl Companion {
         }
     }
 
-    pub fn read_work_status(&self, goal: &str) -> Result<Value> {
-        validate_label("goal", goal)?;
-        let reply = self.observation_cli(&[
-            "work".as_ref(),
-            "show".as_ref(),
-            "--repo".as_ref(),
-            self.repo.as_os_str(),
-            "--".as_ref(),
-            goal.as_ref(),
-        ])?;
+    pub fn read_work_status(&self, args: WorkStatusArgs) -> Result<Value> {
+        let repo = self.resolve_repo(args.repo.as_deref())?;
+        validate_label("goal", &args.goal)?;
+        let reply = self.observation_cli(
+            &repo,
+            &["work".as_ref(), "show".as_ref(), "--repo".as_ref(), repo.as_os_str(), "--".as_ref(), args.goal.as_ref()],
+        )?;
         ensure!(reply.ok, CLI_PROTOCOL_ERROR);
         let view: WorkStatus = reply.decode()?;
-        ensure!(view.goal == goal && view.repo == self.repo, CLI_PROTOCOL_ERROR);
+        ensure!(view.goal == args.goal && view.repo == repo, CLI_PROTOCOL_ERROR);
         let assignment_matches = match &view.assignment {
             Value::Null => true,
             Value::Object(assignment) => {
@@ -280,8 +289,9 @@ impl Companion {
         Ok(json!(view))
     }
 
-    pub fn read_report(&self, id: &str) -> Result<Value> {
-        let entry = self.read_run("report", id)?;
+    pub fn read_report(&self, args: ReportArgs) -> Result<Value> {
+        let repo = self.resolve_repo(args.repo.as_deref())?;
+        let entry = self.read_run(&repo, "report", &args.run_id)?;
         let report = entry.report.context(CLI_PROTOCOL_ERROR)?;
         let (outcome, message, content) = match report {
             Report::Available { content } if !content.is_empty() => ("available", None, Some(content)),
@@ -297,46 +307,35 @@ impl Companion {
         Ok(result)
     }
 
-    fn read_run(&self, action: &str, id: &str) -> Result<ObservedRun> {
-        let reply = self.observe_exact_run(action, id, &[])?;
+    fn read_run(&self, repo: &Path, action: &str, id: &str) -> Result<ObservedRun> {
+        let reply = self.observe_exact_run(repo, action, id, &[])?;
         let ok = reply.ok;
         let ObservedRun::<Option<_>> { run, observation, observed_attempt, report } = reply.decode()?;
-        ensure!(run.id == id && run.repo == self.repo, CLI_PROTOCOL_ERROR);
+        ensure!(run.id == id && run.matches_repo(repo), CLI_PROTOCOL_ERROR);
         let observed_attempt = observed_attempt.context(CLI_OBSERVED_ATTEMPT_MISSING)?;
         let missing_report = matches!(report, Some(Report::Missing { .. }));
         ensure!(ok || (action == "report" && missing_report), CLI_PROTOCOL_ERROR);
         Ok(ObservedRun { run, observation, observed_attempt, report })
     }
 
-    fn observe_exact_run(&self, action: &str, id: &str, flags: &[&OsStr]) -> Result<Envelope> {
-        self.cli(&self.exact_args(action, id, flags)?)?.exact_observation()
+    fn observe_exact_run(&self, repo: &Path, action: &str, id: &str, flags: &[&OsStr]) -> Result<Envelope> {
+        self.cli(repo, &exact_args(repo, action, id, flags)?)?.exact_observation()
     }
 
-    fn exact_args<'a>(&'a self, action: &'a str, id: &'a str, flags: &[&'a OsStr]) -> Result<Vec<&'a OsStr>> {
-        ensure!(!id.trim().is_empty(), "run_id must be nonempty");
-        ensure!(!id.contains('\0'), RunNotFound);
-        let mut args = vec![action.as_ref(), "--repo".as_ref(), self.repo.as_os_str()];
-        args.extend_from_slice(flags);
-        args.extend_from_slice(&["--".as_ref(), id.as_ref()]);
-        Ok(args)
-    }
-
-    fn lookup(&self, goal: &str, name: &str) -> Result<NameLookup> {
+    fn lookup(&self, repo: &Path, goal: &str, name: &str) -> Result<NameLookup> {
         validate_label("goal", goal)?;
         validate_label("name", name)?;
-        let reply = self.observation_cli(&[
-            "ls".as_ref(),
-            "--repo".as_ref(),
-            self.repo.as_os_str(),
-            format!("--goal={goal}").as_ref(),
-        ])?;
+        let reply = self.observation_cli(
+            repo,
+            &["ls".as_ref(), "--repo".as_ref(), repo.as_os_str(), format!("--goal={goal}").as_ref()],
+        )?;
         ensure!(reply.ok, CLI_PROTOCOL_ERROR);
         let listing: Listing = reply.decode()?;
         let mut lookup = NameLookup::default();
         for entry in listing.runs {
             match entry {
                 ListEntry::Readable { run, observation, observed_attempt } => {
-                    ensure!(run.run.repo == self.repo, CLI_PROTOCOL_ERROR);
+                    ensure!(run.run.matches_repo(repo), CLI_PROTOCOL_ERROR);
                     let observed_attempt = observed_attempt.context(CLI_OBSERVED_ATTEMPT_MISSING)?;
                     if run.name == name {
                         lookup.matches.push(ObservedRun { run: run.run, observation, observed_attempt, report: None });
@@ -348,6 +347,15 @@ impl Companion {
         }
         Ok(lookup)
     }
+}
+
+fn exact_args<'a>(repo: &'a Path, action: &'a str, id: &'a str, flags: &[&'a OsStr]) -> Result<Vec<&'a OsStr>> {
+    ensure!(!id.trim().is_empty(), "run_id must be nonempty");
+    ensure!(!id.contains('\0'), RunNotFound);
+    let mut args = vec![action.as_ref(), "--repo".as_ref(), repo.as_os_str()];
+    args.extend_from_slice(flags);
+    args.extend_from_slice(&["--".as_ref(), id.as_ref()]);
+    Ok(args)
 }
 
 fn validate_label(field: &str, value: &str) -> Result<()> {

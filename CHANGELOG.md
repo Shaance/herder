@@ -4,6 +4,15 @@ All notable changes to herder are listed here. herder follows [Semantic Versioni
 
 ## Unreleased
 
+## 0.13.0 (2026-12-16)
+
+- `herder dispatch` now accepts repeatable `--arm <executor>:<model>[@<effort>]` specifications for heterogeneous multi-model and cross-executor matrices, and maps `--effort` (`off..max`) natively to Vibe's `--thinking` flag.
+- `herder dispatch --worktree [from-head]` runs each worker in a fresh detached Git worktree under `$HERDER_STATE_DIR/worktrees/<id>` pinned to one shared commit SHA, enabling isolated multi-arm direct-mode swarms. `herder clean <run>` removes settled managed worktrees while keeping `run.json` and reports.
+- `herder verify` (and checked `dispatch`) now accept repeatable `--ignore-glob` and `--no-default-ignores`, ignoring untracked `__pycache__`, `.pytest_cache`, and `.DS_Store` artifacts by default while never ignoring tracked changes or deletions, and inject `PYTHONDONTWRITEBYTECODE=1` into verify checks and worker launches.
+- `herder resume` now supports `--time-limit`, `--effort` (Codex), and `--override-extra` with per-executor validation and `--request-id` override replay protection. `herder wait` adds `--soft-deadline`, `--wrap-up`, and `--wrap-up-grace` to stop timed-out workers and run a bounded synthesis turn before hard stop. `herder ls` and `herder status` display the active attempt's effective effort.
+- Updated vendored Vibe and Codex adapter scripts to isolate headless Vibe session logs under `$HERDER_STATE_DIR/vibe-sessions`, pass `--trust` for explicit `--repo` checkouts, verify effective thinking against the recorded requested level, keep settled `final.md` mtimes stable, surface `Blocked:` lines, pass `-c approval_policy="never"` for non-interactive `codex exec`, and fall back to embedded `agy-review` scripts when `HERDER_SKILLS_DIR` omits them.
+- `herder-mcp` now supports bounded multi-repo and multi-executor delegation through `--allow-root`, `--executor`, `--allow-executor`, `--allow-model`, and `--allow-any-model` while preserving v0.12.0 CLI flags, host-owned write gates, worktree run observation parity, and executable checks on `--herder`.
+
 ## 0.12.0 (2026-12-13)
 
 - `herder ls` now shows verification results by attempt in the terminal and JSON. `status` identifies the earlier report during a pending resume, so a previous pass stays with its attempt. Protected runs count only host acceptance.

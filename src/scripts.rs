@@ -3,7 +3,7 @@ use crate::{
         Executor, Intent, Launch, LaunchPhase, Native, Observation, ProcessIdentity, Run, ScriptNative, State, Target,
         UnknownCause, UnknownError,
     },
-    process::{Script, ScriptSource, on_path, output, query, script, script_from},
+    process::{Script, ScriptSource, on_path, output, query, script_from},
     store::LockedRun,
 };
 use anyhow::{Context, Result, ensure};
@@ -97,28 +97,50 @@ impl ScriptExecutor {
             fs::read_to_string(dir.join(self.identity_file))?.trim().into(),
         )
     }
-    pub fn launch(&self, run: &Run, dir: &Path, phase: LaunchPhase<'_, ScriptNative>) -> Result<Option<ScriptNative>> {
+    pub fn launch(
+        &self,
+        run: &Run,
+        dir: &Path,
+        phase: LaunchPhase<'_, ScriptNative>,
+        source: ScriptSource,
+    ) -> Result<Option<ScriptNative>> {
         let (mut cmd, suffix, previous) = match phase {
             LaunchPhase::Initial => {
-                let mut cmd = script(self.launch_script);
+                let mut cmd = script_from(self.launch_script, source);
                 cmd.arg(&run.repo).arg(&run.brief).arg(dir).args(self.launch_separator);
                 (cmd, run.suffix(), None)
             }
             LaunchPhase::Resume { previous, delta } => {
                 let suffix = run.launch_attempt().to_string();
-                let mut cmd = script(self.resume_script.context("executor has no resume script")?);
+                let mut cmd = script_from(self.resume_script.context("executor has no resume script")?, source);
                 cmd.arg(dir).arg(&run.repo).arg(delta).arg(&suffix).arg("--");
                 (cmd, suffix, Some(previous))
             }
         };
-        cmd.env_remove("REX_SESSION").env_remove("REX_BLOCK").env_remove("REX_SERVER");
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+            .env_remove("REX_SESSION")
+            .env_remove("REX_BLOCK")
+            .env_remove("REX_SERVER");
         if let Some(model) = &run.model {
             cmd.arg("--model").arg(model);
         }
-        if let (Target::Codex, Some(effort)) = (run.launch.target(), &run.requested_effort) {
-            cmd.arg("-c").arg(format!("model_reasoning_effort={effort}"));
+        let effective_extra = run.effective_extra();
+        match (run.launch.target(), run.effective_effort(), previous.is_none()) {
+            (Target::Codex, Some(effort), _) => {
+                cmd.arg("-c").arg(format!("model_reasoning_effort={effort}"));
+            }
+            (Target::Vibe, Some(effort), true) => {
+                cmd.arg("--thinking").arg(effort);
+            }
+            _ => {}
         }
-        cmd.args(&run.extra);
+        if matches!(run.launch.target(), Target::Vibe)
+            && let Some(secs) = run.effective_time_limit()
+            && !effective_extra.iter().any(|arg| arg == "--time-limit" || arg.starts_with("--time-limit="))
+        {
+            cmd.arg("--time-limit").arg(secs.to_string());
+        }
+        cmd.args(effective_extra);
         let (code, text) = output(&mut cmd)?;
         crate::store::atomic(&dir.join(format!("launch{suffix}.log")), text.as_bytes())?;
         if code == Some(3) {
@@ -144,8 +166,12 @@ impl ScriptExecutor {
         deadline: Option<Instant>,
         source: ScriptSource,
     ) -> Result<(Observation, Result<ScriptNative>)> {
-        require_status_tools(source)?;
-        let status_dir = if matches!(source, ScriptSource::Configured) || source.override_dir().is_some() {
+        let override_script = source.resolve_override(self.status_script);
+        ensure!(
+            override_script.is_some() || on_path("jq"),
+            "embedded status requires jq on PATH. Install jq or add its executable to PATH."
+        );
+        let status_dir = if matches!(source, ScriptSource::Configured) || override_script.is_some() {
             dir.to_path_buf()
         } else {
             self.status_dir(run, dir)?
@@ -505,6 +531,22 @@ pub fn kill_stop_descendants(run: &Run) -> Result<()> {
         let rows = snapshot(Some(Instant::now() + STOP_BOOKKEEPING_TIMEOUT))?;
         let survivors: Vec<_> = living(&rows, descendants).map(|row| row.identity.pid).collect();
         signal("-KILL", &survivors, Some(Instant::now() + STOP_BOOKKEEPING_TIMEOUT))?;
+    }
+    Ok(())
+}
+
+pub fn hard_kill_stopped(run: &Run) -> Result<()> {
+    if let Launch::Launched { intent: Intent::StopSent { worker, descendants }, .. } = &run.launch {
+        let rows = snapshot(Some(Instant::now() + STOP_BOOKKEEPING_TIMEOUT))?;
+        let mut targets = Vec::new();
+        if let Some(worker_id) = worker
+            && let Some(row) = living(&rows, std::slice::from_ref(worker_id)).next()
+            && row.pgid == worker_id.pid
+        {
+            targets.push(-worker_id.pid);
+        }
+        targets.extend(living(&rows, descendants).map(|row| row.identity.pid));
+        signal("-KILL", &targets, Some(Instant::now() + STOP_BOOKKEEPING_TIMEOUT))?;
     }
     Ok(())
 }

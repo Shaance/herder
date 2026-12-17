@@ -4,6 +4,83 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const EFFORT_LEVELS: &[&str] = &["off", "low", "medium", "high", "xhigh", "max", "ultra"];
+pub const RESUME_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+
+pub fn validate_request_id(id: &str) -> Result<(), &'static str> {
+    if !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err("request id must be 1-200 bytes without control characters")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedWorktree {
+    pub source_repo: PathBuf,
+    pub active: bool,
+}
+
+/// Flattened `run.json` worktree metadata preserving flat `source_repo` / `worktree_managed` keys
+/// while rejecting half-populated or mistyped records instead of silently dropping them to `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorktreeRecord(pub Option<ManagedWorktree>);
+
+impl WorktreeRecord {
+    pub fn managed(source_repo: PathBuf) -> Self {
+        Self(Some(ManagedWorktree { source_repo, active: true }))
+    }
+
+    pub fn as_ref(&self) -> Option<&ManagedWorktree> {
+        self.0.as_ref()
+    }
+
+    pub fn source_repo(&self) -> Option<&Path> {
+        self.0.as_ref().map(|wt| wt.source_repo.as_path())
+    }
+
+    pub fn mark_removed(&mut self) {
+        if let Some(wt) = &mut self.0 {
+            wt.active = false;
+        }
+    }
+}
+
+impl Serialize for WorktreeRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match &self.0 {
+            None => serializer.serialize_map(Some(0))?.end(),
+            Some(wt) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("source_repo", &wt.source_repo)?;
+                map.serialize_entry("worktree_managed", &wt.active)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WorktreeRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            source_repo: Option<PathBuf>,
+            #[serde(default)]
+            worktree_managed: Option<bool>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        match (raw.source_repo, raw.worktree_managed) {
+            (None, None) => Ok(Self(None)),
+            (Some(source_repo), Some(active)) => Ok(Self(Some(ManagedWorktree { source_repo, active }))),
+            (Some(_), None) | (None, Some(_)) => Err(serde::de::Error::custom(
+                "run.json worktree metadata must provide both source_repo and worktree_managed",
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Executor {
@@ -20,6 +97,176 @@ impl Executor {
             Self::Codex => "codex",
             Self::Agy => "agy",
         }
+    }
+
+    /// Validate a requested `--effort` level for this executor and reject conflicts with native extra flags.
+    pub fn validate_effort(self, level: &str, extra: &[String]) -> Result<(), String> {
+        let conflict = match self {
+            Self::Vibe => {
+                if level == "ultra" {
+                    return Err(
+                        "Vibe does not support --effort ultra; choose one of off, low, medium, high, xhigh, max".into(),
+                    );
+                }
+                if extra.iter().any(|arg| arg == "--thinking" || arg.starts_with("--thinking=")) {
+                    return Err("--effort conflicts with native --thinking arguments after --".into());
+                }
+                false
+            }
+            Self::Agy => {
+                return Err(
+                    "agy has no per-run --effort; choose an effort in the --model slug, such as gemini-4-neon-high"
+                        .into(),
+                );
+            }
+            Self::Codex => {
+                if level == "off" {
+                    return Err(
+                        "Codex does not support --effort off; choose one of low, medium, high, xhigh, max, ultra"
+                            .into(),
+                    );
+                }
+                codex_config_assignments(extra).any(|(key, _)| key == "model_reasoning_effort")
+            }
+            Self::Claude => {
+                if level == "off" {
+                    return Err(
+                        "Claude does not support --effort off; choose one of low, medium, high, xhigh, max, ultra"
+                            .into(),
+                    );
+                }
+                extra.iter().any(|arg| arg == "--effort" || arg.starts_with("--effort="))
+            }
+        };
+        if conflict {
+            return Err("--effort conflicts with native effort arguments after --".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn codex_config_assignments(extra: &[String]) -> impl Iterator<Item = (&str, &str)> {
+    let mut args = extra.iter().map(String::as_str);
+    std::iter::from_fn(move || {
+        while let Some(arg) = args.next() {
+            let assignment = match arg {
+                "--" => break,
+                "-c" | "--config" => args.next(),
+                _ => arg
+                    .strip_prefix("--config=")
+                    .or_else(|| arg.strip_prefix("-c").map(|value| value.strip_prefix('=').unwrap_or(value))),
+            };
+            if let Some((key, value)) = assignment.and_then(|value| value.split_once('=')) {
+                return Some((key.trim(), value.trim()));
+            }
+        }
+        None
+    })
+}
+
+pub fn validate_codex_review_extra(extra: &mut Vec<String>) -> Result<(), String> {
+    if codex_config_assignments(extra)
+        .any(|(key, value)| key == "sandbox_mode" && !matches!(value, "read-only" | r#""read-only""# | "'read-only'"))
+    {
+        return Err("Codex review requires sandbox_mode to be read-only".into());
+    }
+    let mut sandbox_specified = false;
+    let mut args = extra.iter_mut();
+    while let Some(arg) = args.next() {
+        let value = match arg.as_str() {
+            "--" => return Err("Codex review extras cannot include a second -- separator".into()),
+            "--dangerously-bypass-approvals-and-sandbox"
+            | "--yolo"
+            | "--full-auto"
+            | "--approve-for-me"
+            | "--not-so-yolo" => {
+                return Err(format!("Codex review requires a read-only sandbox and cannot use {arg}"));
+            }
+            "--sandbox" | "-s" => args.next().map(|value| value.as_str()),
+            flag if flag.starts_with("--sandbox=") => flag.strip_prefix("--sandbox="),
+            flag if flag.starts_with("-s") => {
+                flag.strip_prefix("-s").map(|value| value.strip_prefix('=').unwrap_or(value))
+            }
+            _ => continue,
+        };
+        if sandbox_specified {
+            return Err("Codex review accepts only one explicit sandbox flag".into());
+        }
+        if value != Some("read-only") {
+            return Err("Codex review requires --sandbox read-only".into());
+        }
+        if arg.starts_with("-s") && arg != "-s" {
+            // The launchers only recognize the split short flag or the long flag.
+            *arg = "--sandbox=read-only".into();
+        }
+        sandbox_specified = true;
+    }
+    if !sandbox_specified {
+        extra.extend(["--sandbox".into(), "read-only".into()]);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmSpec {
+    pub executor: Executor,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl ArmSpec {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let Some((exec_str, rest)) = raw.split_once(':') else {
+            return Err(format!("invalid --arm {raw:?}: expected <executor>:<model>[@<effort>]"));
+        };
+        let executor = <Executor as clap::ValueEnum>::from_str(exec_str, true)
+            .map_err(|_| format!("invalid --arm {raw:?}: unknown executor {exec_str:?}"))?;
+        if rest.is_empty() {
+            return Err(format!("arm requires a model or @effort after '{exec_str}:'"));
+        }
+        let (model_part, effort) = match rest.rsplit_once('@') {
+            Some((model_part, effort_part)) => {
+                if effort_part.is_empty() {
+                    return Err(format!("invalid --arm {raw:?}: missing effort after '@'"));
+                }
+                if !EFFORT_LEVELS.contains(&effort_part) {
+                    return Err(format!(
+                        "invalid --arm {raw:?}: invalid effort {effort_part:?} (expected one of: {})",
+                        EFFORT_LEVELS.join(", ")
+                    ));
+                }
+                (model_part, Some(effort_part.to_owned()))
+            }
+            None => (rest, None),
+        };
+        if model_part.chars().any(char::is_control) {
+            return Err(format!("invalid --arm {raw:?}: model name contains control characters"));
+        }
+        let model = if model_part.trim().is_empty() {
+            if effort.is_none() {
+                return Err(format!("arm requires a model or @effort after '{exec_str}:'"));
+            }
+            None
+        } else {
+            Some(model_part.to_owned())
+        };
+        Ok(Self { executor, model, effort })
+    }
+
+    pub fn display_slug(&self) -> String {
+        let sanitize = |s: &str| -> String {
+            s.chars().map(|c| if matches!(c, '/' | ':' | '\\') || c.is_whitespace() { '-' } else { c }).collect()
+        };
+        let mut slug = self.executor.as_str().to_owned();
+        if let Some(model) = &self.model {
+            slug.push('-');
+            slug.push_str(&sanitize(model));
+        }
+        if let Some(effort) = &self.effort {
+            slug.push('@');
+            slug.push_str(effort);
+        }
+        slug
     }
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
@@ -291,6 +538,22 @@ pub enum StagedState {
     IndexEntries(Vec<String>),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_limit_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Vec<String>>,
+}
+
+impl AttemptOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.effort.is_none() && self.time_limit_seconds.is_none() && self.extra.is_none()
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Run {
     pub id: String,
@@ -301,7 +564,13 @@ pub struct Run {
     pub requested_effort: Option<String>,
     #[serde(default)]
     pub extra: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_limit_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub attempt_overrides: std::collections::BTreeMap<NonZeroU32, AttemptOverrides>,
     pub repo: PathBuf,
+    #[serde(flatten)]
+    pub worktree: WorktreeRecord,
     pub baseline_commit: Option<String>,
     #[serde(default)]
     pub dispatch_dirty: std::collections::BTreeMap<String, Option<String>>,
@@ -327,6 +596,27 @@ pub struct Run {
     pub created_at: String,
 }
 impl Run {
+    pub fn source_root(&self) -> &Path {
+        self.worktree.source_repo().unwrap_or(self.repo.as_path())
+    }
+    pub fn matches_repo(&self, scope: &Path) -> bool {
+        self.repo == scope || self.worktree.source_repo() == Some(scope)
+    }
+    pub fn effective_effort(&self) -> Option<&str> {
+        self.attempt_overrides
+            .get(&self.launch_attempt())
+            .and_then(|o| o.effort.as_deref())
+            .or(self.requested_effort.as_deref())
+    }
+    pub fn effective_extra(&self) -> &[String] {
+        self.attempt_overrides.get(&self.launch_attempt()).and_then(|o| o.extra.as_deref()).unwrap_or(&self.extra)
+    }
+    pub fn effective_time_limit(&self) -> Option<u64> {
+        self.attempt_overrides
+            .get(&self.launch_attempt())
+            .and_then(|o| o.time_limit_seconds)
+            .or(self.time_limit_seconds)
+    }
     pub fn ordinary_verdict(&self, attempt: NonZeroU32) -> Option<Verdict> {
         self.verifications.iter().rfind(|v| v.attempt == attempt).map(|v| v.verdict)
     }
@@ -561,6 +851,52 @@ mod tests {
             let Launch::Launched { native: parsed_native, .. } = &parsed else { panic!("{launch}") };
             assert_eq!(matches!(parsed_native, Native::Claude(_)), claude, "{native}");
             assert_eq!(serde_json::to_string(&parsed).unwrap(), launch);
+        }
+    }
+
+    #[test]
+    fn worktree_record_preserves_flat_json_and_rejects_partial_or_mistyped_records() {
+        #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+        struct Wrapper {
+            repo: PathBuf,
+            #[serde(flatten)]
+            worktree: WorktreeRecord,
+        }
+        let plain: Wrapper = serde_json::from_str(r#"{"repo":"/r"}"#).unwrap();
+        assert_eq!(plain.worktree, WorktreeRecord(None));
+        assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"repo":"/r"}"#);
+
+        let nulls: Wrapper =
+            serde_json::from_str(r#"{"repo":"/r","source_repo":null,"worktree_managed":null}"#).unwrap();
+        assert_eq!(nulls.worktree, WorktreeRecord(None));
+        assert_eq!(serde_json::to_string(&nulls).unwrap(), r#"{"repo":"/r"}"#);
+
+        let managed: Wrapper =
+            serde_json::from_str(r#"{"repo":"/wt","source_repo":"/src","worktree_managed":true}"#).unwrap();
+        assert_eq!(managed.worktree, WorktreeRecord::managed(PathBuf::from("/src")));
+        assert_eq!(
+            serde_json::to_string(&managed).unwrap(),
+            r#"{"repo":"/wt","source_repo":"/src","worktree_managed":true}"#
+        );
+
+        let cleaned: Wrapper =
+            serde_json::from_str(r#"{"repo":"/wt","source_repo":"/src","worktree_managed":false}"#).unwrap();
+        assert_eq!(
+            cleaned.worktree,
+            WorktreeRecord(Some(ManagedWorktree { source_repo: PathBuf::from("/src"), active: false }))
+        );
+        assert_eq!(
+            serde_json::to_string(&cleaned).unwrap(),
+            r#"{"repo":"/wt","source_repo":"/src","worktree_managed":false}"#
+        );
+
+        for invalid in [
+            r#"{"repo":"/wt","source_repo":"/src"}"#,
+            r#"{"repo":"/wt","worktree_managed":true}"#,
+            r#"{"repo":"/wt","source_repo":"/src","worktree_managed":"yes"}"#,
+            r#"{"repo":"/wt","source_repo":123,"worktree_managed":true}"#,
+        ] {
+            assert!(serde_json::from_str::<Wrapper>(invalid).is_err(), "expected error for {invalid}");
         }
     }
 }

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Liveness and outcome readout for a run launched by launch_vibe.sh or
 # resume_vibe.sh. Authority order: pid, then live stream growth, then
-# out*/export.json. On exit it also writes final*.md from the last assistant
-# message and checks the effective model route against the expected thinking level.
+# out*/export.json. On exit it writes final*.md once (idempotently) from the
+# last assistant message and checks the effective model route against an
+# explicitly requested thinking level when one was recorded or supplied.
 # Usage: status_vibe.sh <run-dir> [suffix]
-#   VIBE_IMPLEMENTER_THINKING  expected thinking level (default: high)
+#   VIBE_IMPLEMENTER_THINKING  optional fallback expected thinking level
 set -euo pipefail
 
 RUN_DIR=${1:?usage: status_vibe.sh <run-dir> [suffix]}
@@ -12,7 +13,13 @@ SUFFIX=${2:-}
 EVENTS="$RUN_DIR/events${SUFFIX}.jsonl"
 EXPORT="$RUN_DIR/out${SUFFIX}/export.json"
 FINAL="$RUN_DIR/final${SUFFIX}.md"
-EXPECT=${VIBE_IMPLEMENTER_THINKING:-high}
+
+EXPECT=
+if [[ -s "$RUN_DIR/requested-thinking" ]]; then
+	EXPECT=$(tr -d '[:space:]' <"$RUN_DIR/requested-thinking" 2>/dev/null || true)
+elif [[ -n "${VIBE_IMPLEMENTER_THINKING:-}" ]]; then
+	EXPECT=$VIBE_IMPLEMENTER_THINKING
+fi
 
 PID=$(cat "$RUN_DIR/run.pid" 2>/dev/null || echo "")
 STATE=exited
@@ -49,9 +56,20 @@ if [[ ! -s "$EXPORT" ]]; then
 	exit 0
 fi
 
-if [[ ${HERDER_STATUS_READ_ONLY:-} != 1 ]]; then
-	jq -rs '[.[] | select(.type=="message" and .role=="assistant")] | last
-		| [.content[]? | select(.type=="text") | .text] | join("\n")' "$EVENTS" >"$FINAL" 2>/dev/null || true
+# Settled runs keep final*.md read-only once populated so repeated `herder ls`
+# / status checks do not mutate settled mtimes.
+if [[ ${HERDER_STATUS_READ_ONLY:-} != 1 && ! -s "$FINAL" ]]; then
+	TMP_FINAL="${FINAL}.tmp.$$"
+	if jq -rs '[.[] | select(.type=="message" and .role=="assistant")] | last
+		| [.content[]? | select(.type=="text") | .text] | join("\n")' "$EVENTS" >"$TMP_FINAL" 2>/dev/null; then
+		if [[ -s "$TMP_FINAL" || ! -e "$FINAL" ]]; then
+			mv -f "$TMP_FINAL" "$FINAL"
+		else
+			rm -f "$TMP_FINAL"
+		fi
+	else
+		rm -f "$TMP_FINAL"
+	fi
 fi
 
 OUTCOME=$(jq -r '.outcome' "$EXPORT")
@@ -59,13 +77,32 @@ ROUTE=$(jq -r '.config.active_model as $a | .config.models[$a] // {} | "\($a) na
 THINKING=$(jq -r '.config.active_model as $a | .config.models[$a].thinking // "unknown"' "$EXPORT")
 MODE=$(cat "$RUN_DIR/execution-mode" 2>/dev/null || echo unknown)
 echo "outcome=$OUTCOME route=$ROUTE mode=$MODE configured_default_agent=$(jq -r '.config.default_agent' "$EXPORT") steps=$(jq -r '.steps' "$EXPORT") tokens=$(jq -r '.usage.total_tokens' "$EXPORT") cost_usd=$(jq -r '.cost_usd' "$EXPORT")"
-[[ "$THINKING" == "$EXPECT" ]] || echo "ROUTE MISMATCH: effective thinking=$THINKING, expected $EXPECT; do not report this run as $EXPECT"
+if [[ -n "$EXPECT" && "$THINKING" != "$EXPECT" ]]; then
+	echo "ROUTE MISMATCH: effective thinking=$THINKING, expected $EXPECT; do not report this run as $EXPECT"
+fi
 if [[ ${HERDER_STATUS_READ_ONLY:-} != 1 ]]; then
-	echo "final report: $FINAL ($(wc -c <"$FINAL" | tr -d ' ') bytes)"
+	FINAL_BYTES=0
+	[[ -f "$FINAL" ]] && FINAL_BYTES=$(wc -c <"$FINAL" | tr -d ' ')
+	echo "final report: $FINAL ($FINAL_BYTES bytes)"
 fi
 
+SEMANTIC_BLOCK=
+if [[ -s "$FINAL" ]]; then
+	FIRST_LINE=$(awk 'NF { print; exit }' "$FINAL" 2>/dev/null || true)
+	if [[ "$FIRST_LINE" =~ ^[[:space:]]*(\*\*)?Blocked: ]]; then
+		SEMANTIC_BLOCK=$(printf '%s' "$FIRST_LINE" | head -c 200)
+	fi
+fi
+[[ -n "$SEMANTIC_BLOCK" ]] && echo "semantic_block: true — $SEMANTIC_BLOCK"
+
 case $OUTCOME in
-finished) echo "verdict: COMPLETED — read the final report and the diff" ;;
+finished)
+	if [[ -n "$SEMANTIC_BLOCK" ]]; then
+		echo "verdict: COMPLETED — worker reported a semantic block (Blocked:); read the final report before verifying"
+	else
+		echo "verdict: COMPLETED — read the final report and the diff"
+	fi
+	;;
 turn_limit | token_limit | price_limit | deadline | terminated | length)
 	echo "verdict: STOPPED ($OUTCOME) — resumable; inspect the tree, then resume_vibe.sh with a delta" ;;
 *)

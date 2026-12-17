@@ -373,6 +373,72 @@ fn verify_reuses_user_collector_from_same_goal() {
 }
 
 #[test]
+fn verify_reuses_check_commands_between_direct_and_worktree_runs_in_same_repo() {
+    let mut f = Fixture::new();
+
+    // Direction 1: direct run -> worktree run in same repo & goal.
+    let direct_a =
+        f.dispatch("codex", &["--goal", "goal-a", "--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    let wt_a = f.dispatch("codex", &["--goal", "goal-a", "--path", "src/", "--worktree"], 0)["data"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wt_a_dir = PathBuf::from(f.record(&wt_a)["repo"].as_str().unwrap());
+    f.status("exited", "COMPLETED");
+    f.write_repo("src/direct_a.rs", "direct edit\n");
+    fs::create_dir_all(wt_a_dir.join("src")).unwrap();
+    fs::write(wt_a_dir.join("src/wt_a.rs"), "worktree edit\n").unwrap();
+
+    f.call(&["verify", &direct_a, "--check", "printf from-direct"], 0);
+    let out = f.cmd().args(["verify", &wt_a]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8(out.stdout).unwrap().lines().any(|line| line == format!("checks: reused from {direct_a}")),
+        "worktree run should reuse check command from direct run"
+    );
+    let wt_a_checks = f.record(&wt_a)["verifications"][0]["checks"].as_array().unwrap().clone();
+    assert_eq!(wt_a_checks.len(), 3, "{wt_a_checks:?}");
+    assert_eq!(wt_a_checks[2]["command"], "printf from-direct");
+
+    // Direction 2: worktree run -> direct run in same repo & goal.
+    let wt_b = f.dispatch("codex", &["--goal", "goal-b", "--path", "src/", "--worktree"], 0)["data"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wt_b_dir = PathBuf::from(f.record(&wt_b)["repo"].as_str().unwrap());
+    let direct_b =
+        f.dispatch("codex", &["--goal", "goal-b", "--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.status("exited", "COMPLETED");
+    fs::create_dir_all(wt_b_dir.join("src")).unwrap();
+    fs::write(wt_b_dir.join("src/wt_b.rs"), "worktree edit b\n").unwrap();
+    f.write_repo("src/direct_b.rs", "direct edit b\n");
+
+    f.call(&["verify", &wt_b, "--check", "printf from-worktree"], 0);
+    let out = f.cmd().args(["verify", &direct_b]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8(out.stdout).unwrap().lines().any(|line| line == format!("checks: reused from {wt_b}")),
+        "direct run should reuse check command from worktree run"
+    );
+    let direct_b_checks = f.record(&direct_b)["verifications"][0]["checks"].as_array().unwrap().clone();
+    assert_eq!(direct_b_checks.len(), 3, "{direct_b_checks:?}");
+    assert_eq!(direct_b_checks[2]["command"], "printf from-worktree");
+
+    // Foreign repository with the same goal must not reuse commands.
+    f.repo = f.root.join("foreign-repo");
+    fs::create_dir(&f.repo).unwrap();
+    f.git(&["init", "-q"]);
+    f.git(&["commit", "--allow-empty", "-qm", "baseline"]);
+    let foreign =
+        f.dispatch("codex", &["--goal", "goal-a", "--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.status("exited", "COMPLETED");
+    f.write_repo("src/foreign.rs", "foreign edit\n");
+    let foreign_verified = f.call(&["verify", &foreign], 0);
+    let foreign_checks = foreign_verified["data"]["run"]["verifications"][0]["checks"].as_array().unwrap();
+    assert_eq!(foreign_checks.len(), 2, "{foreign_checks:?}");
+}
+
+#[test]
 fn script_launch_and_resume_do_not_inherit_rex_environment() {
     for (executor, owner, suffix) in [("vibe", "vibe-implementer", "vibe"), ("codex", "codex-implementer", "classic")] {
         let f = Fixture::new();
@@ -1172,4 +1238,408 @@ fn wait_timeout_reports_only_current_attempt_progress_and_safe_metadata() {
     let stderr = String::from_utf8(human.stderr).unwrap();
     assert!(stderr.contains("attempt 2: command started (evidence updated"));
     assert!(!stderr.contains("SECRET"));
+}
+
+#[test]
+fn verify_ignore_globs_default_custom_no_default_and_security_invariants() {
+    let f = Fixture::new();
+    f.write_repo(".DS_Store", "tracked ds store\n");
+    f.git(&["add", ".DS_Store"]);
+    f.git(&["commit", "-qm", "track ds store"]);
+
+    let dispatch = f.dispatch("codex", &["--path", "src/"], 0);
+    let id = dispatch["data"]["run_id"].as_str().unwrap();
+    f.status("exited", "COMPLETED");
+
+    f.write_repo("src/worker.rs", "pub fn ok() {}\n");
+    f.write_repo("pkg/__pycache__/mod.cpython-312.pyc", "bytecode");
+    f.write_repo(".pytest_cache/v/cache/nodeids", "[]");
+    f.write_repo("sub/.DS_Store", "finder");
+
+    // Default ignores let untracked cache/DS_Store pass and record them in scope output.
+    let pass = f.call(&["verify", id], 0);
+    let scope_out = pass["data"]["run"]["verifications"][0]["checks"][0]["output"].as_str().unwrap();
+    assert!(scope_out.contains("Ignored untracked artifacts:"), "{scope_out}");
+    assert!(scope_out.contains("pkg/__pycache__/mod.cpython-312.pyc"), "{scope_out}");
+    assert!(scope_out.contains(".pytest_cache/v/cache/nodeids"), "{scope_out}");
+    assert!(scope_out.contains("sub/.DS_Store"), "{scope_out}");
+
+    // --no-default-ignores flags those untracked artifacts.
+    let strict = f.call(&["verify", id, "--no-default-ignores"], 1);
+    let strict_out = strict["data"]["run"]["verifications"][1]["checks"][0]["output"].as_str().unwrap();
+    assert!(strict_out.contains("pkg/__pycache__/mod.cpython-312.pyc"), "{strict_out}");
+    assert!(strict_out.contains("changed outside allowed paths"), "{strict_out}");
+
+    // Custom repeatable --ignore-glob ignores extra untracked artifacts.
+    f.write_repo("scratch.tmp", "temp");
+    f.write_repo("build/out.o", "obj");
+    f.call(&["verify", id], 1);
+    let custom = f.call(&["verify", id, "--ignore-glob", "*.tmp", "--ignore-glob", "build/**"], 0);
+    let custom_out = custom["data"]["run"]["verifications"][3]["checks"][0]["output"].as_str().unwrap();
+    assert!(custom_out.contains("scratch.tmp"), "{custom_out}");
+    assert!(custom_out.contains("build/out.o"), "{custom_out}");
+
+    // Security invariant: modifying a TRACKED .DS_Store is NEVER ignored.
+    f.write_repo(".DS_Store", "tampered\n");
+    let tracked_fail = f.call(&["verify", id, "--ignore-glob", "*.tmp", "--ignore-glob", "build/**"], 1);
+    let tracked_out = tracked_fail["data"]["run"]["verifications"][4]["checks"][0]["output"].as_str().unwrap();
+    assert!(tracked_out.contains(".DS_Store changed outside allowed paths"), "{tracked_out}");
+
+    // Invalid globs fail with exit code 2.
+    for bad in ["", ".git", ".git/**", "**/.git/**"] {
+        let rej = f.call(&["verify", id, "--ignore-glob", bad], 2);
+        assert!(rej["data"]["message"].as_str().unwrap().contains("--ignore-glob"), "{rej}");
+    }
+
+    // --ignore-glob / --no-default-ignores conflict with --accept-with on verify and dispatch,
+    // and require --check on dispatch.
+    let head = f.git(&["rev-parse", "HEAD"]);
+    f.call(&["verify", id, "--repo", ".", "--accept-with", "/bin/true", "--path", "src/", "--ignore-glob", "*.tmp"], 2);
+    f.dispatch("codex", &["--ignore-glob", "*.tmp"], 2);
+    f.dispatch(
+        "codex",
+        &[
+            "--request-id",
+            "req-1",
+            "--expected-head",
+            &head,
+            "--accept-with",
+            "/bin/true",
+            "--path",
+            "src/",
+            "--check",
+            "true",
+            "--ignore-glob",
+            "*.tmp",
+        ],
+        2,
+    );
+}
+
+#[test]
+fn pythondontwritebytecode_is_injected_and_checked_dispatch_forwards_ignore_globs() {
+    let f = Fixture::new();
+    let launcher = stub_body(&f.skills.join("codex-implementer/scripts/launch_classic.sh"));
+    let body = fs::read_to_string(&launcher).unwrap();
+    fs::write(
+        launcher,
+        format!(
+            "{body}printf '%s' \"${{PYTHONDONTWRITEBYTECODE:-}}\" > \"$HERDER_STATE_DIR/script-bytecode\"\n\
+             mkdir -p src pkg/__pycache__\n\
+             printf 'ok' > src/out.rs\n\
+             printf 'pyc' > pkg/__pycache__/x.pyc\n\
+             printf 'tmp' > scratch.tmp\n\
+             printf '%s\\n' '{{\"type\":\"turn.completed\"}}' > \"$3/events.jsonl\"\n"
+        ),
+    )
+    .unwrap();
+    let claude_stub = stub_body(&f.bin.join("claude"));
+    let claude_body = fs::read_to_string(&claude_stub).unwrap();
+    fs::write(
+        claude_stub,
+        claude_body.replacen(
+            "--bg)\n",
+            "--bg)\n  printf '%s' \"${PYTHONDONTWRITEBYTECODE:-}\" > \"$HERDER_STATE_DIR/claude-bytecode\"\n",
+            1,
+        ),
+    )
+    .unwrap();
+
+    f.status("exited", "COMPLETED");
+    let brief = f.root.join("brief.md");
+    let checked = Fixture::call_with(
+        f.cmd().env_remove("PYTHONDONTWRITEBYTECODE"),
+        &[
+            "dispatch",
+            "--executor",
+            "codex",
+            "--brief",
+            brief.to_str().unwrap(),
+            "--repo",
+            ".",
+            "--path",
+            "src/",
+            "--check",
+            "printf '%s' \"${PYTHONDONTWRITEBYTECODE:-}\"",
+            "--ignore-glob",
+            "*.tmp",
+        ],
+        0,
+    );
+    assert_eq!(checked["data"]["verification"]["verdict"], "pass", "{checked}");
+    assert_eq!(checked["data"]["verification"]["commands"][1]["output"], "1");
+    let scope_out = checked["data"]["verification"]["scope"]["output"].as_str().unwrap();
+    assert!(scope_out.contains("pkg/__pycache__/x.pyc"), "{scope_out}");
+    assert!(scope_out.contains("scratch.tmp"), "{scope_out}");
+    assert_eq!(fs::read_to_string(f.state.join("script-bytecode")).unwrap(), "1");
+
+    Fixture::call_with(
+        f.cmd().env_remove("PYTHONDONTWRITEBYTECODE"),
+        &["dispatch", "--executor", "claude", "--brief", brief.to_str().unwrap(), "--repo", "."],
+        0,
+    );
+    assert_eq!(fs::read_to_string(f.state.join("claude-bytecode")).unwrap(), "1");
+}
+
+#[test]
+fn arm_matrix_fanout_wires_vibe_thinking_and_cross_executor_targets() {
+    let f = Fixture::new();
+    // Record per-executor launch args separately so we can verify both arms from one dispatch.
+    for (owner, suffix) in [("vibe-implementer", "vibe"), ("codex-implementer", "classic")] {
+        let path = stub_body(&f.skills.join(format!("{owner}/scripts/launch_{suffix}.sh")));
+        let body = fs::read_to_string(&path).unwrap();
+        fs::write(
+            path,
+            body.replace("\"$HERDER_STATE_DIR/launch-args\"", &format!("\"$HERDER_STATE_DIR/launch-{suffix}-args\"")),
+        )
+        .unwrap();
+    }
+    let brief = f.root.join("brief.md");
+    let result = f.call(
+        &[
+            "dispatch",
+            "--mode",
+            "review",
+            "--arm",
+            "vibe:m1@low",
+            "--arm",
+            "codex:m2@high",
+            "--arm",
+            "claude:opus@max",
+            "--profile",
+            "/tmp/arm-profile",
+            "--name",
+            "council",
+            "--goal",
+            "g-arms",
+            "--brief",
+            brief.to_str().unwrap(),
+            "--repo",
+            ".",
+        ],
+        0,
+    );
+    let runs = result["data"]["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3, "{result}");
+    assert_eq!(result["data"]["error"], Value::Null);
+
+    let vibe_id = runs[0]["run_id"].as_str().unwrap();
+    let codex_id = runs[1]["run_id"].as_str().unwrap();
+    let claude_id = runs[2]["run_id"].as_str().unwrap();
+
+    assert_eq!(f.record(vibe_id)["name"], "council-vibe-m1@low");
+    assert_eq!(f.record(vibe_id)["model"], "m1");
+    assert_eq!(f.record(vibe_id)["requested_effort"], "low");
+    assert_eq!(f.record(codex_id)["name"], "council-codex-m2@high");
+    assert_eq!(f.record(codex_id)["model"], "m2");
+    assert_eq!(f.record(codex_id)["requested_effort"], "high");
+    assert_eq!(f.record(codex_id)["extra"], json!(["--sandbox", "read-only"]));
+    assert_eq!(f.record(claude_id)["name"], "council-claude-opus@max");
+    assert_eq!(f.record(claude_id)["launch"]["native"]["profile"], "/tmp/arm-profile");
+
+    let vibe_args = fs::read_to_string(f.state.join("launch-vibe-args")).unwrap();
+    assert!(vibe_args.contains("--model\nm1\n--thinking\nlow\n"), "{vibe_args}");
+    let codex_args = fs::read_to_string(f.state.join("launch-classic-args")).unwrap();
+    assert!(
+        codex_args.contains("--model\nm2\n-c\nmodel_reasoning_effort=high\n--sandbox\nread-only\n"),
+        "{codex_args}"
+    );
+    let claude_args = fs::read_to_string(f.state.join("claude-args")).unwrap();
+    assert!(claude_args.contains("--model\nopus\n--effort\nmax\n"), "{claude_args}");
+
+    // Vibe resume does NOT pass --thinking (new sessions only).
+    f.status("exited", "COMPLETED");
+    f.call(&["resume", vibe_id, "--brief", brief.to_str().unwrap()], 0);
+    let resume_args = fs::read_to_string(f.state.join("resume-args")).unwrap();
+    assert!(!resume_args.contains("--thinking"), "{resume_args}");
+
+    // --arm conflicts with --executor, --model, and --effort.
+    for conflicting in [
+        vec![
+            "dispatch",
+            "--arm",
+            "vibe:m1@off",
+            "--executor",
+            "vibe",
+            "--brief",
+            brief.to_str().unwrap(),
+            "--repo",
+            ".",
+        ],
+        vec!["dispatch", "--arm", "vibe:m1@off", "--model", "m2", "--brief", brief.to_str().unwrap(), "--repo", "."],
+        vec!["dispatch", "--arm", "vibe:m1@off", "--effort", "low", "--brief", brief.to_str().unwrap(), "--repo", "."],
+    ] {
+        f.call(&conflicting, 2);
+    }
+
+    // Vibe accepts --effort off directly and maps it to --thinking off.
+    let vibe_off = f.dispatch("vibe", &["--effort", "off"], 0);
+    let off_id = vibe_off["data"]["run_id"].as_str().unwrap();
+    assert_eq!(f.record(off_id)["requested_effort"], "off");
+    let vibe_off_args = fs::read_to_string(f.state.join("launch-vibe-args")).unwrap();
+    assert!(vibe_off_args.contains("--thinking\noff\n"), "{vibe_off_args}");
+}
+
+#[test]
+fn dispatch_worktree_from_head_isolates_two_direct_arms_at_same_pinned_head() {
+    let f = Fixture::new();
+    f.write_repo("src/shared.rs", "pub const V: u32 = 0;\n");
+    f.git(&["add", "src/shared.rs"]);
+    f.git(&["commit", "-qm", "add shared"]);
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let brief = f.root.join("brief.md");
+
+    let dispatched = f.call(
+        &[
+            "dispatch",
+            "--mode",
+            "direct",
+            "--arm",
+            "vibe:m1@low",
+            "--arm",
+            "codex:m2@high",
+            "--worktree",
+            "--path",
+            "src/",
+            "--goal",
+            "wt-swarm",
+            "--name",
+            "swarm",
+            "--brief",
+            brief.to_str().unwrap(),
+            "--repo",
+            ".",
+        ],
+        0,
+    );
+    let runs = dispatched["data"]["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2, "{dispatched}");
+    let id1 = runs[0]["run_id"].as_str().unwrap();
+    let id2 = runs[1]["run_id"].as_str().unwrap();
+    let rec1 = f.record(id1);
+    let rec2 = f.record(id2);
+    let wt1 = PathBuf::from(rec1["repo"].as_str().unwrap());
+    let wt2 = PathBuf::from(rec2["repo"].as_str().unwrap());
+
+    assert_ne!(wt1, wt2);
+    assert!(wt1.starts_with(f.state.join("worktrees")), "{}", wt1.display());
+    assert!(wt2.starts_with(f.state.join("worktrees")), "{}", wt2.display());
+    assert_eq!(rec1["source_repo"], json!(f.repo));
+    assert_eq!(rec2["source_repo"], json!(f.repo));
+    assert_eq!(rec1["worktree_managed"], true);
+    assert_eq!(rec2["worktree_managed"], true);
+    assert_eq!(rec1["baseline_commit"], head);
+    assert_eq!(rec2["baseline_commit"], head);
+
+    // Both parallel arms edit the exact same file cleanly in their own worktrees.
+    fs::write(wt1.join("src/shared.rs"), "pub const V: u32 = 1;\n").unwrap();
+    fs::write(wt2.join("src/shared.rs"), "pub const V: u32 = 2;\n").unwrap();
+
+    // Source checkout remains completely untouched and clean!
+    assert_eq!(fs::read_to_string(f.repo.join("src/shared.rs")).unwrap(), "pub const V: u32 = 0;\n");
+    assert!(f.git(&["status", "--short"]).is_empty());
+
+    // `herder ls --repo <source_repo>` finds both managed worktree runs.
+    let listed = f.call(&["ls", "--repo", ".", "--goal", "wt-swarm"], 0);
+    assert_eq!(listed["data"]["runs"].as_array().unwrap().len(), 2, "{listed}");
+
+    // Refuses to clean an active running worktree.
+    let active_clean = f.call(&["clean", id1], 2);
+    assert!(active_clean["data"]["message"].as_str().unwrap().contains("cannot clean worktree"), "{active_clean}");
+    assert!(wt1.is_dir());
+
+    // Settle both arms, verify each independently, then clean both worktrees.
+    f.status("exited", "COMPLETED");
+    fs::write(f.dir(id1).join("final.md"), "arm 1 report\n").unwrap();
+    fs::write(f.dir(id2).join("final.md"), "arm 2 report\n").unwrap();
+    f.call(&["verify", id1], 0);
+    f.call(&["verify", id2], 0);
+
+    for (id, wt, expected_report) in [(id1, &wt1, "arm 1 report\n"), (id2, &wt2, "arm 2 report\n")] {
+        let cleaned = f.call(&["clean", id], 0);
+        assert_eq!(cleaned["data"]["run"]["worktree_managed"], false, "{cleaned}");
+        assert!(!wt.exists(), "worktree {} still exists after clean", wt.display());
+        // Audit trail (run.json + final.md) stays intact.
+        assert!(f.dir(id).join("run.json").is_file());
+        assert_eq!(f.call(&["report", id], 0)["data"]["report"]["content"], expected_report);
+        // Second clean is idempotent.
+        f.call(&["clean", id], 0);
+    }
+    let wt_list = f.git(&["worktree", "list", "--porcelain"]);
+    assert_eq!(wt_list.lines().filter(|l| l.starts_with("worktree ")).count(), 1, "{wt_list}");
+
+    // Non-worktree run is rejected by `herder clean`.
+    let plain_id = f.launch("codex");
+    let non_wt = f.call(&["clean", &plain_id], 2);
+    assert!(non_wt["data"]["message"].as_str().unwrap().contains("does not have a managed worktree"), "{non_wt}");
+}
+
+#[test]
+fn dispatch_worktree_launch_failure_cleans_up_staged_worktree_and_supports_explicit_ref() {
+    let f = Fixture::new();
+    f.write_repo("src/v.txt", "v1\n");
+    f.git(&["add", "src/v.txt"]);
+    f.git(&["commit", "-qm", "commit v1"]);
+    let sha1 = f.git(&["rev-parse", "HEAD"]);
+    f.write_repo("src/v.txt", "v2\n");
+    f.git(&["add", "src/v.txt"]);
+    f.git(&["commit", "-qm", "commit v2"]);
+
+    // Explicit ref `--worktree HEAD~1` pins to commit v1.
+    let pinned = f.dispatch("codex", &["--worktree", "HEAD~1"], 0);
+    let pinned_id = pinned["data"]["run_id"].as_str().unwrap();
+    let pinned_rec = f.record(pinned_id);
+    assert_eq!(pinned_rec["baseline_commit"], sha1);
+    let pinned_wt = PathBuf::from(pinned_rec["repo"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(pinned_wt.join("src/v.txt")).unwrap(), "v1\n");
+    f.status("exited", "COMPLETED");
+    f.call(&["clean", pinned_id], 0);
+
+    // Launch failure cleans up the staged worktree so zero worktrees leak.
+    f.script("codex-implementer", "launch_classic", "echo 'launch boom' >&2; exit 1");
+    let failed = f.dispatch("codex", &["--worktree"], 1);
+    let failed_id = failed["data"]["run_id"].as_str().unwrap();
+    let failed_rec = f.record(failed_id);
+    assert_eq!(failed_rec["launch"]["state"], "failed");
+    assert_eq!(failed_rec["worktree_managed"], false);
+    assert!(!f.state.join("worktrees").join(failed_id).exists());
+    let wt_list = f.git(&["worktree", "list", "--porcelain"]);
+    assert_eq!(wt_list.lines().filter(|l| l.starts_with("worktree ")).count(), 1, "{wt_list}");
+
+    // --worktree cannot be combined with --accept-with.
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let rej = f.dispatch(
+        "codex",
+        &["--worktree", "--request-id", "k1", "--expected-head", &head, "--accept-with", "/bin/true"],
+        2,
+    );
+    assert_eq!(rej["data"]["message"], "--worktree cannot be combined with --accept-with");
+}
+
+#[test]
+fn dispatch_worktree_launch_failure_preserves_worktree_managed_when_remove_fails() {
+    let f = Fixture::new();
+    // Lock the newly created worktree inside launch_classic so `git worktree remove --force` fails.
+    f.script(
+        "codex-implementer",
+        "launch_classic",
+        &format!("git -C '{}' worktree lock \"$1\"\necho 'launch boom' >&2\nexit 1", f.repo.display()),
+    );
+    let failed = f.dispatch("codex", &["--worktree"], 1);
+    let failed_id = failed["data"]["run_id"].as_str().unwrap();
+    let failed_rec = f.record(failed_id);
+    let wt_path = PathBuf::from(failed_rec["repo"].as_str().unwrap());
+
+    assert_eq!(failed_rec["launch"]["state"], "failed");
+    assert!(wt_path.is_dir(), "locked worktree should still exist on disk");
+    assert_eq!(
+        failed_rec["worktree_managed"], true,
+        "worktree_managed must stay true when immediate cleanup fails so herder clean can retry"
+    );
+
+    // Once unlocked, `herder clean` can remove the leaked worktree and flip worktree_managed to false.
+    f.git(&["worktree", "unlock", wt_path.to_str().unwrap()]);
+    let cleaned = f.call(&["clean", failed_id], 0);
+    assert_eq!(cleaned["data"]["run"]["worktree_managed"], false, "{cleaned}");
+    assert!(!wt_path.exists(), "worktree {} still exists after clean", wt_path.display());
 }

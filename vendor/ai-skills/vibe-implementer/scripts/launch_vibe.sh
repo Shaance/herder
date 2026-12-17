@@ -31,10 +31,50 @@ mkdir -p "$RUN_DIR"
 cp "$BRIEF" "$RUN_DIR/brief.md"
 printf 'vibe-headless-auto\n' >"$RUN_DIR/execution-mode"
 
-# No --trust: repository config and hooks retain the existing trust behavior.
+# Keep headless worker journals out of ~/.vibe/logs/session/ so they do not
+# clutter Vibe Desktop's sidebar, while preserving --resume via save_dir.
+if [[ -z "${VIBE_SESSION_LOGGING__SAVE_DIR:-}" ]]; then
+	case "${VIBE_SESSION_LOGGING__ENABLED:-}" in
+		0|false|FALSE|no|NO|off|OFF) ;;
+		*) export VIBE_SESSION_LOGGING__SAVE_DIR="${HERDER_STATE_DIR:-$HOME/.local/state/herder}/vibe-sessions" ;;
+	esac
+fi
+if [[ -n "${VIBE_SESSION_LOGGING__SAVE_DIR:-}" ]]; then
+	mkdir -p "$VIBE_SESSION_LOGGING__SAVE_DIR"
+	printf '%s\n' "$VIBE_SESSION_LOGGING__SAVE_DIR" >"$RUN_DIR/vibe-session-save-dir"
+fi
+
+# Prevent Python test/verify commands inside the worker from leaving untracked
+# __pycache__/*.pyc files that fail post-run Git scope verification.
+export PYTHONDONTWRITEBYTECODE=1
+
+# Record explicit --thinking override (if any) so status_vibe.sh never guesses,
+# and pass --trust for the explicit REPO unless the caller already passed it.
+REQUESTED_THINKING=
+TRUST_ARGS=(--trust)
+PREV_IS_THINKING=0
+for arg in "$@"; do
+	if (( PREV_IS_THINKING )); then
+		REQUESTED_THINKING=$arg
+		PREV_IS_THINKING=0
+		continue
+	fi
+	case "$arg" in
+		--) break ;;
+		--thinking) PREV_IS_THINKING=1 ;;
+		--thinking=*) REQUESTED_THINKING=${arg#--thinking=} ;;
+		--trust) TRUST_ARGS=() ;;
+	esac
+done
+if [[ -n "$REQUESTED_THINKING" ]]; then
+	printf '%s\n' "$REQUESTED_THINKING" >"$RUN_DIR/requested-thinking"
+fi
+
+# Pass --trust for this invocation only so headless workers load REPO's AGENTS.md
+# and project config instead of silently dropping them.
 # Keep the recorded pid across exec, outside the coordinator's process group.
 nohup perl -MPOSIX -e 'POSIX::setsid() >= 0 or die "setsid: $!"; exec @ARGV or die "exec: $!";' -- \
-	vibe --workdir "$REPO" --auto-approve \
+	vibe --workdir "$REPO" "${TRUST_ARGS[@]}" --auto-approve \
 	--output streaming --output-dir "$RUN_DIR/out" \
 	--prompt-file "$RUN_DIR/brief.md" "$@" \
 	</dev/null >"$RUN_DIR/events.jsonl" 2>"$RUN_DIR/stderr.log" &

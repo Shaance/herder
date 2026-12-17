@@ -20,6 +20,35 @@ case " $* " in
 *) set -- --sandbox workspace-write "$@" ;;
 esac
 
+# Non-interactive codex exec immediately rejects human approval prompts; default
+# to approval_policy="never" unless the caller explicitly configured approvals.
+HAS_APPROVAL_POLICY=0
+PREV_IS_CONFIG=0
+for arg in "$@"; do
+	if (( PREV_IS_CONFIG )); then
+		PREV_IS_CONFIG=0
+		[[ "${arg//[[:space:]]/}" == approval_policy=* ]] && HAS_APPROVAL_POLICY=1
+		continue
+	fi
+	case "$arg" in
+		--) break ;;
+		-c|--config) PREV_IS_CONFIG=1 ;;
+		-c*)
+			val=${arg#-c}
+			val=${val#=}
+			[[ "${val//[[:space:]]/}" == approval_policy=* ]] && HAS_APPROVAL_POLICY=1
+			;;
+		--config=*)
+			val=${arg#--config=}
+			[[ "${val//[[:space:]]/}" == approval_policy=* ]] && HAS_APPROVAL_POLICY=1
+			;;
+		--dangerously-bypass-approvals-and-sandbox|--yolo|--approve-for-me|--full-auto) HAS_APPROVAL_POLICY=1 ;;
+	esac
+done
+if (( ! HAS_APPROVAL_POLICY )); then
+	set -- -c 'approval_policy="never"' "$@"
+fi
+
 [[ -d "$REPO" ]] || { echo "error: repo '$REPO' is not a directory" >&2; exit 1; }
 [[ -s "$BRIEF" ]] || { echo "error: brief '$BRIEF' is missing or empty" >&2; exit 1; }
 command -v jq >/dev/null || { echo "error: jq is required" >&2; exit 1; }
@@ -27,6 +56,10 @@ command -v jq >/dev/null || { echo "error: jq is required" >&2; exit 1; }
 mkdir -p "$RUN_DIR"
 cp "$BRIEF" "$RUN_DIR/brief.md"
 printf 'classic\n' >"$RUN_DIR/execution-mode"
+
+# Prevent Python test/verify commands inside the worker from leaving untracked
+# __pycache__/*.pyc files that fail post-run Git scope verification.
+export PYTHONDONTWRITEBYTECODE=1
 
 # Keep the recorded pid across exec, outside the coordinator's process group.
 nohup perl -MPOSIX -e 'POSIX::setsid() >= 0 or die "setsid: $!"; exec @ARGV or die "exec: $!";' -- \

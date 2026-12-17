@@ -170,7 +170,7 @@ fn lock_attempt(
 ) -> Result<(LockedRun, crate::domain::Run)> {
     let id = store.observation_id(run, true)?;
     let in_scope = |run: &crate::domain::Run| {
-        run.repo == repo
+        run.matches_repo(repo)
             && run
                 .goal
                 .as_deref()
