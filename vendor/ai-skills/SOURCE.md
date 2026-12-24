@@ -27,6 +27,13 @@ For `work show`, a `HERDER_SKILLS_DIR` override must opt in by including a
 regular `.herder-passive-status-v1` marker and honoring passive status for
 each provided adapter. Without the marker, Herder uses its bundled adapters.
 
+Herder-local fix: `launch_vibe.sh` and `resume_vibe.sh` expand the optional
+`TRUST_ARGS` array as `${TRUST_ARGS[@]+"${TRUST_ARGS[@]}"}` instead of
+`"${TRUST_ARGS[@]}"`. macOS ships bash 3.2, where `set -u` aborts on an empty
+array expansion; the guarded form expands to nothing when the caller passed
+`--trust` (leaving the array empty) and to the quoted elements otherwise.
+Preserve this guard when refreshing from upstream.
+
 To refresh, copy the scripts from their chosen ai-skills revisions into the mirrored
 directories, retain executable mode 0755, update the recorded revisions, and run the tests.
 These files are distributed under herder's MIT OR Apache-2.0 license.

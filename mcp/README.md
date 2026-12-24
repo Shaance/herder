@@ -1,6 +1,6 @@
 # Local Herder MCP companion
 
-`herder-mcp` lets a coding agent commission a read-only Codex review, inspect a goal, wait for the worker, and read its report over stdio. The operator can also enable implementation with an independent acceptance check. The host sets the checkout, Herder executable, model, and reasoning effort. Clients configured with the same checkout and Herder state directory can share run IDs.
+`herder-mcp` lets a coding agent commission read-only reviews, inspect a goal, wait for the worker, and read its report over stdio. The operator can also enable implementation with an independent acceptance check. The host sets the checkout roots, Herder executable, allowed executors, model policy, and reasoning effort. Clients configured with the same checkout and Herder state directory can share run IDs.
 
 ## Install
 
@@ -27,6 +27,8 @@ cargo install --locked --path mcp
 ## Register a checkout
 
 Run `git rev-parse --show-toplevel` in the checkout to review. Use that same absolute root as `--repo` in both clients. Set the absolute paths to both executables from `$(brew --prefix herder)/bin` for Homebrew, or Cargo's installation directory (usually `~/.cargo/bin`) for Cargo. Using one directory keeps an older CLI elsewhere on `PATH` from being selected.
+
+The v0.12 single-`--repo` registration still works. For multi-repo and multi-executor setups, pass repeatable `--allow-root <DIR>` instead (one of `--repo` or `--allow-root` is required); callers may then pass a per-call `repo` under those prefixes. `--executor <id>` sets the default executor (`codex`, `vibe`, `claude` or `agy`), and repeatable `--allow-executor <id>` lists the ones callers may select per call. `--model` sets the default model, repeatable `--allow-model <name-or-glob>` the permitted ones, and `--allow-any-model` permits any model on the allowed executors.
 
 Keep machine-specific configuration local. To ignore untracked copies of `/.codex/config.toml` and `/.mcp.json`, add those paths to the file shown by `git rev-parse --git-path info/exclude` in the checkout.
 
@@ -91,12 +93,11 @@ If either reported path differs, set `--repo` to the intended Git root in the cl
 
 ## Review and recovery
 
-Use the [Herder CLI for Antigravity (`agy`)](../docs/reference.md#executor-agy).
-MCP `delegate` launches Codex reviews only.
+`delegate` launches one read-only review on any executor the server allows (Codex by default); use the [Herder CLI for Antigravity (`agy`)](../docs/reference.md#executor-agy) when that executor is not allowed. Only Codex reviews run in a read-only sandbox; Vibe, Claude and Antigravity reviews rely on the brief's read-only instruction (Antigravity uses plan mode), not a read-only sandbox.
 
 Call `checkout` when starting in a new worktree. Compare its `repo` with the result of `git rev-parse --show-toplevel` in the directory where you intend the worker to run. Two linked worktrees can have the same HEAD. Supplying the intended root as `expected_checkout.repo` on `delegate` catches a registration that points to the other one. Optionally include `branch` or the full `head` commit to pin the review more precisely.
 
-- `delegate` takes a coordination goal, fresh run name, task, acceptance criteria, and optional constraints. It launches one sandboxed Codex review and uses Codex quota. The coordinator needs permission to spend quota for the goal. Save the run ID even if the launch reports an error.
+- `delegate` takes a coordination goal, fresh run name, task, acceptance criteria, and optional constraints, plus optional `repo`, `executor`, `model` and `effort` within the server's policy. It launches one read-only review and uses the selected executor's quota. The coordinator needs permission to spend quota for the goal. Save the run ID even if the launch reports an error.
 - `status` takes a run ID, or the original goal and name together after a lost reply. It returns the observed attempt, worker state, and evidence. An ambiguous or incomplete lookup lists known candidate IDs for inspection.
 - `work_status` takes the exact `goal` and returns the next action, assignment, linked attempt, worker states, and last observed progress in the configured checkout. A declared blocker can say who or what is needed. `previous_step` describes historical work. The response includes up to 12 detailed runs, and `history` counts omitted terminal and uninspected runs. The assignment is null before the first assignment and after a clear. `incomplete` means some records could not be read. Use `report` for report text and the Herder CLI's `work` commands to make updates.
 - `wait` takes a run ID and an optional `timeout_seconds` from 1 to 30 (default 15). It returns the attempt and worker state. On `timed_out`, you can call it again with the same run ID. On `settled`, inspect the state and read any available report, including when the worker failed. If the configured Herder executable stalls, the companion allows two additional seconds for its response before returning `herder_unavailable`.
@@ -112,7 +113,7 @@ Start with a clean Git worktree dedicated to one work order at a time. Give para
 ["--write-path", "src", "--write-check", "/absolute/path/to/check-result"]
 ```
 
-Repeat `--write-path` to allow additional prefixes in the Git change audit. Codex has workspace write access during the run. Herder audits Git-visible changes after the run finishes, and edits stay in the worktree if verification fails. The check must be an executable file. Herder runs it in the worktree with no arguments. Exit zero means the result meets your check. A check that runs worker-edited project code should provide its own isolation because it inherits the coordinator's permissions.
+Repeat `--write-path` to allow additional prefixes in the Git change audit. Guarded implementation stays Codex-only: `--write-check` and `--write-path` require the single `--repo` registration, and the `implement` tool's executor must be `codex`. Codex has workspace write access during the run. Herder audits Git-visible changes after the run finishes, and edits stay in the worktree if verification fails. The check must be an executable file. Herder runs it in the worktree with no arguments. Exit zero means the result meets your check. A check that runs worker-edited project code should provide its own isolation because it inherits the coordinator's permissions.
 
 1. Call `checkout` and compare its root and full HEAD with the worktree you intend to use.
 2. Call `implement` with a fresh `request_id`, goal, name, task, acceptance criteria, relative `paths` within the approved prefixes, and `expected_checkout` containing `repo` and `head`. Keep the same key and work order if the connection drops.

@@ -41,11 +41,12 @@ Use the checkout-bound `work_status` MCP tool or `herder work show GOAL --repo P
    Status, report, stop, resume, verify and wait also accept a unique dispatch
    `--name`; existing IDs take precedence; ambiguous or unknown names list matches or similar names.
    Dispatch defaults to `--mode direct`; use `--mode review` for read-only briefs.
-   Dispatch and handoff accept `--effort <LEVEL>` for Codex and Claude. Use `low`, `medium`, `high`,
-   `xhigh`, `max` or `ultra`, subject to executor and model support. The executor's configured
+   Dispatch and handoff accept `--effort <LEVEL>`. Codex and Claude use `low`, `medium`, `high`,
+   `xhigh`, `max` or `ultra`; Vibe uses `off` through `max`, mapped to `--thinking` at launch
+   (new sessions only), subject to executor and model support. The executor's configured
    default applies when both herder's `--effort` and native effort arguments are omitted. With
    the herder flag omitted, native effort arguments after `--` are forwarded and `requested_effort`
-   remains empty. Vibe takes effort from the selected model alias's `thinking` setting.
+   remains empty; Vibe then uses the model alias's `thinking` setting.
    Use medium effort for bounded direct-mode Codex work orders.
 
    ```sh
@@ -53,7 +54,7 @@ Use the checkout-bound `work_status` MCP tool or `herder work show GOAL --repo P
    ```
 
    When you know how to verify the outcome, use checked dispatch for a single worker.
-   Confirm that `herder dispatch --help` lists `--check`. Pass the scope with
+   Pass the scope with
    `--path`, repeat `--check '<command>'` for coordinator-owned commands, and
    choose a post-launch budget with `--check-timeout <secs>`. Omit `--path` when
    the worker is expected to leave the checkout untouched. Keep checks read-only
@@ -73,18 +74,18 @@ Use the checkout-bound `work_status` MCP tool or `herder work show GOAL --repo P
    dispatch. For a read-only review, use `--mode review` without `--path`.
    If `herder status <run> --json` shows `data.run.mode` as `review` and no
    authorized paths, `herder verify <run>` checks for edits. It can reuse saved
-   commands from this run or another run in the same checkout and goal.
+   commands from the same checkout and goal.
    Pass required tests explicitly. Avoid `--check true` in a shared goal
-   because later tasks can inherit `true`. On older installs use checked
-   dispatch without paths for reviews.
+   because later tasks can inherit `true`.
 
-   Vibe/Codex resume replays the recorded model and extra arguments after `--`.
-   Codex also replays the requested effort.
+   Vibe/Codex resume replays the recorded model and extra arguments after `--`;
+   Codex also replays the requested effort. `herder resume` also accepts per-attempt
+   `--time-limit`, `--effort` (Codex) and `--override-extra`.
    For Claude runs, trust the repository and put the report in the worker's last reply. Herder saves it and releases the worker once Claude confirms the session is finished and idle, even without a waiter. `status`, `report`, `wait` and `verify` still work after release.
    Use `herder resume` to wake the same Claude session with its saved options and profile. Herder releases any settled process still resident before waking it, and stops and rejects unexpected copies.
-   On macOS, operators can install the optional [pressure sweep](../docs/reference.md#macos-memory-pressure-sweep). It checks every five minutes and releases only eligible Herder-owned workers idle for more than an hour during system memory pressure.
+   On macOS, operators can install the optional [pressure sweep](../docs/reference.md#macos-memory-pressure-sweep) for idle Claude workers.
 4. Follow progress with `herder ls` and `herder status`. Check the verdict for the displayed attempt separately from worker state. Wait for a pending resume to resolve before verifying.
-   Use `herder status <run> --tail <N>` (1–1000) for the current launch attempt's last N stream lines capped at 500 characters each (`data.tail` in JSON), with a message for missing streams or Claude runs.
+   Use `herder status <run> --tail <N>` (1–1000) for the current launch attempt's last N stream lines capped at 500 characters each (`data.tail` in JSON).
    Vibe/Codex status evidence carries `stream_age_s` (seconds since the stream last
    changed) and, for a live Codex run, `running_command:`.
    Use `herder wait <run>...` for any settled run, or `--all` for all runs;
@@ -92,12 +93,16 @@ Use the checkout-bound `work_status` MCP tool or `herder work show GOAL --repo P
    condition is met, it exits 0 if every settled run is finished, or 1 if any
    failed, stopped or blocked. A timeout also exits 1. Unknown observations can
    clear during polling. Without `--all`, another settled run can satisfy the wait. Final output
-   lists every run and report path. Current versions add safe last-evidence
-   diagnostics at timeout. Example: `herder wait run-id --timeout 60`.
+   lists every run and report path, with last-evidence diagnostics at timeout.
+   Example: `herder wait run-id --timeout 60`. For wall-clock budgets, dispatch
+   `--time-limit <secs>` (native on Vibe) with `wait --soft-deadline <secs>` and optional
+   `--wrap-up` to stop timed-out workers and harvest partial findings.
    When Rex is available, `--pane` opens a pane. A Claude pane can lose its live worker when Herder releases it. Run `claude attach <native-id>` again to reopen that session, or use `herder resume` to send the next work order. Vibe/Codex panes use `herder wait` and close on exit. Read `herder report`.
 5. Inspect the actual changes and the attempt's recorded verdict. For implementation,
    if checked dispatch was unavailable or the run resumed, run `herder verify` with
-   scope paths and coordinator-chosen checks for the current attempt.
+   scope paths and coordinator-chosen checks for the current attempt. Untracked
+   `__pycache__`/`.pytest_cache`/`.DS_Store` are ignored by default; tune with
+   `--ignore-glob`/`--no-default-ignores`.
    After rebasing, use `herder verify <run> --baseline <new-upstream-rev>` to replace
    the recorded scope baseline. Invalid commit revisions leave the run unchanged.
    A protected `--accept-with` run keeps its original baseline.
@@ -118,8 +123,11 @@ herder wait <id1> <id2> <id3> --all
 A repeated `--model` launches one recorded run per model, named `<name>-<model>`, and
 prints every run ID. It is refused outside `--mode review` and for handoffs, because
 one worktree has one writer, and when a model repeats, because both runs would share
-one name. If a later launch fails, the runs already started stay listed beside the
-error. Wait on all printed run IDs, then read every report.
+one name. For cross-executor matrices or isolated direct writers, repeat
+`--arm <executor>:<model>[@<effort>]` with `--worktree [from-head]` (fresh managed
+worktree per worker, removed with `herder clean <run>`). If a later launch fails, the
+runs already started stay listed beside the error. Wait on all printed run IDs, then
+read every report.
 Herder launches Codex review runs read-only and replays the saved sandbox flag when
 resuming reviews recorded by this version. Older review records without a saved sandbox
 flag resume with the launcher's default. Start a fresh review when you need read-only
@@ -128,7 +136,9 @@ instruction alone. Vibe runs with `--auto-approve`.
 
 ## Antigravity CLI (`agy`)
 
-Use the Herder CLI for Antigravity. MCP `delegate` launches Codex reviews only.
+Use the Herder CLI for Antigravity. MCP `delegate` launches read-only reviews on any
+allowed executor (Codex by default); guarded `--write-path`/`--write-check`
+implementation stays Codex-only.
 [Antigravity setup and flags](../docs/reference.md#executor-agy) cover
 sign-in and the first review. `herder doctor --executor agy` checks the tools;
 it does not check credentials. Pass the model slug in `--model`.
@@ -143,8 +153,7 @@ without `--path` audits Git-visible changes after the worker finishes. For a
 follow-up, start a fresh dispatch with the context from the previous run.
 
 For Vibe, Codex, and Agy, `herder stop` sends TERM to the worker and its visible
-descendants. It sends KILL to surviving recorded descendants after a short grace
-period. The run stays running until the worker and its recorded descendants exit.
+descendants, then KILL to surviving recorded descendants after a short grace period.
 Repeat `herder stop` to signal survivors again. A process that detached at spawn and
 was already reparented to PID 1 before the snapshot can survive.
 
@@ -154,13 +163,12 @@ When the coordinating conversation moves to another agent, write the continuatio
 context (decisions, constraints, remaining work, explicit authorizations) into a
 plain UTF-8 file, stop editing the task and repository, then run
 `herder handoff --executor claude --brief /tmp/HANDOFF.md --repo . [dispatch options]`.
-Handoff reuses dispatch's launch, store and optional `--pane` (Claude attach in Rex), but
-accepts a plain continuation document: its full bytes are snapshotted into the
-run's `input.md` behind the standard continuation contract and linted like any
-brief, so later edits to the file cannot change what the worker receives. It
-launches a continuation only: it does not transfer hidden conversation, stop
-another writer, or prove the context was understood, and
-the launch result is launch evidence only. Invalid documents fail before launch
+Handoff reuses dispatch's launch, store and optional `--pane`, but accepts a plain
+continuation document: its full bytes are snapshotted into `input.md` behind the
+standard continuation contract and linted like any brief, so later edits cannot
+change what the worker receives. It launches a continuation only: it does not
+transfer hidden conversation, stop another writer, or prove the context was
+understood; the launch result is launch evidence only. Invalid documents fail before launch
 with no run record. `--mode review` instructs the receiver to stay read-only and
 applies the same Codex sandbox as review dispatch. Delegate or publish only when
 the document or the user expressly authorizes it.
@@ -168,6 +176,7 @@ the document or the user expressly authorizes it.
 ## Rules
 
 - Choosing the executor and model is the coordinator's job; herder never selects one. Vibe runs are auto-approve only.
+- Dispatch, handoff and resume refuse `agy` and non-gatewayed `claude` arms on agent-report isolation-config checkouts (`isolated_repo` outcome).
 - A worker report is never proof. Verify the actual output independently.
 - Publish only after approval; herder does not publish or grant approval.
 - Treat `unknown` as unresolved evidence, not completion or permission to retry.

@@ -69,7 +69,7 @@ done
 
 # Keep the recorded pid across exec, outside the coordinator's process group.
 nohup perl -MPOSIX -e 'POSIX::setsid() >= 0 or die "setsid: $!"; exec @ARGV or die "exec: $!";' -- \
-	vibe --workdir "$REPO" "${TRUST_ARGS[@]}" --resume "$SESSION_ID" \
+	vibe --workdir "$REPO" ${TRUST_ARGS[@]+"${TRUST_ARGS[@]}"} --resume "$SESSION_ID" \
 	"${approval[@]}" --output streaming --output-dir "$RUN_DIR/out${SUFFIX}" \
 	--prompt-file "$RUN_DIR/delta${SUFFIX}.md" "$@" \
 	</dev/null >"$RUN_DIR/events${SUFFIX}.jsonl" 2>"$RUN_DIR/stderr${SUFFIX}.log" &

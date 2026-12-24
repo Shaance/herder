@@ -163,7 +163,7 @@ pub(crate) enum Action {
         /// Optional request identity making replays with identical brief bytes return the recorded run
         #[arg(long)]
         request_id: Option<String>,
-        /// Override per-attempt wall-clock limit in seconds (Vibe passes --time-limit; Wait enforces soft deadline)
+        /// Override per-attempt wall-clock limit in seconds (passed as native --time-limit on Vibe; pass --soft-deadline to `herder wait` to enforce wall-clock deadlines on all executors, coordinating Vibe's native grace buffer)
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         time_limit: Option<u64>,
         /// Override reasoning effort for this resumed attempt (Codex only; Claude forks on resume flags; Vibe thinking is new-sessions-only)
@@ -274,7 +274,7 @@ pub(crate) struct DispatchArgs {
     /// Defaults to `from-head` (pins current HEAD of --repo); optionally pass a commit or branch ref.
     #[arg(long, num_args = 0..=1, default_missing_value = "from-head", value_name = "REF")]
     pub worktree: Option<String>,
-    /// Per-attempt soft wall-clock limit in seconds (native --time-limit on Vibe; enforced by `herder wait` for all executors)
+    /// Per-attempt wall-clock limit in seconds (passed as native --time-limit on Vibe; pass --soft-deadline to `herder wait` to enforce wall-clock deadlines on all executors, coordinating Vibe's native grace buffer)
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub time_limit: Option<u64>,
     /// Arguments passed to the executor after -- (repeatable)

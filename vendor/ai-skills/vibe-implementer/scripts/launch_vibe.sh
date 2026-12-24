@@ -74,7 +74,7 @@ fi
 # and project config instead of silently dropping them.
 # Keep the recorded pid across exec, outside the coordinator's process group.
 nohup perl -MPOSIX -e 'POSIX::setsid() >= 0 or die "setsid: $!"; exec @ARGV or die "exec: $!";' -- \
-	vibe --workdir "$REPO" "${TRUST_ARGS[@]}" --auto-approve \
+	vibe --workdir "$REPO" ${TRUST_ARGS[@]+"${TRUST_ARGS[@]}"} --auto-approve \
 	--output streaming --output-dir "$RUN_DIR/out" \
 	--prompt-file "$RUN_DIR/brief.md" "$@" \
 	</dev/null >"$RUN_DIR/events.jsonl" 2>"$RUN_DIR/stderr.log" &

@@ -114,6 +114,26 @@ numbered `events<N>.jsonl` stream used to confirm the thread. `herder doctor`
 checks the required files and tools. In a Rex session, `--pane` adds a Claude
 attach pane or a wait pane for Vibe, Codex, or Antigravity. Rex is optional.
 
+## Managed worktrees and checkout isolation
+
+`dispatch --worktree [REF]` resolves the spec (`from-head` or a Git revision) to one
+commit SHA and creates a detached worktree per run at
+`<state_dir>/worktrees/<id>` via `git worktree add --detach`, so matrix arms share one
+pinned commit without touching the coordinator's checkout
+([`src/worktree.rs`](../src/worktree.rs)). A drop guard removes the worktree if staging
+or launch fails before it is defused. `herder clean <run>` removes a settled run's
+managed worktree with `git worktree remove --force`, refusing active or unconfirmed
+runs and preserving `run.json`, events and `final*.md` reports.
+
+Before staging anything, dispatch, handoff and resume run the local-repo isolation
+guard ([`src/isolation.rs`](../src/isolation.rs)). When the agent-report config
+(`REPORT_CONFIG`, `$XDG_CONFIG_HOME/agent-report/config.json` or
+`~/.config/agent-report/config.json`) lists the checkout under `localPaths` or one of
+its normalized Git remotes matches a `localRemotes` fragment, `agy` arms and `claude`
+arms without an `ANTHROPIC_BASE_URL` gateway are denied with the `isolated_repo`
+outcome before anything is staged or launched. `vibe`, `codex` and gatewayed `claude`
+arms never read the config on their own, and without a config the guard is inert.
+
 ## Verification
 
 [`src/verify.rs`](../src/verify.rs) checks the Git baseline recorded at

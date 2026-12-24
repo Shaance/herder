@@ -6,6 +6,8 @@ Herder is a local Rust CLI that lets you or your coding agent delegate work to C
 
 Set up the local Herder MCP server in Claude Code and confirm which worktree it sees before launching a worker. [MCP setup guide](mcp/README.md) · [First-use checkout prompt](mcp/README.md#check-your-registration)
 
+Besides Codex, the server can delegate read-only reviews to Vibe, Claude and Antigravity within the operator's allowed executors, models and checkout roots.
+
 You can also add the Herder skill to teach your agent when to use the registered tools or the CLI. [Skill setup](#add-the-herder-skill)
 
 Once the checkout matches and you have approved Codex quota for this goal, try this prompt.
@@ -218,8 +220,9 @@ The view puts declarations beside executor observations. A worker can be running
 | `stop` | Stop the recorded worker and the visible descendants of Vibe, Codex, and Agy workers. |
 | `resume` | Resume a recorded session with a delta brief. |
 | `verify` | Record scope and command verification. |
+| `clean` | Remove a managed worktree created by `dispatch --worktree`, keeping the run record and reports. |
 
-Use `--effort <LEVEL>` on `dispatch` or `handoff` to request reasoning effort for Codex or Claude. Use `herder <command> --help` for flags and examples. All commands accept `--json` with an `{ok, data, error}` envelope. Exit codes are 0 for success, 1 for operational failure and 2 for usage error. See [JSON and exit codes](https://github.com/Shaance/herder/blob/master/docs/reference.md#json-output-and-exit-codes) for details.
+Use `--effort <LEVEL>` on `dispatch` or `handoff` to request reasoning effort for Codex or Claude, or `off` through `max` for Vibe (mapped to its `--thinking` flag). Use `herder <command> --help` for flags and examples. All commands accept `--json` with an `{ok, data, error}` envelope. Exit codes are 0 for success, 1 for operational failure and 2 for usage error. See [JSON and exit codes](https://github.com/Shaance/herder/blob/master/docs/reference.md#json-output-and-exit-codes) for details.
 
 `herder stop` sends TERM to Vibe, Codex, and Agy workers and their visible
 descendants, then sends KILL to surviving recorded descendants after a short
