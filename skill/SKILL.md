@@ -176,7 +176,7 @@ the document or the user expressly authorizes it.
 ## Rules
 
 - Choosing the executor and model is the coordinator's job; herder never selects one. Vibe runs are auto-approve only.
-- Dispatch, handoff and resume refuse `agy` and non-gatewayed `claude` arms on agent-report isolation-config checkouts (`isolated_repo` outcome).
+- Dispatch, handoff and resume refuse `agy` arms and `claude` arms whose designated gateway is not listed in the agent-report config's `claudeGateways` on isolation-config checkouts (`isolated_repo` outcome); an admitted `claude` arm is pinned to the listed gateway at launch. An isolated `claude` arm takes no native extra arguments after `--`, and resume there needs the run's saved pin still listed; see [dispatch and executor arguments](../docs/reference.md#dispatch-and-executor-arguments).
 - A worker report is never proof. Verify the actual output independently.
 - Publish only after approval; herder does not publish or grant approval.
 - Treat `unknown` as unresolved evidence, not completion or permission to retry.

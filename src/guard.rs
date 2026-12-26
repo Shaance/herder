@@ -40,7 +40,19 @@ pub enum DispatchDenied {
         matched: String,
         #[serde(skip_serializing)]
         config: PathBuf,
+        #[serde(skip_serializing)]
+        cause: IsolatedCause,
     },
+}
+
+/// Why an arm was refused on an isolated checkout; picks the remedy text and is
+/// never serialized, so the frozen `isolated_repo` JSON is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsolatedCause {
+    Agy,
+    Extras,
+    NoListedGateway,
+    ResumePin,
 }
 
 #[derive(Debug, Serialize)]
@@ -62,11 +74,25 @@ impl fmt::Display for DispatchDenied {
                     "the checkout HEAD differs from --expected-head; inspect it with herder context"
                 }
             }),
-            Self::IsolatedRepo { executor, matched, config } => write!(
-                f,
-                "executor {executor} is not allowed for this checkout: it matches {matched} in {}; use --executor vibe",
-                config.display()
-            ),
+            Self::IsolatedRepo { executor, matched, config, cause } => {
+                let remedy = match cause {
+                    IsolatedCause::Agy => "; use --executor vibe",
+                    IsolatedCause::Extras => {
+                        "; a claude arm on an isolated checkout takes no native extra arguments after `--`; start a fresh dispatch without them"
+                    }
+                    IsolatedCause::NoListedGateway => {
+                        "; list the designated gateway in the config's claudeGateways or use --executor vibe"
+                    }
+                    IsolatedCause::ResumePin => {
+                        "; start a fresh dispatch (a run launched before this release, or whose recorded pin is no longer listed, cannot be resumed)"
+                    }
+                };
+                write!(
+                    f,
+                    "executor {executor} is not allowed for this checkout: it matches {matched} in {}{remedy}",
+                    config.display()
+                )
+            }
         }
     }
 }

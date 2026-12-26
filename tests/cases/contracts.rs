@@ -2,6 +2,7 @@ use super::durability::wait_file;
 use super::*;
 use std::{
     collections::BTreeMap,
+    os::unix::ffi::OsStrExt,
     thread,
     time::{Duration, Instant},
 };
@@ -1377,6 +1378,61 @@ fn dispatch_with_config(f: &Fixture, cmd: &mut Command, extra: &[&str], expected
     Fixture::call_with(cmd, &args, expected)
 }
 
+/// Provider and transport switches a pinned launch neutralizes; kept independent of
+/// NEUTRALIZED_ENV in src/claude.rs and of the recording list in the claude stub.
+const NEUTRALIZED_ENV: &[&str] = &[
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "ANTHROPIC_UNIX_SOCKET",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+];
+
+/// An isolated checkout whose config lists `https://gateway.example.test`.
+fn isolated_claude_fixture() -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    f.git(&["remote", "add", "origin", "git@github.com:acme/x.git"]);
+    let config = isolation_config(
+        &f,
+        json!({"localRemotes": ["github.com/acme/"], "claudeGateways": ["https://gateway.example.test"]}),
+    );
+    (f, config)
+}
+
+/// The `--settings` JSON the claude stub validated and saved on its last `--bg`
+/// launch; the stub counts the options at real argument boundaries.
+fn claude_settings(f: &Fixture) -> Value {
+    serde_json::from_slice(&fs::read(f.state.join("claude-settings")).unwrap()).unwrap()
+}
+
+/// The claude stub's recorded environment on its last `--bg` launch: name to value,
+/// or None when the name was unset.
+fn claude_env(f: &Fixture) -> BTreeMap<String, Option<String>> {
+    fs::read_to_string(f.state.join("claude-env"))
+        .unwrap()
+        .lines()
+        .map(|line| match line.split_once('=') {
+            Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
+            None => (line.to_owned(), None),
+        })
+        .collect()
+}
+
+/// The frozen refusal a claude arm gets on an isolated checkout, with no side effects.
+fn assert_claude_isolated_refused(f: &Fixture, label: &str, refused: Value) {
+    assert_eq!(
+        refused["data"],
+        json!({"outcome": "isolated_repo", "executor": "claude", "matched": "github.com/acme"}),
+        "{label}: {refused}"
+    );
+    assert!(!f.state.join("runs").exists(), "{label}");
+    assert!(!f.state.join("claude-args").exists(), "{label}");
+}
+
 #[test]
 fn dispatch_refuses_agy_on_an_isolated_remote() {
     let f = Fixture::new();
@@ -1416,10 +1472,13 @@ fn dispatch_allows_vibe_and_unlisted_remotes_under_an_isolation_config() {
     let f = Fixture::new();
     f.git(&["remote", "add", "origin", "git@github.com:acme/x.git"]);
     let config = isolation_config(&f, json!({"localRemotes": ["github.com/acme/"] }));
-    let mut cmd = f.cmd();
-    cmd.env("REPORT_CONFIG", &config);
-    let launched = dispatch_with_config(&f, &mut cmd, &["--executor", "vibe"], 0);
-    assert!(launched["data"]["run_id"].as_str().is_some(), "{launched}");
+    // vibe and codex arms on an isolated checkout are never refused by this guard.
+    for executor in ["vibe", "codex"] {
+        let mut cmd = f.cmd();
+        cmd.env("REPORT_CONFIG", &config);
+        let launched = dispatch_with_config(&f, &mut cmd, &["--executor", executor], 0);
+        assert!(launched["data"]["run_id"].as_str().is_some(), "{executor}: {launched}");
+    }
 
     let g = Fixture::new();
     g.git(&["remote", "add", "origin", "git@github.com:octocat/herder.git"]);
@@ -1439,41 +1498,405 @@ fn dispatch_allows_vibe_and_unlisted_remotes_under_an_isolation_config() {
 }
 
 #[test]
-fn dispatch_gates_claude_on_an_isolated_repo_without_a_gateway() {
-    let f = Fixture::new();
-    f.git(&["remote", "add", "origin", "git@github.com:acme/x.git"]);
-    let config = isolation_config(&f, json!({"localRemotes": ["github.com/acme/"] }));
-
-    let mut cmd = f.cmd();
-    cmd.env("REPORT_CONFIG", &config);
-    let refused = dispatch_with_config(&f, &mut cmd, &["--executor", "claude"], 1);
-    assert_eq!(refused["data"]["outcome"], "isolated_repo");
-    assert_eq!(refused["data"]["executor"], "claude");
-    assert!(!f.state.join("runs").exists());
-
-    // A gateway in the profile's settings.json allows the dispatch.
+fn dispatch_refuses_claude_on_an_isolated_repo_without_a_listed_designated_gateway() {
+    // One fixture for the whole table: every row refuses before any side effect.
+    let (f, config) = isolated_claude_fixture();
     let profile = f.root.join("claude-profile");
-    fs::create_dir(&profile).unwrap();
+    for (label, env_url, settings) in [
+        ("unlisted env URL", Some("https://other.example.test"), None),
+        (
+            "unlisted env URL with a listed profile",
+            Some("https://other.example.test"),
+            Some(r#"{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example.test"}}"#),
+        ),
+        ("double trailing slash env URL", Some("https://gateway.example.test//"), None),
+        (
+            "empty env with listed settings",
+            Some(""),
+            Some(r#"{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example.test"}}"#),
+        ),
+        ("whitespace env URL", Some("   "), None),
+        ("no gateway at all", None, None),
+        ("unlisted settings URL", None, Some(r#"{"env":{"ANTHROPIC_BASE_URL":"https://other.example.test"}}"#)),
+        ("empty settings URL", None, Some(r#"{"env":{"ANTHROPIC_BASE_URL":""}}"#)),
+        ("non-string settings URL", None, Some(r#"{"env":{"ANTHROPIC_BASE_URL":true}}"#)),
+        ("unparseable settings", None, Some("not json")),
+    ] {
+        let mut cmd = f.cmd();
+        cmd.env("REPORT_CONFIG", &config);
+        if let Some(url) = env_url {
+            cmd.env("ANTHROPIC_BASE_URL", url);
+        }
+        let mut args = vec!["--executor", "claude"];
+        if let Some(body) = settings {
+            fs::create_dir_all(&profile).unwrap();
+            fs::write(profile.join("settings.json"), body).unwrap();
+            args.extend(["--profile", profile.to_str().unwrap()]);
+        }
+        let refused = dispatch_with_config(&f, &mut cmd, &args, 1);
+        assert_claude_isolated_refused(&f, label, refused);
+    }
+
+    // A non-UTF-8 env value is set, not unset: even with a profile settings.json
+    // listing the gateway it refuses, so a regression treating it as unset would
+    // fall back to the listed profile gateway, be admitted, and fail here.
+    fs::create_dir_all(&profile).unwrap();
     fs::write(profile.join("settings.json"), r#"{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example.test"}}"#)
         .unwrap();
     let mut cmd = f.cmd();
     cmd.env("REPORT_CONFIG", &config);
-    let launched =
-        dispatch_with_config(&f, &mut cmd, &["--executor", "claude", "--profile", profile.to_str().unwrap()], 0);
-    assert!(launched["data"]["run_id"].as_str().is_some(), "{launched}");
+    cmd.env("ANTHROPIC_BASE_URL", std::ffi::OsStr::from_bytes(b"https://gateway.example.test/\xff"));
+    let refused =
+        dispatch_with_config(&f, &mut cmd, &["--executor", "claude", "--profile", profile.to_str().unwrap()], 1);
+    assert_claude_isolated_refused(&f, "non-UTF-8 env URL", refused);
 
-    // A gateway in the environment allows dispatch, but resuming without the gateway is refused.
+    // A config without the claudeGateways key admits nothing, even with a set shell URL.
+    isolation_config(&f, json!({"localRemotes": ["github.com/acme/"] }));
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let refused = dispatch_with_config(&f, &mut cmd, &["--executor", "claude"], 1);
+    assert_claude_isolated_refused(&f, "no claudeGateways key", refused);
+}
+
+#[test]
+fn dispatch_pins_the_listed_gateway_into_a_mixed_matrix_launch() {
+    let f = Fixture::new();
+    f.git(&["remote", "add", "origin", "git@github.com:acme/x.git"]);
+    // The listed entry is padded with whitespace and a trailing slash, second in the
+    // list: admission must normalize the listed side, not just the designated value.
+    let config = isolation_config(
+        &f,
+        json!({"localRemotes": ["github.com/acme/"], "claudeGateways": ["https://other.example.test", " https://gateway.example.test/ "]}),
+    );
+    let mut cmd = f.cmd();
+    // A trailing slash normalizes away, and parent switches are neutralized at
+    // launch rather than refused at admission.
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test/");
+    for name in NEUTRALIZED_ENV {
+        cmd.env(name, "1");
+    }
+    let launched = dispatch_with_config(
+        &f,
+        &mut cmd,
+        &["--mode", "review", "--arm", "vibe:model-x", "--arm", "claude:model-y"],
+        0,
+    );
+    let runs = launched["data"]["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2, "{launched}");
+    let vibe_id = runs[0]["run_id"].as_str().unwrap();
+    let claude_id = runs[1]["run_id"].as_str().unwrap();
+    assert_eq!(f.record(vibe_id)["launch"]["native"]["executor"], json!("vibe"));
+    assert_eq!(f.record(claude_id)["launch"]["native"]["executor"], json!("claude"));
+
+    // The admission decision is recorded with the claude run only, normalized like
+    // the comparison; the vibe run carries no pin.
+    assert_eq!(f.record(claude_id)["claude_gateway"], json!("https://gateway.example.test"));
+    assert!(f.record(vibe_id).get("claude_gateway").is_none(), "{}", f.record(vibe_id));
+
+    // argv: herder's --settings gains the pinned env (the stub already enforces the
+    // worktree and hook keys, so only the env is asserted here).
+    let settings = claude_settings(&f);
+    assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], json!("https://gateway.example.test"));
+    for name in NEUTRALIZED_ENV {
+        assert_eq!(settings["env"][*name], json!(""), "{name}: {settings}");
+    }
+
+    // Child env: the nine names are dropped even though the parent set them.
+    let child = claude_env(&f);
+    for name in NEUTRALIZED_ENV {
+        assert_eq!(child.get(*name), Some(&None), "{name}: {child:?}");
+    }
+    assert_eq!(child.get("ANTHROPIC_BASE_URL"), Some(&Some("https://gateway.example.test".to_owned())), "{child:?}");
+}
+
+#[test]
+fn dispatch_designates_the_gateway_from_the_env_then_the_profile_settings() {
+    // One fixture for every designation source; each row rewrites the profile.
+    let (f, config) = isolated_claude_fixture();
+    let profile = f.root.join("claude-profile");
+    fs::create_dir(&profile).unwrap();
+    let dispatch = |env_url: Option<&str>, body: &str, via_env: bool| -> String {
+        fs::write(profile.join("settings.json"), body).unwrap();
+        let mut cmd = f.cmd();
+        cmd.env("REPORT_CONFIG", &config);
+        if let Some(url) = env_url {
+            cmd.env("ANTHROPIC_BASE_URL", url);
+        }
+        let mut args = vec!["--executor", "claude"];
+        if via_env {
+            cmd.env("CLAUDE_CONFIG_DIR", &profile);
+        } else {
+            args.extend(["--profile", profile.to_str().unwrap()]);
+        }
+        let launched = dispatch_with_config(&f, &mut cmd, &args, 0);
+        launched["data"]["run_id"].as_str().unwrap().to_owned()
+    };
+
+    // Env unset: the profile settings' string is designated and pinned.
+    let run_id = dispatch(None, r#"{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example.test/"}}"#, false);
+    assert_eq!(f.record(&run_id)["claude_gateway"], json!("https://gateway.example.test"));
+    assert_eq!(claude_settings(&f)["env"]["ANTHROPIC_BASE_URL"], json!("https://gateway.example.test"));
+
+    // Env set: the profile settings are not consulted, even when they disagree.
+    let run_id = dispatch(
+        Some("https://gateway.example.test"),
+        r#"{"env":{"ANTHROPIC_BASE_URL":"https://other.example.test"}}"#,
+        false,
+    );
+    assert_eq!(f.record(&run_id)["claude_gateway"], json!("https://gateway.example.test"));
+
+    // Env set: an unparseable profile settings.json still yields the env designation.
+    let run_id = dispatch(Some("https://gateway.example.test"), "not json", false);
+    assert_eq!(f.record(&run_id)["claude_gateway"], json!("https://gateway.example.test"));
+
+    // CLAUDE_CONFIG_DIR designates that profile's settings when --profile is absent.
+    let run_id = dispatch(None, r#"{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example.test"}}"#, true);
+    assert_eq!(f.record(&run_id)["claude_gateway"], json!("https://gateway.example.test"));
+    assert_eq!(fs::read_to_string(f.state.join("profile")).unwrap(), format!("{}\n", profile.display()));
+}
+
+#[test]
+fn isolated_claude_arms_refuse_native_extra_arguments() {
+    // Dispatch with native extras is refused before anything is staged.
+    let (f, config) = isolated_claude_fixture();
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let refused = dispatch_with_config(
+        &f,
+        &mut cmd,
+        &["--executor", "claude", "--", "--settings", r#"{"env":{"ANTHROPIC_BASE_URL":"https://other.example.test"}}"#],
+        1,
+    );
+    assert_claude_isolated_refused(&f, "dispatch extras", refused);
+
+    // Handoff with native extras is refused the same way.
+    let (g, config) = isolated_claude_fixture();
+    let mut cmd = g.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let brief = g.root.join("brief.md");
+    let refused = Fixture::call_with(
+        &mut cmd,
+        &["handoff", "--executor", "claude", "--brief", brief.to_str().unwrap(), "--repo", ".", "--", "--verbose"],
+        1,
+    );
+    assert_claude_isolated_refused(&g, "handoff extras", refused);
+
+    // A matrix carrying a claude arm with extras launches no arm.
+    let (m, config) = isolated_claude_fixture();
+    let mut cmd = m.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let refused = dispatch_with_config(
+        &m,
+        &mut cmd,
+        &["--mode", "review", "--arm", "vibe:model-x", "--arm", "claude:model-y", "--", "--verbose"],
+        1,
+    );
+    assert_claude_isolated_refused(&m, "matrix extras", refused);
+    assert!(!m.state.join("launch-args").exists());
+
+    // Resume refuses a run whose recorded extra is non-empty, even with a listed pin.
+    let (r, config) = isolated_claude_fixture();
+    let mut cmd = r.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let launched = dispatch_with_config(&r, &mut cmd, &["--executor", "claude"], 0);
+    let run_id = launched["data"]["run_id"].as_str().unwrap();
+    let run_json = r.dir(run_id).join("run.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&run_json).unwrap()).unwrap();
+    record["extra"] = json!(["--verbose"]);
+    fs::write(&run_json, record.to_string()).unwrap();
+    let before = r.record(run_id);
+    let delta = r.root.join("delta.md");
+    fs::write(&delta, "follow up\n").unwrap();
+    let mut cmd = r.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let refused = Fixture::call_with(&mut cmd, &["resume", run_id, "--brief", delta.to_str().unwrap()], 1);
+    assert_eq!(refused["data"]["outcome"], json!("isolated_repo"), "{refused}");
+    assert_eq!(r.record(run_id), before);
+    assert!(!r.dir(run_id).join("input2.md").exists());
+
+    // The same extras on a checkout the config does not isolate launch unchanged:
+    // master's argv (no env in --settings) and an inherited environment.
+    let n = Fixture::new();
+    n.git(&["remote", "add", "origin", "git@github.com:octocat/herder.git"]);
+    let config = isolation_config(
+        &n,
+        json!({"localRemotes": ["github.com/acme/"], "claudeGateways": ["https://gateway.example.test"]}),
+    );
+    let mut cmd = n.cmd();
+    // Clear the nine recorded names so ambient values cannot leak into the recording.
+    for name in NEUTRALIZED_ENV {
+        cmd.env_remove(name);
+    }
+    cmd.env("REPORT_CONFIG", &config)
+        .env("ANTHROPIC_BASE_URL", "https://unlisted.example.test")
+        .env("CLAUDE_CODE_USE_BEDROCK", "1");
+    let launched = dispatch_with_config(&n, &mut cmd, &["--executor", "claude", "--", "--verbose"], 0);
+    assert!(launched["data"]["run_id"].as_str().is_some(), "{launched}");
+    let args = fs::read_to_string(n.state.join("claude-args")).unwrap();
+    assert!(args.contains("--verbose\n"), "{args}");
+    let settings = claude_settings(&n);
+    assert!(settings.get("env").is_none(), "{settings}");
+    let child = claude_env(&n);
+    assert_eq!(child.get("ANTHROPIC_BASE_URL"), Some(&Some("https://unlisted.example.test".to_owned())), "{child:?}");
+    assert_eq!(child.get("CLAUDE_CODE_USE_BEDROCK"), Some(&Some("1".to_owned())), "{child:?}");
+}
+
+#[test]
+fn isolated_claude_refusal_messages_name_the_cause() {
+    // Dispatch with native extras: the remedy is about extras, not gateways.
+    let (f, config) = isolated_claude_fixture();
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let out = cmd
+        .arg("dispatch")
+        .args([
+            "--executor",
+            "claude",
+            "--brief",
+            f.root.join("brief.md").to_str().unwrap(),
+            "--repo",
+            ".",
+            "--",
+            "--verbose",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("native extra arguments"), "{stderr}");
+    assert!(!stderr.contains("claudeGateways"), "{stderr}");
+}
+
+#[test]
+fn isolated_refusals_precede_any_claude_settings_read() {
+    // A FIFO at the default profile's settings.json blocks any reader forever, so a
+    // prompt refusal proves designation never opened the file.
+    let (f, config) = isolated_claude_fixture();
+    let settings = f.root.join("fixture-home/.claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    assert!(Command::new("mkfifo").arg(&settings).status().unwrap().success());
+    for (label, extra) in [
+        ("agy-only plan", &["--executor", "agy", "--model", AGY_MODEL][..]),
+        ("claude arm with extras", &["--executor", "claude", "--", "--verbose"][..]),
+    ] {
+        let mut cmd = f.cmd();
+        cmd.env("REPORT_CONFIG", &config);
+        let brief = f.root.join("brief.md");
+        let mut args = vec!["dispatch", "--brief", brief.to_str().unwrap(), "--repo", "."];
+        args.extend(extra);
+        let mut child = cmd
+            .arg("--json")
+            .args(&args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let finished = child.try_wait().unwrap().is_some();
+        if !finished {
+            let _ = child.kill();
+        }
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(finished, "{label}: dispatch blocked reading the profile settings; {stderr}");
+        assert_eq!(output.status.code(), Some(1), "{label}: {stderr}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["data"]["outcome"], json!("isolated_repo"), "{label}: {result}");
+        assert!(!f.state.join("runs").exists(), "{label}");
+    }
+}
+
+#[test]
+fn resume_requires_a_recorded_pin_that_is_still_listed() {
+    // A recorded pin that is still listed resumes with no launch flags and the
+    // scrubbed child env, even when the shell now points at an unlisted URL.
+    let (f, config) = isolated_claude_fixture();
     let mut cmd = f.cmd();
     cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
     let launched = dispatch_with_config(&f, &mut cmd, &["--executor", "claude"], 0);
     let run_id = launched["data"]["run_id"].as_str().unwrap();
+    f.agents("idle", "done", "native-session");
+    fs::write(f.state.join("resume-repo"), f.repo.to_str().unwrap()).unwrap();
+    fs::write(f.dir(run_id).join("final.md"), "earlier evidence").unwrap();
     let delta = f.root.join("delta.md");
     fs::write(&delta, "follow up\n").unwrap();
     let mut cmd = f.cmd();
-    cmd.env("REPORT_CONFIG", &config);
-    let resumed = Fixture::call_with(&mut cmd, &["resume", run_id, "--brief", delta.to_str().unwrap()], 1);
-    assert_eq!(resumed["data"]["outcome"], "isolated_repo", "{resumed}");
-    assert_eq!(resumed["data"]["executor"], "claude", "{resumed}");
+    cmd.env("REPORT_CONFIG", &config)
+        .env("ANTHROPIC_BASE_URL", "https://other.example.test")
+        .env("CLAUDE_CODE_USE_BEDROCK", "1");
+    Fixture::call_with(&mut cmd, &["resume", run_id, "--brief", delta.to_str().unwrap()], 0);
+    assert_eq!(f.record(run_id)["attempt"], json!(2));
+    // No launch flags on resume: exactly --bg --resume <session> <prompt>.
+    assert_eq!(
+        fs::read_to_string(f.state.join("resume-args")).unwrap(),
+        "--bg\n--resume\nnative-session\nfollow up\n\n\nYour last reply is your final report.\n\n"
+    );
+    // The child env carries the recorded pin, not the shell's current URL or switches.
+    let child = claude_env(&f);
+    assert_eq!(child.get("ANTHROPIC_BASE_URL"), Some(&Some("https://gateway.example.test".to_owned())), "{child:?}");
+    assert_eq!(child.get("CLAUDE_CODE_USE_BEDROCK"), Some(&None), "{child:?}");
+
+    // A recorded pin that is no longer listed is refused; attempt and inputs unchanged.
+    // The session is fully resumable, so only the pin check stands in the way.
+    let (g, config) = isolated_claude_fixture();
+    let mut cmd = g.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let launched = dispatch_with_config(&g, &mut cmd, &["--executor", "claude"], 0);
+    let run_id = launched["data"]["run_id"].as_str().unwrap();
+    let before = g.record(run_id);
+    g.agents("idle", "done", "native-session");
+    fs::write(g.state.join("resume-repo"), g.repo.to_str().unwrap()).unwrap();
+    fs::write(g.dir(run_id).join("final.md"), "earlier evidence").unwrap();
+    isolation_config(
+        &g,
+        json!({"localRemotes": ["github.com/acme/"], "claudeGateways": ["https://other.example.test"]}),
+    );
+    let delta = g.root.join("delta.md");
+    fs::write(&delta, "follow up\n").unwrap();
+    let mut cmd = g.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let refused = Fixture::call_with(&mut cmd, &["resume", run_id, "--brief", delta.to_str().unwrap()], 1);
+    assert_eq!(refused["data"]["outcome"], json!("isolated_repo"), "{refused}");
+    assert_eq!(g.record(run_id), before);
+    assert!(!g.dir(run_id).join("input2.md").exists());
+
+    // A run launched without a recorded pin is refused on an isolated checkout,
+    // even when the shell currently names a listed gateway. The session is fully
+    // resumable, so only the missing pin stands in the way.
+    let h = Fixture::new();
+    h.git(&["remote", "add", "origin", "git@github.com:acme/x.git"]);
+    let mut cmd = h.cmd();
+    cmd.env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let launched = dispatch_with_config(&h, &mut cmd, &["--executor", "claude"], 0);
+    let run_id = launched["data"]["run_id"].as_str().unwrap();
+    assert!(h.record(run_id).get("claude_gateway").is_none());
+    let before = h.record(run_id);
+    h.agents("idle", "done", "native-session");
+    fs::write(h.state.join("resume-repo"), h.repo.to_str().unwrap()).unwrap();
+    fs::write(h.dir(run_id).join("final.md"), "earlier evidence").unwrap();
+    let config = isolation_config(
+        &h,
+        json!({"localRemotes": ["github.com/acme/"], "claudeGateways": ["https://gateway.example.test"]}),
+    );
+    let delta = h.root.join("delta.md");
+    fs::write(&delta, "follow up\n").unwrap();
+    let mut cmd = h.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let refused = Fixture::call_with(&mut cmd, &["resume", run_id, "--brief", delta.to_str().unwrap()], 1);
+    assert_eq!(refused["data"]["outcome"], json!("isolated_repo"), "{refused}");
+    assert_eq!(h.record(run_id), before);
+    assert!(!h.dir(run_id).join("input2.md").exists());
+
+    // The human remedy for a missing pin is a fresh dispatch, not a listing change.
+    let mut cmd = h.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let out = cmd.arg("resume").args([run_id, "--brief", delta.to_str().unwrap()]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("start a fresh dispatch"), "{stderr}");
 }
 
 #[test]
@@ -1518,13 +1941,22 @@ fn malformed_agent_report_config_fails_closed_for_gated_executors_only() {
     f.git(&["remote", "add", "origin", "git@github.com:acme/x.git"]);
     let config = f.root.join("agent-report-config.json");
     for body in [
-        "not json",
-        r#"["array"]"#,
-        r#"{"localPaths": "nope"}"#,
-        r#"{"localRemotes": [""]}"#,
-        r#"{"localRemotes": ["https://"]}"#,
+        "not json".to_string(),
+        r#"[]"#.to_string(),
+        r#"{"localPaths": "nope"}"#.to_string(),
+        r#"{"localRemotes": [""]}"#.to_string(),
+        r#"{"localRemotes": ["https://"]}"#.to_string(),
+        r#"{"localRemotes": ["github.com/acme/"], "claudeGateways": [" "]}"#.to_string(),
+        r#"{"localRemotes": ["github.com/acme/"], "claudeGateways": ["/"]}"#.to_string(),
+        // Duplicate recognized keys must fail instead of silently collapsing.
+        r#"{"localPaths":[],"localPaths":[]}"#.to_string(),
+        r#"{"localRemotes":["github.com/acme/"],"claudeGateways":[],"claudeGateways":["https://gateway.example.test"]}"#
+            .to_string(),
+        // A positional JSON array would deserialize into the struct's fields; the config
+        // must be an object, so it fails naming the file instead of matching the checkout.
+        json!([[f.root], [], ["https://gateway.example.test"]]).to_string(),
     ] {
-        fs::write(&config, body).unwrap();
+        fs::write(&config, &body).unwrap();
         let mut cmd = f.cmd();
         cmd.env("REPORT_CONFIG", &config);
         let failed = dispatch_with_config(&f, &mut cmd, &["--executor", "agy", "--model", AGY_MODEL], 1);
@@ -1534,6 +1966,16 @@ fn malformed_agent_report_config_fails_closed_for_gated_executors_only() {
         assert!(!error.contains("isolated_repo"), "{body}: {error}");
         assert!(!f.state.join("runs").exists(), "{body}");
     }
+
+    // A claude arm reads the config whenever one exists, so a malformed config
+    // fails it even when a gateway is set.
+    fs::write(&config, "not json").unwrap();
+    let mut cmd = f.cmd();
+    cmd.env("REPORT_CONFIG", &config).env("ANTHROPIC_BASE_URL", "https://gateway.example.test");
+    let failed = dispatch_with_config(&f, &mut cmd, &["--executor", "claude"], 1);
+    assert!(failed["data"].is_null(), "{failed}");
+    assert!(failed["error"].as_str().unwrap().contains(config.to_str().unwrap()), "{failed}");
+    assert!(!f.state.join("runs").exists());
 
     // Vibe never reads the config, even when it is malformed.
     let mut cmd = f.cmd();

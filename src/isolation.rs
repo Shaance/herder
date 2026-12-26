@@ -1,4 +1,8 @@
-use crate::{domain::Executor, guard::DispatchDenied, process};
+use crate::{
+    domain::Executor,
+    guard::{DispatchDenied, IsolatedCause},
+    process,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::{
@@ -18,28 +22,72 @@ const GIT_ENV_OVERRIDES: &[&str] = &[
     "GIT_CONFIG_COUNT",
 ];
 
+/// One arm's admission inputs: its executor and native extra arguments.
+pub struct Arm<'a> {
+    pub executor: Executor,
+    pub extra: &'a [String],
+}
+
+/// How a `claude` arm's gateway is designated on an isolated checkout.
+pub enum Gateway<'a> {
+    /// Dispatch, handoff and matrix: the process env `ANTHROPIC_BASE_URL` when set,
+    /// otherwise the profile settings' `env.ANTHROPIC_BASE_URL` string. Carries the
+    /// resolved profile directory.
+    Designate(Option<&'a Path>),
+    /// Resume: the run's recorded pin, which must still be listed. `None` is a run
+    /// launched before pins existed, or on a checkout that was not isolated then.
+    Recorded(Option<&'a str>),
+}
+
 /// Refuse plans whose executors must not run on an isolated checkout.
 ///
 /// The isolation predicate comes from the agent-report config (`REPORT_CONFIG`,
 /// `$XDG_CONFIG_HOME/agent-report/config.json`, `~/.config/agent-report/config.json`).
-/// Without a config the guard is inert. `profile` is the resolved Claude profile
-/// directory; Claude counts as gated only without an `ANTHROPIC_BASE_URL` gateway.
-pub fn require_dispatch_allowed(repo: &Path, executors: &[Executor], profile: Option<&Path>) -> Result<()> {
-    let mut claude_allowed = None;
-    let Some(executor) = executors.iter().copied().find(|executor| match executor {
-        Executor::Agy => true,
-        Executor::Claude => !*claude_allowed.get_or_insert_with(|| claude_gateway(profile)),
-        Executor::Vibe | Executor::Codex => false,
-    }) else {
-        return Ok(());
-    };
-    let Some((config_path, config)) = read_isolation_config()? else {
-        return Ok(());
-    };
-    if let Some(matched) = isolation_match(repo, &config)? {
-        return Err(DispatchDenied::IsolatedRepo { executor: executor.as_str(), matched, config: config_path }.into());
+/// Without a config the guard is inert. A `claude` arm passes an isolated checkout
+/// only when it carries no native extra arguments and its designated gateway is
+/// listed in the config's `claudeGateways`. The admitted gateway is returned so the
+/// launch can pin it instead of re-deriving it. `vibe` and `codex` arms never read
+/// the config.
+pub fn require_dispatch_allowed(repo: &Path, arms: &[Arm<'_>], gateway: Gateway<'_>) -> Result<Option<String>> {
+    if !arms.iter().any(|arm| matches!(arm.executor, Executor::Agy | Executor::Claude)) {
+        return Ok(None);
     }
-    Ok(())
+    let Some((config_path, config)) = read_isolation_config()? else {
+        return Ok(None);
+    };
+    let Some(matched) = isolation_match(repo, &config)? else {
+        return Ok(None);
+    };
+    // Refuse agy and claude arms with native extras before any designation, so an
+    // agy-only plan never opens Claude's settings file.
+    if let Some((executor, cause)) = arms.iter().find_map(|arm| match arm.executor {
+        Executor::Agy => Some((arm.executor, IsolatedCause::Agy)),
+        Executor::Claude if !arm.extra.is_empty() => Some((arm.executor, IsolatedCause::Extras)),
+        _ => None,
+    }) {
+        return Err(
+            DispatchDenied::IsolatedRepo { executor: executor.as_str(), matched, config: config_path, cause }.into()
+        );
+    }
+    // A claude arm remains here: the check up front required an agy or claude arm
+    // and the scan above returned for every agy arm. Designate at most once.
+    let (designated, pin_cause) = match gateway {
+        Gateway::Designate(profile) => (designate(profile), IsolatedCause::NoListedGateway),
+        Gateway::Recorded(pin) => (pin.map(str::to_owned), IsolatedCause::ResumePin),
+    };
+    // The designated value is already normalized; normalize only the listed side.
+    let pin =
+        designated.filter(|url| config.claude_gateways.iter().any(|listed| normalize_gateway(listed) == url.as_str()));
+    if pin.is_none() {
+        return Err(DispatchDenied::IsolatedRepo {
+            executor: Executor::Claude.as_str(),
+            matched,
+            config: config_path,
+            cause: pin_cause,
+        }
+        .into());
+    }
+    Ok(pin)
 }
 
 #[derive(Deserialize)]
@@ -49,6 +97,8 @@ struct IsolationConfig {
     local_paths: Vec<String>,
     #[serde(default)]
     local_remotes: Vec<String>,
+    #[serde(default)]
+    claude_gateways: Vec<String>,
 }
 
 fn read_isolation_config() -> Result<Option<(PathBuf, IsolationConfig)>> {
@@ -80,6 +130,13 @@ fn read_isolation_config() -> Result<Option<(PathBuf, IsolationConfig)>> {
         };
         found
     };
+    // Check the object opener before the typed parse: serde rejects duplicate
+    // recognized fields, which a Value round trip would silently collapse.
+    ensure!(
+        bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{'),
+        "agent-report config {} must be a JSON object",
+        path.display()
+    );
     let config: IsolationConfig =
         serde_json::from_slice(&bytes).with_context(|| format!("parse agent-report config {}", path.display()))?;
     ensure!(
@@ -90,6 +147,11 @@ fn read_isolation_config() -> Result<Option<(PathBuf, IsolationConfig)>> {
     ensure!(
         config.local_remotes.iter().all(|entry| !normalize_url(entry).is_empty()),
         "agent-report config {} lists an empty localRemotes entry",
+        path.display()
+    );
+    ensure!(
+        config.claude_gateways.iter().all(|entry| !normalize_gateway(entry).is_empty()),
+        "agent-report config {} lists an empty claudeGateways entry",
         path.display()
     );
     Ok(Some((path, config)))
@@ -199,21 +261,35 @@ fn scp_like(text: &str) -> Option<String> {
     Some(format!("{host}/{}", rest[colon + 1..].trim_start_matches('/')))
 }
 
-fn claude_gateway(profile: Option<&Path>) -> bool {
-    if env::var("ANTHROPIC_BASE_URL").is_ok_and(|value| !value.trim().is_empty()) {
-        return true;
+/// The gateway a `claude` arm is designated on an isolated checkout: the process
+/// env `ANTHROPIC_BASE_URL` when set, otherwise the profile settings' `env.ANTHROPIC_BASE_URL`
+/// string. A set but empty, whitespace-only or non-UTF-8 value, a settings entry that
+/// is not a string, and an unreadable or unparseable settings.json designate nothing,
+/// and the arm is refused. The result is normalized like the listing comparison.
+/// Other settings sources are deliberately not read: the launch pins the designated
+/// gateway through Claude's CLI settings and child environment, which outrank them.
+fn designate(profile: Option<&Path>) -> Option<String> {
+    match env::var_os("ANTHROPIC_BASE_URL") {
+        Some(value) => value.into_string().ok().and_then(|text| normalized_nonempty(&text)),
+        None => {
+            let directory = profile.map(Path::to_path_buf).unwrap_or_else(|| process::home().join(".claude"));
+            let bytes = fs::read(directory.join("settings.json")).ok()?;
+            let settings: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            settings.pointer("/env/ANTHROPIC_BASE_URL")?.as_str().and_then(normalized_nonempty)
+        }
     }
-    let directory = profile.map(Path::to_path_buf).unwrap_or_else(|| process::home().join(".claude"));
-    let Ok(bytes) = fs::read(directory.join("settings.json")) else {
-        return false;
-    };
-    let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
-    };
-    settings
-        .pointer("/env/ANTHROPIC_BASE_URL")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn normalized_nonempty(text: &str) -> Option<String> {
+    let normalized = normalize_gateway(text);
+    (!normalized.is_empty()).then(|| normalized.to_owned())
+}
+
+/// Trim whitespace and remove one trailing `/`; both sides of a listing comparison
+/// are normalized exactly once.
+fn normalize_gateway(url: &str) -> &str {
+    let trimmed = url.trim();
+    trimmed.strip_suffix('/').unwrap_or(trimmed)
 }
 
 #[cfg(test)]
@@ -251,11 +327,25 @@ mod tests {
     }
 
     #[test]
+    fn normalization_trims_and_removes_one_trailing_slash() {
+        for (input, expected) in [
+            ("https://gateway.example.test", "https://gateway.example.test"),
+            (" https://gateway.example.test/ ", "https://gateway.example.test"),
+            ("https://gateway.example.test/", "https://gateway.example.test"),
+            ("https://gateway.example.test//", "https://gateway.example.test/"),
+            ("/", ""),
+        ] {
+            assert_eq!(normalize_gateway(input), expected, "{input}");
+        }
+    }
+
+    #[test]
     fn isolated_repo_denial_serializes_the_frozen_outcome() {
         let denial = DispatchDenied::IsolatedRepo {
             executor: "agy",
             matched: "github.com/acme".into(),
             config: PathBuf::from("/tmp/config.json"),
+            cause: IsolatedCause::Agy,
         };
         assert_eq!(
             serde_json::to_value(&denial).unwrap(),
@@ -264,5 +354,14 @@ mod tests {
         let message = denial.to_string();
         assert!(message.contains("agy") && message.contains("github.com/acme"), "{message}");
         assert!(message.contains("/tmp/config.json") && message.contains("--executor vibe"), "{message}");
+
+        // The no-list remedy is the one cause not asserted through real CLI stderr.
+        let denial = DispatchDenied::IsolatedRepo {
+            executor: "claude",
+            matched: "github.com/acme".into(),
+            config: PathBuf::from("/tmp/config.json"),
+            cause: IsolatedCause::NoListedGateway,
+        };
+        assert!(denial.to_string().contains("claudeGateways"));
     }
 }

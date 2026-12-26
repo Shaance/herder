@@ -129,10 +129,21 @@ Before staging anything, dispatch, handoff and resume run the local-repo isolati
 guard ([`src/isolation.rs`](../src/isolation.rs)). When the agent-report config
 (`REPORT_CONFIG`, `$XDG_CONFIG_HOME/agent-report/config.json` or
 `~/.config/agent-report/config.json`) lists the checkout under `localPaths` or one of
-its normalized Git remotes matches a `localRemotes` fragment, `agy` arms and `claude`
-arms without an `ANTHROPIC_BASE_URL` gateway are denied with the `isolated_repo`
-outcome before anything is staged or launched. `vibe`, `codex` and gatewayed `claude`
-arms never read the config on their own, and without a config the guard is inert.
+its normalized Git remotes matches a `localRemotes` fragment, `agy` arms are denied
+with the `isolated_repo` outcome before anything is staged or launched, and a `claude`
+arm is denied unless it carries no native extra arguments and its designated gateway
+(the process env `ANTHROPIC_BASE_URL` when set, otherwise the profile settings'
+`env.ANTHROPIC_BASE_URL` string) is listed in the config's optional `claudeGateways`.
+Admission returns the gateway as a value instead of a bool: dispatch records it on the
+run (`claude_gateway` in `run.json`, absent meaning unpinned) and the launch reads that
+record rather than re-deriving the route, pinning it through herder's own `--settings`
+`env` and a scrubbed child environment ([`src/claude.rs`](../src/claude.rs)) so settings
+sources the guard cannot see cannot reroute the worker. Resume admission requires the
+recorded pin to still be listed in the current config. `vibe` and `codex` arms never
+read the config on their own, a `claude` arm reads it whenever one exists, and without
+a config the guard is inert. The operator-facing trust boundary — managed settings,
+the per-config-dir background service and its `claude daemon stop` remedy — is stated
+in [the reference](reference.md#dispatch-and-executor-arguments).
 
 ## Verification
 

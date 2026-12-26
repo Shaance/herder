@@ -52,6 +52,8 @@ struct DispatchSpec<'a> {
     expected_branch: Option<String>,
     worktree: Option<String>,
     time_limit: Option<u64>,
+    /// The gateway admitted claude arms are pinned to; set by the isolation guard.
+    claude_gateway: Option<String>,
 }
 
 fn lint_snapshot(bytes: &[u8], mode: &str, repo: &Path, state: &Path) -> Result<()> {
@@ -182,6 +184,10 @@ impl DispatchSpec<'_> {
             model: arm.model.clone(),
             requested_effort: arm.effort.clone(),
             extra: arm.extra.clone(),
+            claude_gateway: match target.executor() {
+                Executor::Claude => self.claude_gateway.clone(),
+                _ => None,
+            },
             time_limit_seconds: self.time_limit,
             attempt_overrides: Default::default(),
             repo: run_repo,
@@ -444,15 +450,22 @@ pub(crate) fn dispatch(
         expected_branch,
         worktree,
         time_limit,
+        claude_gateway: None,
     };
-    let executors = match &plan {
-        DispatchPlan::Single(arm) => vec![arm.executor],
-        DispatchPlan::Matrix(arms) => arms.iter().map(|arm| arm.executor).collect(),
+    let arms: Vec<crate::isolation::Arm<'_>> = match &plan {
+        DispatchPlan::Single(arm) => vec![crate::isolation::Arm { executor: arm.executor, extra: &arm.extra }],
+        DispatchPlan::Matrix(arms) => {
+            arms.iter().map(|arm| crate::isolation::Arm { executor: arm.executor, extra: &arm.extra }).collect()
+        }
     };
-    if executors.contains(&Executor::Claude) {
+    if arms.iter().any(|arm| arm.executor == Executor::Claude) {
         spec.profile = process::profile(spec.profile.clone())?;
     }
-    crate::isolation::require_dispatch_allowed(&spec.repo, &executors, spec.profile.as_deref())?;
+    spec.claude_gateway = crate::isolation::require_dispatch_allowed(
+        &spec.repo,
+        &arms,
+        crate::isolation::Gateway::Designate(spec.profile.as_deref()),
+    )?;
     match plan {
         DispatchPlan::Single(arm) => {
             dispatch_single(spec, arm, handoff, request_id, accept_with, checks, check_timeout, &ignores)

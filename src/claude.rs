@@ -19,6 +19,22 @@ use std::{
 
 pub mod release;
 
+/// Provider and transport switches that route Claude Code away from the base URL.
+/// A pinned launch sets each to "" in herder's `--settings` env, which cancels any
+/// settings-file value, and drops it from the child environment, because a shell
+/// value can outrank CLI settings (`CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` does).
+const NEUTRALIZED_ENV: &[&str] = &[
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "ANTHROPIC_UNIX_SOCKET",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+];
+
 fn command(profile: Option<&Path>) -> Command {
     let mut cmd = Command::new("claude");
     if let Some(p) = profile {
@@ -119,6 +135,12 @@ pub fn launch(
     let prompt = format!("{}\n\nYour last reply is your final report.\n", fs::read_to_string(brief)?);
     let mut cmd = command(profile);
     cmd.env("PYTHONDONTWRITEBYTECODE", "1").current_dir(&run.repo).arg("--bg");
+    if let Some(pin) = run.claude_gateway.as_deref() {
+        for name in NEUTRALIZED_ENV {
+            cmd.env_remove(name);
+        }
+        cmd.env("ANTHROPIC_BASE_URL", pin);
+    }
     if let Some(ClaudeNative { id, session_id, .. }) = previous {
         let (_, a) = identity(run, previous, profile, None)?;
         ensure!(
@@ -144,10 +166,18 @@ pub fn launch(
             Ok(format!("'{}'", p.to_str().context("Claude hook path must be UTF-8")?.replace('\'', "'\\''")))
         };
         let hook = format!("{} claude-stop-hook {} || :", quote(&std::env::current_exe()?)?, quote(dir)?);
-        let settings = serde_json::json!({
+        let mut settings = serde_json::json!({
             "worktree": {"bgIsolation": "none"},
             "hooks": {"Stop": [{"hooks": [{"type": "command", "command": hook}]}]}
         });
+        if let Some(pin) = run.claude_gateway.as_deref() {
+            let mut env = serde_json::Map::new();
+            env.insert("ANTHROPIC_BASE_URL".into(), pin.into());
+            for name in NEUTRALIZED_ENV {
+                env.insert((*name).into(), "".into());
+            }
+            settings["env"] = serde_json::Value::Object(env);
+        }
         cmd.arg(prompt).arg("-n").arg(&run.name).arg("--settings").arg(settings.to_string());
         if let Some(m) = &run.model {
             cmd.arg("--model").arg(m);

@@ -114,6 +114,11 @@ if test -f "$HERDER_SKILLS_DIR/scope-fail"; then echo 'outside authorized paths'
 case "$1" in
 --bg)
   echo accepted >> "$HERDER_STATE_DIR/launch-count"
+  for name in ANTHROPIC_BASE_URL CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_ANTHROPIC_AWS CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD CLAUDE_CODE_USE_MANTLE CLAUDE_CODE_USE_GATEWAY ANTHROPIC_UNIX_SOCKET CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST; do
+    eval "is_set=\${$name+x}"
+    eval "value=\"\${$name-}\""
+    if [ "$is_set" = x ]; then printf '%s=%s\n' "$name" "$value"; else printf '%s\n' "$name"; fi
+  done > "$HERDER_STATE_DIR/claude-env"
   printf '%s\n' "$@" > "$HERDER_STATE_DIR/claude-args"
   if test "$2" = --resume; then
     printf '%s\n' "${CLAUDE_CONFIG_DIR:-none}" > "$HERDER_STATE_DIR/resume-profile"
@@ -143,14 +148,31 @@ case "$1" in
     echo 'backgrounded · abc123 · worker'
     exit 0
   fi
-  while test "$1" != --settings; do shift; done
-  printf '%s' "$2" | perl -MJSON::PP -0777 -ne '
+  settings=
+  count=0
+  while test "$#" -gt 0; do
+    case "$1" in
+    --settings)
+      count=$((count + 1))
+      settings=$2
+      shift 2;;
+    --settings=*)
+      count=$((count + 1))
+      settings=${1#--settings=}
+      shift;;
+    *)
+      shift;;
+    esac
+  done
+  test "$count" = 1
+  printf '%s' "$settings" | perl -MJSON::PP -0777 -ne '
     $settings = decode_json($_);
     die unless $settings->{worktree}{bgIsolation} eq "none";
     $hook = $settings->{hooks}{Stop}[0]{hooks}[0];
     die unless $hook->{type} eq "command" && length $hook->{command};
     print $hook->{command};
   ' > "$HERDER_STATE_DIR/stop-hook"
+  printf '%s' "$settings" > "$HERDER_STATE_DIR/claude-settings"
   grep -q '"state": "starting"' "$HERDER_STATE_DIR"/runs/*/run.json
   if test -f "$HERDER_SKILLS_DIR/trust"; then echo 'Workspace not trusted. Accept trust.'; exit 1; fi
   if test -f "$HERDER_SKILLS_DIR/idle"; then echo '(idle — send a prompt to start)'; exit 0; fi
