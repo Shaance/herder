@@ -124,6 +124,11 @@ impl Companion {
         if !reply.ok && run_id.is_none() && reply.data["outcome"] == "isolated_repo" {
             let executor = reply.data["executor"].as_str().ok_or(CLI_PROTOCOL_ERROR)?;
             let matched = reply.data["matched"].as_str().ok_or(CLI_PROTOCOL_ERROR)?;
+            let remedy = if executor == "claude" {
+                "list the designated gateway in the config's claudeGateways or use vibe or codex"
+            } else {
+                "use vibe or codex"
+            };
             return Ok(json!({
                 "outcome": "isolated_repo",
                 "run_id": null,
@@ -132,7 +137,7 @@ impl Companion {
                 "model": route.model,
                 "effort": route.effort,
                 "matched": matched,
-                "error": format!("Executor {executor} is not allowed for this checkout: it matches {matched}; use vibe or codex"),
+                "error": format!("Executor {executor} is not allowed for this checkout: it matches {matched}; {remedy}"),
             }));
         }
         let (outcome, error) = match (reply.ok, run_id, reply.data["outcome"].as_str()) {

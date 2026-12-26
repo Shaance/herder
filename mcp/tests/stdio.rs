@@ -46,6 +46,9 @@ impl Fixture {
         let vibe = bin.join("vibe");
         fs::write(&vibe, include_str!("fixtures/vibe.sh")).unwrap();
         fs::set_permissions(&vibe, fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = bin.join("claude");
+        fs::write(&claude, include_str!("fixtures/claude.sh")).unwrap();
+        fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
         let path = env::join_paths([bin].into_iter().chain(env::split_paths(&env::var_os("PATH").unwrap()))).unwrap();
         let herder = env::var_os("HERDER_TEST_BIN")
             .map(PathBuf::from)
@@ -61,6 +64,7 @@ impl Fixture {
             .env_remove("REPORT_CONFIG")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("ANTHROPIC_BASE_URL")
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env("HERDER_STATE_DIR", &self.state)
             .env("HERDER_TEST_WORKER", worker)
             .env("HOME", &self.home)
@@ -1809,6 +1813,17 @@ async fn delegate_surfaces_isolated_repo_outcome_from_cli() {
     assert_eq!(denied["executor"], "agy", "{denied}");
     assert_eq!(denied["matched"], "github.com/acme", "{denied}");
     assert!(denied["error"].as_str().unwrap().contains("github.com/acme"), "{denied}");
+    assert!(f.launches().is_empty());
+
+    client.cancel().await.unwrap();
+
+    // A claude refusal names claudeGateways, as the CLI does.
+    let (client, _) =
+        f.connect_raw("review", &["--repo".as_ref(), f.repo.as_os_str(), "--executor=claude".as_ref()]).await;
+    let denied = response(&client, "delegate", parameters()).await;
+    assert_eq!(denied["outcome"], "isolated_repo", "{denied}");
+    assert_eq!(denied["executor"], "claude", "{denied}");
+    assert!(denied["error"].as_str().unwrap().contains("claudeGateways"), "{denied}");
     assert!(f.launches().is_empty());
 
     client.cancel().await.unwrap();

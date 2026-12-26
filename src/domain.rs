@@ -564,6 +564,11 @@ pub struct Run {
     pub requested_effort: Option<String>,
     #[serde(default)]
     pub extra: Vec<String>,
+    /// The gateway this run's Claude launches are pinned to on an isolated checkout,
+    /// recorded at admission; absent means unpinned (a run launched before pins
+    /// existed, or on a checkout the config does not isolate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_gateway: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_limit_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
