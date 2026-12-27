@@ -39,6 +39,24 @@ pub enum Gateway<'a> {
     Recorded(Option<&'a str>),
 }
 
+/// What isolation asks of a plan's arms, decided before any config read.
+enum Gated {
+    /// The first arm, in plan order, that no gateway admits.
+    Refused(IsolatedCause),
+    /// A `claude` arm whose gateway decides; the only path that designates.
+    Claude,
+}
+
+fn gate(arms: &[Arm<'_>]) -> Option<Gated> {
+    arms.iter()
+        .find_map(|arm| match arm.executor {
+            Executor::Agy => Some(Gated::Refused(IsolatedCause::Agy)),
+            Executor::Claude if !arm.extra.is_empty() => Some(Gated::Refused(IsolatedCause::Extras)),
+            _ => None,
+        })
+        .or_else(|| arms.iter().any(|arm| arm.executor == Executor::Claude).then_some(Gated::Claude))
+}
+
 /// Refuse plans whose executors must not run on an isolated checkout.
 ///
 /// The isolation predicate comes from the agent-report config (`REPORT_CONFIG`,
@@ -49,45 +67,36 @@ pub enum Gateway<'a> {
 /// launch can pin it instead of re-deriving it. `vibe` and `codex` arms never read
 /// the config.
 pub fn require_dispatch_allowed(repo: &Path, arms: &[Arm<'_>], gateway: Gateway<'_>) -> Result<Option<String>> {
-    if !arms.iter().any(|arm| matches!(arm.executor, Executor::Agy | Executor::Claude)) {
+    let Some(gated) = gate(arms) else {
         return Ok(None);
-    }
+    };
     let Some((config_path, config)) = read_isolation_config()? else {
         return Ok(None);
     };
     let Some(matched) = isolation_match(repo, &config)? else {
         return Ok(None);
     };
-    // Refuse agy and claude arms with native extras before any designation, so an
-    // agy-only plan never opens Claude's settings file.
-    if let Some((executor, cause)) = arms.iter().find_map(|arm| match arm.executor {
-        Executor::Agy => Some((arm.executor, IsolatedCause::Agy)),
-        Executor::Claude if !arm.extra.is_empty() => Some((arm.executor, IsolatedCause::Extras)),
-        _ => None,
-    }) {
-        return Err(
-            DispatchDenied::IsolatedRepo { executor: executor.as_str(), matched, config: config_path, cause }.into()
-        );
-    }
-    // A claude arm remains here: the check up front required an agy or claude arm
-    // and the scan above returned for every agy arm. Designate at most once.
-    let (designated, pin_cause) = match gateway {
-        Gateway::Designate(profile) => (designate(profile), IsolatedCause::NoListedGateway),
-        Gateway::Recorded(pin) => (pin.map(str::to_owned), IsolatedCause::ResumePin),
-    };
-    // The designated value is already normalized; normalize only the listed side.
-    let pin =
-        designated.filter(|url| config.claude_gateways.iter().any(|listed| normalize_gateway(listed) == url.as_str()));
-    if pin.is_none() {
-        return Err(DispatchDenied::IsolatedRepo {
-            executor: Executor::Claude.as_str(),
-            matched,
-            config: config_path,
-            cause: pin_cause,
+    let cause = match gated {
+        Gated::Refused(cause) => cause,
+        Gated::Claude => {
+            let (designated, pin_cause) = match gateway {
+                Gateway::Designate(profile) => (designate(profile), IsolatedCause::NoListedGateway),
+                Gateway::Recorded(pin) => (pin.map(str::to_owned), IsolatedCause::ResumePin),
+            };
+            // The designated value is already normalized; normalize only the listed side.
+            let pin = designated
+                .filter(|url| config.claude_gateways.iter().any(|listed| normalize_gateway(listed) == url.as_str()));
+            match pin {
+                Some(pin) => return Ok(Some(pin)),
+                None => pin_cause,
+            }
         }
-        .into());
-    }
-    Ok(pin)
+    };
+    let executor = match cause {
+        IsolatedCause::Agy => Executor::Agy,
+        IsolatedCause::Extras | IsolatedCause::NoListedGateway | IsolatedCause::ResumePin => Executor::Claude,
+    };
+    Err(DispatchDenied::IsolatedRepo { executor: executor.as_str(), matched, config: config_path, cause }.into())
 }
 
 #[derive(Deserialize)]
