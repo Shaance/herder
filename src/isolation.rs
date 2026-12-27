@@ -83,9 +83,7 @@ pub fn require_dispatch_allowed(repo: &Path, arms: &[Arm<'_>], gateway: Gateway<
                 Gateway::Designate(profile) => (designate(profile), IsolatedCause::NoListedGateway),
                 Gateway::Recorded(pin) => (pin.map(str::to_owned), IsolatedCause::ResumePin),
             };
-            // The designated value is already normalized; normalize only the listed side.
-            let pin = designated
-                .filter(|url| config.claude_gateways.iter().any(|listed| normalize_gateway(listed) == url.as_str()));
+            let pin = designated.filter(|url| config.claude_gateways.contains(url));
             match pin {
                 Some(pin) => return Ok(Some(pin)),
                 None => pin_cause,
@@ -101,12 +99,19 @@ pub fn require_dispatch_allowed(repo: &Path, arms: &[Arm<'_>], gateway: Gateway<
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct IsolationConfig {
+struct RawConfig {
     #[serde(default)]
     local_paths: Vec<String>,
     #[serde(default)]
     local_remotes: Vec<String>,
     #[serde(default)]
+    claude_gateways: Vec<String>,
+}
+
+/// The parsed config, with `localRemotes` and `claudeGateways` entries stored normalized.
+struct IsolationConfig {
+    local_paths: Vec<String>,
+    local_remotes: Vec<String>,
     claude_gateways: Vec<String>,
 }
 
@@ -146,20 +151,25 @@ fn read_isolation_config() -> Result<Option<(PathBuf, IsolationConfig)>> {
         "agent-report config {} must be a JSON object",
         path.display()
     );
-    let config: IsolationConfig =
+    let raw: RawConfig =
         serde_json::from_slice(&bytes).with_context(|| format!("parse agent-report config {}", path.display()))?;
+    let config = IsolationConfig {
+        local_paths: raw.local_paths,
+        local_remotes: raw.local_remotes.iter().map(|entry| normalize_url(entry)).collect(),
+        claude_gateways: raw.claude_gateways.iter().map(|entry| normalize_gateway(entry).to_owned()).collect(),
+    };
     ensure!(
         config.local_paths.iter().all(|entry| !entry.trim().is_empty()),
         "agent-report config {} lists an empty localPaths entry",
         path.display()
     );
     ensure!(
-        config.local_remotes.iter().all(|entry| !normalize_url(entry).is_empty()),
+        config.local_remotes.iter().all(|entry| !entry.is_empty()),
         "agent-report config {} lists an empty localRemotes entry",
         path.display()
     );
     ensure!(
-        config.claude_gateways.iter().all(|entry| !normalize_gateway(entry).is_empty()),
+        config.claude_gateways.iter().all(|entry| !entry.is_empty()),
         "agent-report config {} lists an empty claudeGateways entry",
         path.display()
     );
@@ -179,9 +189,8 @@ fn isolation_match(repo: &Path, config: &IsolationConfig) -> Result<Option<Strin
     }
     let remotes = remote_urls(repo)?;
     for fragment in &config.local_remotes {
-        let fragment = normalize_url(fragment);
-        if remotes.iter().any(|url| remote_matches(url, &fragment)) {
-            return Ok(Some(fragment));
+        if remotes.iter().any(|url| remote_matches(url, fragment)) {
+            return Ok(Some(fragment.clone()));
         }
     }
     Ok(None)
@@ -294,8 +303,8 @@ fn normalized_nonempty(text: &str) -> Option<String> {
     (!normalized.is_empty()).then(|| normalized.to_owned())
 }
 
-/// Trim whitespace and remove one trailing `/`; both sides of a listing comparison
-/// are normalized exactly once.
+/// Trim whitespace and remove one trailing `/`; config parsing and designation
+/// each apply it once.
 fn normalize_gateway(url: &str) -> &str {
     let trimmed = url.trim();
     trimmed.strip_suffix('/').unwrap_or(trimmed)
