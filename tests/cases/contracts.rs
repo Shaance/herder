@@ -526,8 +526,9 @@ fn codex_status_preserves_saved_result_when_unrelated_pid_cannot_be_signaled() {
     let settled_run: Value =
         serde_json::from_slice(settled.get(Path::new("run.json")).unwrap().as_ref().unwrap()).unwrap();
     let mut expected_run = before_run;
+    // The usage-less turn.completed is malformed evidence, so usage stays explicitly unknown.
     expected_run["attempt_usage"] =
-        json!([{"attempt": 1, "source": "unavailable", "unknown_reason": "no_turn_completed_or_rollout"}]);
+        json!([{"attempt": 1, "source": "codex_events", "unknown_reason": "malformed_usage_stream"}]);
     assert_eq!(settled_run, expected_run);
 
     f.executable(&f.bin.join("ps"), "echo 'ps: permission denied' >&2\nexit 1");

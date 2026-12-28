@@ -96,40 +96,59 @@ impl Ctx<'_> {
     }
 
     fn unavailable(&self, reason: &str) -> AttemptUsage {
-        let mut usage = self.base("unavailable");
-        usage.unknown_reason = Some(reason.to_owned());
-        usage
+        AttemptUsage { unknown_reason: Some(reason.to_owned()), ..self.base("unavailable") }
+    }
+
+    fn complete_prior(&self, number: u32) -> Option<&AttemptUsage> {
+        self.prior.iter().find(|usage| usage.attempt.get() == number && usage.unknown_reason.is_none())
     }
 
     /// Per-attempt delta from a cumulative total: attempt 1 keeps it, later attempts subtract
-    /// prior recorded totals; None when a prior is unrecorded or totals moved backwards.
-    fn delta(&self, cumulative: Totals) -> Option<Totals> {
+    /// prior recorded totals; Err names the fail-closed reason.
+    fn delta(&self, cumulative: Totals) -> Result<Totals, &'static str> {
+        if !cumulative.invariant_ok() {
+            return Err("inconsistent_usage_totals");
+        }
         if self.attempt.get() == 1 {
-            return Some(cumulative);
+            return Ok(cumulative);
         }
         let mut baseline = Totals::default();
         for number in 1..self.attempt.get() {
-            let prior = self.prior.iter().find(|usage| usage.attempt.get() == number)?;
-            baseline.input += prior.input_tokens?;
-            baseline.output += prior.output_tokens?;
-            baseline.cache_read += prior.cache_read_tokens?;
-            baseline.cache_write += prior.cache_write_tokens?;
+            let prior = self.complete_prior(number).ok_or("missing_prior_attempt_baseline")?;
+            let recorded = Totals {
+                input: prior.input_tokens.ok_or("missing_prior_attempt_baseline")?,
+                output: prior.output_tokens.ok_or("missing_prior_attempt_baseline")?,
+                cache_read: prior.cache_read_tokens.ok_or("missing_prior_attempt_baseline")?,
+                cache_write: prior.cache_write_tokens.ok_or("missing_prior_attempt_baseline")?,
+            };
+            baseline = baseline.checked_add(recorded).ok_or("inconsistent_usage_totals")?;
         }
-        (cumulative.input >= baseline.input
-            && cumulative.output >= baseline.output
-            && cumulative.cache_read >= baseline.cache_read
-            && cumulative.cache_write >= baseline.cache_write)
-            .then(|| Totals {
-                input: cumulative.input - baseline.input,
-                output: cumulative.output - baseline.output,
-                cache_read: cumulative.cache_read - baseline.cache_read,
-                cache_write: cumulative.cache_write - baseline.cache_write,
-            })
+        let delta = cumulative.checked_sub(baseline).ok_or("missing_prior_attempt_baseline")?;
+        if !delta.invariant_ok() {
+            return Err("inconsistent_usage_totals");
+        }
+        Ok(delta)
+    }
+
+    /// Per-attempt cost delta from a cumulative session cost; None when a prior attempt is
+    /// unrecorded, partial or costless, or the cumulative cost moved backwards.
+    fn delta_cost(&self, cumulative: Option<f64>) -> Option<f64> {
+        let cumulative = clean_cost(cumulative)?;
+        if self.attempt.get() == 1 {
+            return Some(cumulative);
+        }
+        let prior_sum =
+            (1..self.attempt.get()).try_fold(0.0, |sum, number| Some(sum + self.complete_prior(number)?.cost_usd?))?;
+        // Tolerate floating-point rounding only; a real decrease fails closed.
+        if cumulative < prior_sum - 1e-9 {
+            return None;
+        }
+        clean_cost(Some((cumulative - prior_sum).max(0.0)))
     }
 }
 
 /// Token totals with the shared invariant: input is TOTAL input (cache reads and writes included).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Totals {
     input: u64,
     output: u64,
@@ -138,6 +157,28 @@ struct Totals {
 }
 
 impl Totals {
+    fn checked_add(self, other: Totals) -> Option<Totals> {
+        Some(Totals {
+            input: self.input.checked_add(other.input)?,
+            output: self.output.checked_add(other.output)?,
+            cache_read: self.cache_read.checked_add(other.cache_read)?,
+            cache_write: self.cache_write.checked_add(other.cache_write)?,
+        })
+    }
+
+    fn checked_sub(self, other: Totals) -> Option<Totals> {
+        Some(Totals {
+            input: self.input.checked_sub(other.input)?,
+            output: self.output.checked_sub(other.output)?,
+            cache_read: self.cache_read.checked_sub(other.cache_read)?,
+            cache_write: self.cache_write.checked_sub(other.cache_write)?,
+        })
+    }
+
+    fn invariant_ok(self) -> bool {
+        self.cache_read.checked_add(self.cache_write).is_some_and(|cached| cached <= self.input)
+    }
+
     fn apply(self, usage: &mut AttemptUsage) {
         usage.input_tokens = Some(self.input);
         usage.output_tokens = Some(self.output);
@@ -150,16 +191,19 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-/// Call `f` for each well-formed JSON line; false when the file cannot be read at all.
+/// Call `f` for each well-formed JSON line; false when the file exists but reads corrupt.
 fn for_each_jsonl(path: &Path, mut f: impl FnMut(Value)) -> bool {
-    let Ok(file) = fs::File::open(path) else { return false };
+    let Ok(file) = fs::File::open(path) else { return !path.exists() };
+    let mut clean = true;
     for line in std::io::BufReader::new(file).lines() {
         let Ok(line) = line else { return false };
-        if let Ok(value) = serde_json::from_str(&line) {
-            f(value);
+        match serde_json::from_str(line.trim()) {
+            Ok(value) => f(value),
+            Err(_) if line.trim().is_empty() => {}
+            Err(_) => clean = false,
         }
     }
-    true
+    clean
 }
 
 fn clean_cost(cost: Option<f64>) -> Option<f64> {
@@ -170,8 +214,30 @@ fn text<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer)?.as_str()
 }
 
-fn count(value: &Value, key: &str) -> u64 {
-    value.get(key).and_then(Value::as_u64).unwrap_or(0)
+fn req_u64(value: &Value, key: &str) -> Option<u64> {
+    value.get(key)?.as_u64()
+}
+
+fn opt_u64(value: &Value, key: &str) -> Option<u64> {
+    match value.get(key) {
+        None | Some(Value::Null) => Some(0),
+        Some(value) => value.as_u64(),
+    }
+}
+
+/// Fail closed when cache counters exceed total input: clear the tokens and name the reason.
+fn enforce_invariant(usage: &mut AttemptUsage) -> Option<&'static str> {
+    let cached = usage.cache_read_tokens.unwrap_or(0).checked_add(usage.cache_write_tokens.unwrap_or(0));
+    if let (Some(input), Some(cached)) = (usage.input_tokens, cached)
+        && cached > input
+    {
+        usage.input_tokens = None;
+        usage.output_tokens = None;
+        usage.cache_read_tokens = None;
+        usage.cache_write_tokens = None;
+        return Some("inconsistent_usage_totals");
+    }
+    None
 }
 
 fn vibe(ctx: &Ctx) -> AttemptUsage {
@@ -194,6 +260,11 @@ fn vibe(ctx: &Ctx) -> AttemptUsage {
         });
         if usage.input_tokens.is_none() || usage.output_tokens.is_none() {
             usage.unknown_reason = Some("export_usage_null".into());
+        } else if let Some(reason) = enforce_invariant(&mut usage) {
+            usage.unknown_reason = Some(reason.into());
+        } else if json.get("subagents").and_then(Value::as_array).is_some_and(|entries| !entries.is_empty()) {
+            // Subagent usage is reported per child over its whole life; root counters exclude it.
+            usage.unknown_reason = Some("excludes_subagent_usage".into());
         }
         return usage;
     }
@@ -204,6 +275,9 @@ fn vibe(ctx: &Ctx) -> AttemptUsage {
         usage.output_tokens = committed.get("output_tokens").and_then(Value::as_u64);
         usage.cache_read_tokens = committed.get("cached_input_tokens").and_then(Value::as_u64);
         usage.unknown_reason = Some("partial_checkpoint_only".into());
+        if let Some(reason) = enforce_invariant(&mut usage) {
+            usage.unknown_reason = Some(reason.into());
+        }
         return usage;
     }
     ctx.unavailable("missing_export_json")
@@ -224,38 +298,82 @@ fn codex(ctx: &Ctx, native: Option<&Native>, home: &Path) -> AttemptUsage {
         _ => None,
     };
     let rollout = thread_id.and_then(|id| codex_rollout(ctx, id, home));
-    let mut turns = Totals::default();
+    let mut turns = Some(Totals::default());
     let mut completed = 0u32;
-    for_each_jsonl(&ctx.dir.join(format!("events{}.jsonl", ctx.suffix)), |event| {
-        if text(&event, "/type") == Some("turn.completed")
-            && let Some(usage) = event.get("usage")
-        {
-            completed += 1;
-            turns.input += count(usage, "input_tokens");
-            turns.output += count(usage, "output_tokens");
-            turns.cache_read += count(usage, "cached_input_tokens");
-            turns.cache_write += count(usage, "cache_write_input_tokens");
-        }
-    });
-    if completed > 0 {
+    let mut open = 0u32;
+    let mut unfinished = false;
+    let mut malformed = false;
+    let events_clean =
+        for_each_jsonl(&ctx.dir.join(format!("events{}.jsonl", ctx.suffix)), |event| match text(&event, "/type") {
+            Some("turn.started") => open += 1,
+            Some("turn.failed") => unfinished = true,
+            Some("turn.completed") => {
+                open = open.saturating_sub(1);
+                // A turn.completed without a valid usage payload must not count as zero tokens.
+                if let Some(total) = event.get("usage").and_then(codex_total) {
+                    completed += 1;
+                    turns = turns.and_then(|sum| sum.checked_add(total));
+                } else {
+                    malformed = true;
+                }
+            }
+            _ => {}
+        });
+    let consistent = turns.is_some_and(|turns| turns.invariant_ok());
+    let partial = if !consistent {
+        Some("inconsistent_usage_totals")
+    } else if malformed || !events_clean {
+        Some("malformed_usage_stream")
+    } else if unfinished || open > 0 {
+        Some("incomplete_codex_stream")
+    } else {
+        None
+    };
+    if completed > 0 && partial.is_none() {
         // Each resume writes a fresh events file, so turn.completed sums are per-attempt already.
         let mut usage = ctx.base("codex_events");
-        turns.apply(&mut usage);
+        if let Some(turns) = turns {
+            turns.apply(&mut usage);
+        }
         usage.effective_model = rollout.and_then(|rollout| rollout.model);
         return usage;
     }
-    // Killed, stopped or failed: the rollout's cumulative token_count is the only usage left.
+    // Killed, stopped, failed or partial: the rollout's cumulative token_count is the only usage left.
     if let Some(rollout) = rollout {
         let mut usage = ctx.base("codex_rollout");
-        usage.effective_model = rollout.model;
-        let Some(total) = rollout.total.as_ref().and_then(codex_total) else {
-            usage.unknown_reason = Some("no_token_count_in_rollout".into());
-            return usage;
-        };
-        match ctx.delta(total) {
-            Some(delta) => delta.apply(&mut usage),
-            None => usage.unknown_reason = Some("missing_prior_attempt_baseline".into()),
+        match rollout.total.as_ref().and_then(codex_total) {
+            None => usage.unknown_reason = Some("no_token_count_in_rollout".into()),
+            Some(total) => match ctx.delta(total) {
+                Ok(delta) if ctx.attempt.get() == 1 || delta.input > 0 || delta.output > 0 => {
+                    delta.apply(&mut usage);
+                    usage.effective_model = rollout.model;
+                }
+                Ok(_) => {
+                    // Cumulative equals the prior baseline: the resume died before any new token
+                    // count; only a turn_context beyond the prior attempts is this attempt's.
+                    usage.unknown_reason = Some("no_attempt_usage_in_rollout".into());
+                    if rollout.turn_contexts > ctx.prior.len() {
+                        usage.effective_model = rollout.model;
+                    }
+                }
+                Err(reason) => usage.unknown_reason = Some(reason.into()),
+            },
         }
+        if rollout.malformed && usage.unknown_reason.is_none() {
+            usage.unknown_reason = Some("malformed_usage_stream".into());
+        }
+        return usage;
+    }
+    if let Some(reason) = partial {
+        // Partial events and no rollout: keep the valid turns as an explicit lower bound.
+        let mut usage = ctx.base("codex_events");
+        if completed > 0
+            && consistent
+            && let Some(turns) = turns
+        {
+            turns.apply(&mut usage);
+        }
+        usage.unknown_reason = Some(reason.into());
         return usage;
     }
     ctx.unavailable("no_turn_completed_or_rollout")
@@ -263,23 +381,26 @@ fn codex(ctx: &Ctx, native: Option<&Native>, home: &Path) -> AttemptUsage {
 
 fn codex_total(value: &Value) -> Option<Totals> {
     Some(Totals {
-        input: value.get("input_tokens")?.as_u64()?,
-        output: value.get("output_tokens")?.as_u64()?,
-        cache_read: count(value, "cached_input_tokens"),
-        cache_write: count(value, "cache_write_input_tokens"),
+        input: req_u64(value, "input_tokens")?,
+        output: req_u64(value, "output_tokens")?,
+        cache_read: opt_u64(value, "cached_input_tokens")?,
+        cache_write: opt_u64(value, "cache_write_input_tokens")?,
     })
 }
 
 struct Rollout {
     model: Option<String>,
     total: Option<Value>,
+    turn_contexts: usize,
+    malformed: bool,
 }
 
 fn codex_rollout(ctx: &Ctx, thread_id: &str, home: &Path) -> Option<Rollout> {
     let path = find_rollout(&home.join("sessions"), thread_id, ctx.created_at)?;
-    let mut rollout = Rollout { model: None, total: None };
-    for_each_jsonl(&path, |event| match text(&event, "/type") {
+    let mut rollout = Rollout { model: None, total: None, turn_contexts: 0, malformed: false };
+    let clean = for_each_jsonl(&path, |event| match text(&event, "/type") {
         Some("turn_context") => {
+            rollout.turn_contexts += 1;
             if let Some(model) = text(&event, "/payload/model") {
                 rollout.model = Some(model.to_owned());
             }
@@ -291,6 +412,7 @@ fn codex_rollout(ctx: &Ctx, thread_id: &str, home: &Path) -> Option<Rollout> {
         }
         _ => {}
     });
+    rollout.malformed = !clean;
     Some(rollout)
 }
 
@@ -359,16 +481,24 @@ fn claude(ctx: &Ctx, native: Option<&Native>) -> AttemptUsage {
         return ctx.unavailable("missing_claude_transcript");
     };
     let mut cost_state: Option<Value> = None;
-    let mut assistants: BTreeMap<String, Value> = BTreeMap::new();
+    let mut stale_cost_state = false;
+    let mut assistants: BTreeMap<String, Totals> = BTreeMap::new();
     let mut model: Option<String> = None;
-    for_each_jsonl(&transcript, |event| match text(&event, "/type") {
-        Some("cost-state") => cost_state = Some(event),
+    let clean = for_each_jsonl(&transcript, |event| match text(&event, "/type") {
+        Some("cost-state") => {
+            cost_state = Some(event);
+            stale_cost_state = false;
+        }
         Some("assistant") => {
-            // One line per content block repeats the same message id; keep the last per id.
-            if let Some(id) = text(&event, "/message/id")
-                && let Some(usage) = event.pointer("/message/usage")
-            {
-                assistants.insert(id.to_owned(), usage.clone());
+            if let Some(totals) = event.pointer("/message/usage").and_then(assistant_totals) {
+                // A cost-state only covers the usage-bearing messages before it.
+                if cost_state.is_some() {
+                    stale_cost_state = true;
+                }
+                // Repeated message ids keep the last valid usage; malformed never overwrites valid.
+                if let Some(id) = text(&event, "/message/id") {
+                    assistants.insert(id.to_owned(), totals);
+                }
             }
             if event.get("isSidechain").and_then(Value::as_bool) != Some(true)
                 && let Some(observed) = text(&event, "/message/model")
@@ -378,54 +508,73 @@ fn claude(ctx: &Ctx, native: Option<&Native>) -> AttemptUsage {
         }
         _ => {}
     });
-    if cost_state.is_none() && assistants.is_empty() {
-        return ctx.unavailable("no_usage_in_transcript");
-    }
-    let mut dominant: Option<(u64, String)> = None;
-    let (source, totals, cost) = if let Some(state) = &cost_state {
-        let mut totals = Totals::default();
-        if let Some(models) = state.get("modelUsage").and_then(Value::as_object) {
-            for (name, usage) in models {
-                let input = count(usage, "inputTokens");
-                let output = count(usage, "outputTokens");
-                let read = count(usage, "cacheReadInputTokens");
-                let write = count(usage, "cacheCreationInputTokens");
-                // Anthropic reports uncached input only; normalize to total input tokens.
-                totals.input += input + read + write;
-                totals.output += output;
-                totals.cache_read += read;
-                totals.cache_write += write;
-                if dominant.as_ref().is_none_or(|(best, _)| input + output > *best) {
-                    dominant = Some((input + output, name.clone()));
-                }
-            }
+    let parsed = (!stale_cost_state).then(|| cost_state.as_ref().and_then(cost_state_totals)).flatten();
+    let (source, totals, cost, dominant) = match parsed {
+        Some((totals, dominant, cost)) => ("claude_cost_state", totals, cost, dominant),
+        None if !assistants.is_empty() => {
+            let totals = assistants.values().copied().try_fold(Totals::default(), |sum, entry| sum.checked_add(entry));
+            let Some(totals) = totals else { return ctx.unavailable("inconsistent_usage_totals") };
+            ("claude_transcript", totals, None, None)
         }
-        let cost = (state.get("hasUnknownModelCost").and_then(Value::as_bool) != Some(true))
-            .then(|| clean_cost(state.get("totalCostUSD").and_then(Value::as_f64)))
-            .flatten();
-        ("claude_cost_state", totals, cost)
-    } else {
-        let mut totals = Totals::default();
-        for usage in assistants.values() {
-            let input = count(usage, "input_tokens");
-            let read = count(usage, "cache_read_input_tokens");
-            let write = count(usage, "cache_creation_input_tokens");
-            totals.input += input + read + write;
-            totals.output += count(usage, "output_tokens");
-            totals.cache_read += read;
-            totals.cache_write += write;
-        }
-        ("claude_transcript", totals, None)
+        None if cost_state.is_some() => return ctx.unavailable("malformed_usage_stream"),
+        None => return ctx.unavailable("no_usage_in_transcript"),
     };
     let mut usage = ctx.base(source);
-    usage.cost_usd = cost;
     // The last main-thread assistant model catches gateway rewrites; dominant cost-state model is the fallback.
     usage.effective_model = model.or_else(|| dominant.map(|(_, name)| name));
     match ctx.delta(totals) {
-        Some(delta) => delta.apply(&mut usage),
-        None => usage.unknown_reason = Some("missing_prior_attempt_baseline".into()),
+        Ok(delta) => {
+            delta.apply(&mut usage);
+            usage.cost_usd = ctx.delta_cost(cost);
+        }
+        Err(reason) => usage.unknown_reason = Some(reason.into()),
+    }
+    if !clean && usage.unknown_reason.is_none() {
+        usage.unknown_reason = Some("malformed_usage_stream".into());
     }
     usage
+}
+
+type CostState = (Totals, Option<(u64, String)>, Option<f64>);
+
+/// Cumulative totals, dominant model and cost; None when `modelUsage` is missing, empty or malformed.
+fn cost_state_totals(state: &Value) -> Option<CostState> {
+    let models = state.get("modelUsage")?.as_object()?;
+    if models.is_empty() {
+        return None;
+    }
+    let mut totals = Totals::default();
+    let mut dominant: Option<(u64, String)> = None;
+    for (name, usage) in models {
+        let input = req_u64(usage, "inputTokens")?;
+        let output = req_u64(usage, "outputTokens")?;
+        let read = opt_u64(usage, "cacheReadInputTokens")?;
+        let write = opt_u64(usage, "cacheCreationInputTokens")?;
+        // Anthropic reports uncached input only; normalize to total input tokens.
+        totals = totals.checked_add(Totals {
+            input: input.checked_add(read)?.checked_add(write)?,
+            output,
+            cache_read: read,
+            cache_write: write,
+        })?;
+        let volume = input.checked_add(output)?;
+        if dominant.as_ref().is_none_or(|(best, _)| volume > *best) {
+            dominant = Some((volume, name.clone()));
+        }
+    }
+    let cost = (state.get("hasUnknownModelCost").and_then(Value::as_bool) != Some(true))
+        .then(|| clean_cost(state.get("totalCostUSD").and_then(Value::as_f64)))
+        .flatten();
+    Some((totals, dominant, cost))
+}
+
+/// One assistant message's usage, normalized to total input tokens like cost-state entries.
+fn assistant_totals(usage: &Value) -> Option<Totals> {
+    let input = req_u64(usage, "input_tokens")?;
+    let output = req_u64(usage, "output_tokens")?;
+    let read = opt_u64(usage, "cache_read_input_tokens")?;
+    let write = opt_u64(usage, "cache_creation_input_tokens")?;
+    Some(Totals { input: input.checked_add(read)?.checked_add(write)?, output, cache_read: read, cache_write: write })
 }
 
 fn find_transcript(profile: &Path, session_id: &str) -> Option<PathBuf> {
@@ -668,7 +817,7 @@ mod tests {
         assert_eq!(usage.unknown_reason, None);
     }
 
-    fn prior_entry(attempt: u32, input: u64, output: u64, read: u64, write: u64) -> AttemptUsage {
+    fn prior_entry(attempt: u32, input: u64, output: u64, read: u64, write: u64, cost: Option<f64>) -> AttemptUsage {
         AttemptUsage {
             attempt: NonZeroU32::new(attempt).unwrap(),
             effective_model: None,
@@ -676,7 +825,7 @@ mod tests {
             output_tokens: Some(output),
             cache_read_tokens: Some(read),
             cache_write_tokens: Some(write),
-            cost_usd: None,
+            cost_usd: cost,
             source: "codex_events".into(),
             unknown_reason: None,
         }
@@ -695,7 +844,7 @@ mod tests {
             }}}})],
         );
         let native = codex_native();
-        let prior = [prior_entry(1, 100, 10, 60, 30)];
+        let prior = [prior_entry(1, 100, 10, 60, 30, None)];
         let usage = codex(&ctx(temp.path(), 2, &prior, CREATED), Some(&native), home.path());
         assert_eq!(usage.source, "codex_rollout");
         assert_eq!(usage.input_tokens, Some(150));
@@ -812,7 +961,7 @@ mod tests {
             })],
         );
         let mut run = make_run(claude_launched(&profile), 2, CREATED);
-        run.upsert_attempt_usage(prior_entry(1, 100, 10, 40, 5));
+        run.upsert_attempt_usage(prior_entry(1, 100, 10, 40, 5, None));
         let usage = extract(&run, NonZeroU32::new(2).unwrap(), temp.path());
         assert_eq!(usage.attempt.get(), 2);
         assert_eq!(usage.input_tokens, Some(205));
@@ -957,5 +1106,335 @@ mod tests {
         maybe_record(&mut run, &locked.dir, State::Finished, &ObservationStore::Write(&locked));
         assert_eq!(run.attempt_usage.len(), 1);
         assert_eq!(run.attempt_usage[0].source, "claude_cost_state");
+    }
+
+    #[test]
+    fn claude_stale_cost_state_stays_on_upgradeable_transcript() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let cost_state = |input: u64, output: u64, cost: f64| {
+            json!({
+                "type": "cost-state", "totalCostUSD": cost, "hasUnknownModelCost": false,
+                "modelUsage": {"real/model": {"inputTokens": input, "outputTokens": output, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}},
+            })
+        };
+        // Attempt 1 settles with its cost-state flushed.
+        write_transcript(
+            &profile,
+            "sess-1",
+            &[assistant("m1", "real/model", false, 100, 10, 0, 0), cost_state(100, 10, 1.25)],
+        );
+        let first = extract(&make_run(claude_launched(&profile), 1, CREATED), ONE, temp.path());
+        assert_eq!(first.source, "claude_cost_state");
+        assert_eq!(first.input_tokens, Some(100));
+        assert_eq!(first.cost_usd, Some(1.25));
+        // Attempt 2 settles after a new assistant message but before the new cost-state
+        // flushes: the stale cost-state must not zero out the attempt.
+        write_transcript(
+            &profile,
+            "sess-1",
+            &[
+                assistant("m1", "real/model", false, 100, 10, 0, 0),
+                cost_state(100, 10, 1.25),
+                assistant("m2", "real/model", false, 50, 5, 0, 0),
+            ],
+        );
+        let mut run = make_run(claude_launched(&profile), 2, CREATED);
+        run.upsert_attempt_usage(prior_entry(1, 100, 10, 0, 0, Some(1.25)));
+        let second = extract(&run, NonZeroU32::new(2).unwrap(), temp.path());
+        assert_eq!(second.source, "claude_transcript");
+        assert_eq!(second.input_tokens, Some(50));
+        assert_eq!(second.output_tokens, Some(5));
+        assert_eq!(second.unknown_reason, None);
+        // Once the new cost-state flushes, the entry upgrades to it with the cost delta.
+        write_transcript(
+            &profile,
+            "sess-1",
+            &[
+                assistant("m1", "real/model", false, 100, 10, 0, 0),
+                cost_state(100, 10, 1.25),
+                assistant("m2", "real/model", false, 50, 5, 0, 0),
+                cost_state(150, 15, 3.0),
+            ],
+        );
+        let third = extract(&run, NonZeroU32::new(2).unwrap(), temp.path());
+        assert_eq!(third.source, "claude_cost_state");
+        assert_eq!(third.input_tokens, Some(50));
+        assert_eq!(third.cost_usd, Some(1.75));
+        assert_eq!(third.unknown_reason, None);
+    }
+
+    #[test]
+    fn claude_attempt_two_records_cost_delta_and_fails_closed_without_baseline() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        write_transcript(
+            &profile,
+            "sess-1",
+            &[json!({
+                "type": "cost-state", "totalCostUSD": 3.0, "hasUnknownModelCost": false,
+                "modelUsage": {"m": {"inputTokens": 200, "outputTokens": 30, "cacheReadInputTokens": 90, "cacheCreationInputTokens": 15}},
+            })],
+        );
+        // $1.25 + $1.75 = $3.00 cumulative: attempt 2 records only its own $1.75.
+        let mut run = make_run(claude_launched(&profile), 2, CREATED);
+        run.upsert_attempt_usage(prior_entry(1, 100, 10, 40, 5, Some(1.25)));
+        let usage = extract(&run, NonZeroU32::new(2).unwrap(), temp.path());
+        assert_eq!(usage.cost_usd, Some(1.75));
+        assert_eq!(usage.unknown_reason, None);
+        // A prior attempt without a recorded cost leaves no baseline: omit the cost.
+        let mut run = make_run(claude_launched(&profile), 2, CREATED);
+        run.upsert_attempt_usage(prior_entry(1, 100, 10, 40, 5, None));
+        let usage = extract(&run, NonZeroU32::new(2).unwrap(), temp.path());
+        assert_eq!(usage.cost_usd, None);
+        // A cumulative cost that moved backwards also omits the cost.
+        let mut run = make_run(claude_launched(&profile), 2, CREATED);
+        run.upsert_attempt_usage(prior_entry(1, 100, 10, 40, 5, Some(3.5)));
+        let usage = extract(&run, NonZeroU32::new(2).unwrap(), temp.path());
+        assert_eq!(usage.cost_usd, None);
+    }
+
+    #[test]
+    fn codex_malformed_turn_completed_usage_fails_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let native = codex_native();
+        // A turn.completed with a null usage payload must not record zero tokens as complete.
+        write_jsonl(&temp.path().join("events.jsonl"), &[json!({"type": "turn.completed", "usage": null})]);
+        let usage = codex(&ctx(temp.path(), 1, &[], CREATED), Some(&native), home.path());
+        assert_eq!(usage.source, "codex_events");
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
+        // A malformed turn alongside a valid one keeps only the valid turn, marked partial.
+        write_jsonl(
+            &temp.path().join("events.jsonl"),
+            &[
+                json!({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 60, "cache_write_input_tokens": 30, "output_tokens": 10}}),
+                json!({"type": "turn.completed", "usage": {"output_tokens": 5}}),
+            ],
+        );
+        let usage = codex(&ctx(temp.path(), 1, &[], CREATED), Some(&native), home.path());
+        assert_eq!(usage.input_tokens, Some(100));
+        assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
+    }
+
+    #[test]
+    fn claude_malformed_model_usage_falls_back_or_fails_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        // A cost-state with a null modelUsage falls back to the valid assistant messages.
+        write_transcript(
+            &profile,
+            "sess-1",
+            &[
+                assistant("m1", "real/model", false, 18, 100, 1000, 50),
+                json!({"type": "cost-state", "totalCostUSD": 1.5, "hasUnknownModelCost": false, "modelUsage": null}),
+            ],
+        );
+        let usage = extract(&make_run(claude_launched(&profile), 1, CREATED), ONE, temp.path());
+        assert_eq!(usage.source, "claude_transcript");
+        assert_eq!(usage.input_tokens, Some(18 + 1000 + 50));
+        assert_eq!(usage.unknown_reason, None);
+        // Without any assistant fallback, a malformed cost-state fails closed instead of
+        // recording a complete zero-token entry.
+        write_transcript(
+            &profile,
+            "sess-1",
+            &[json!({"type": "cost-state", "totalCostUSD": 1.5, "hasUnknownModelCost": false, "modelUsage": null})],
+        );
+        let usage = extract(&make_run(claude_launched(&profile), 1, CREATED), ONE, temp.path());
+        assert_eq!(usage.source, "unavailable");
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
+        // A model entry with a missing counter is malformed too.
+        write_transcript(
+            &profile,
+            "sess-1",
+            &[json!({
+                "type": "cost-state", "totalCostUSD": 1.5, "hasUnknownModelCost": false,
+                "modelUsage": {"m": {"outputTokens": 5}},
+            })],
+        );
+        let usage = extract(&make_run(claude_launched(&profile), 1, CREATED), ONE, temp.path());
+        assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
+        assert_eq!(usage.input_tokens, None);
+    }
+
+    #[test]
+    fn claude_null_assistant_usage_never_overwrites_valid_usage() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        write_transcript(
+            &profile,
+            "sess-1",
+            &[
+                assistant("m1", "real/model", false, 18, 100, 1000, 50),
+                json!({"type": "assistant", "isSidechain": false, "message": {"id": "m1", "model": "real/model", "usage": null}}),
+                json!({"type": "assistant", "isSidechain": false, "message": {"id": "m1", "model": "real/model", "usage": {"input_tokens": "lots"}}}),
+            ],
+        );
+        let usage = extract(&make_run(claude_launched(&profile), 1, CREATED), ONE, temp.path());
+        assert_eq!(usage.source, "claude_transcript");
+        assert_eq!(usage.input_tokens, Some(18 + 1000 + 50));
+        assert_eq!(usage.output_tokens, Some(100));
+        assert_eq!(usage.unknown_reason, None);
+    }
+
+    #[test]
+    fn malformed_jsonl_lines_mark_usage_unknown() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let native = codex_native();
+        // A corrupt events file never finalizes its readable prefix as authoritative.
+        fs::write(
+            temp.path().join("events.jsonl"),
+            "{\"type\": \"turn.completed\", \"usage\": {\"input_tokens\": 100, \"output_tokens\": 10}}\nnot json\n",
+        )
+        .unwrap();
+        let usage = codex(&ctx(temp.path(), 1, &[], CREATED), Some(&native), home.path());
+        assert_eq!(usage.input_tokens, Some(100));
+        assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
+        // The same for a Claude transcript.
+        let profile = temp.path().join("profile");
+        let transcript = profile.join("projects").join("-repo").join("sess-1.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(
+            &transcript,
+            "{\"type\": \"assistant\", \"message\": {\"id\": \"m1\", \"model\": \"m\", \"usage\": {\"input_tokens\": 18, \"output_tokens\": 100, \"cache_read_input_tokens\": 1000, \"cache_creation_input_tokens\": 50}}}\n{broken\n",
+        )
+        .unwrap();
+        let usage = extract(&make_run(claude_launched(&profile), 1, CREATED), ONE, temp.path());
+        assert_eq!(usage.source, "claude_transcript");
+        assert_eq!(usage.input_tokens, Some(18 + 1000 + 50));
+        assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
+    }
+
+    #[test]
+    fn codex_completed_turn_then_failed_falls_back_to_rollout() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let native = codex_native();
+        write_jsonl(
+            &temp.path().join("events.jsonl"),
+            &[
+                json!({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 60, "cache_write_input_tokens": 30, "output_tokens": 10}}),
+                json!({"type": "turn.failed"}),
+            ],
+        );
+        // With a rollout, the earlier turn.completed no longer suppresses the fallback.
+        write_rollout(
+            home.path(),
+            CREATED,
+            "t-1",
+            &[
+                json!({"type": "turn_context", "payload": {"model": "azure_ai/gpt-6.3-astra"}}),
+                json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
+                    "input_tokens": 250, "cached_input_tokens": 150, "cache_write_input_tokens": 45, "output_tokens": 25,
+                }}}}),
+            ],
+        );
+        let usage = codex(&ctx(temp.path(), 1, &[], CREATED), Some(&native), home.path());
+        assert_eq!(usage.source, "codex_rollout");
+        assert_eq!(usage.input_tokens, Some(250));
+        assert_eq!(usage.unknown_reason, None);
+        // Without a rollout, the valid turn is kept only as an explicitly partial lower bound.
+        let home = tempfile::tempdir().unwrap();
+        let usage = codex(&ctx(temp.path(), 1, &[], CREATED), Some(&native), home.path());
+        assert_eq!(usage.source, "codex_events");
+        assert_eq!(usage.input_tokens, Some(100));
+        assert_eq!(usage.unknown_reason.as_deref(), Some("incomplete_codex_stream"));
+    }
+
+    #[test]
+    fn codex_rollout_resume_without_new_token_count_is_unknown() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let native = codex_native();
+        let prior = [prior_entry(1, 100, 10, 60, 30, None)];
+        // The resume died before any new token count: the rollout still shows attempt 1's total.
+        write_rollout(
+            home.path(),
+            CREATED,
+            "t-1",
+            &[json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
+                "input_tokens": 100, "cached_input_tokens": 60, "cache_write_input_tokens": 30, "output_tokens": 10,
+            }}}})],
+        );
+        let usage = codex(&ctx(temp.path(), 2, &prior, CREATED), Some(&native), home.path());
+        assert_eq!(usage.source, "codex_rollout");
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.unknown_reason.as_deref(), Some("no_attempt_usage_in_rollout"));
+        // No new turn_context either: the earlier attempt's model is not attributed.
+        assert_eq!(usage.effective_model, None);
+        // A new turn_context beyond the prior attempts belongs to this attempt and may set the model.
+        write_rollout(
+            home.path(),
+            CREATED,
+            "t-1",
+            &[
+                json!({"type": "turn_context", "payload": {"model": "old/model"}}),
+                json!({"type": "turn_context", "payload": {"model": "new/model"}}),
+                json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
+                    "input_tokens": 100, "cached_input_tokens": 60, "cache_write_input_tokens": 30, "output_tokens": 10,
+                }}}}),
+            ],
+        );
+        let usage = codex(&ctx(temp.path(), 2, &prior, CREATED), Some(&native), home.path());
+        assert_eq!(usage.unknown_reason.as_deref(), Some("no_attempt_usage_in_rollout"));
+        assert_eq!(usage.effective_model.as_deref(), Some("new/model"));
+    }
+
+    #[test]
+    fn delta_rejects_cache_counters_exceeding_input() {
+        // The Astra table: componentwise monotonic, but the delta reports 30 cached of 10 input.
+        let prior = [prior_entry(1, 100, 10, 20, 0, None)];
+        let c = ctx(Path::new("."), 2, &prior, CREATED);
+        let cumulative = Totals { input: 110, output: 15, cache_read: 50, cache_write: 0 };
+        assert_eq!(c.delta(cumulative), Err("inconsistent_usage_totals"));
+        // A prior attempt marked partial is never an exact baseline.
+        let mut partial = prior_entry(1, 100, 10, 20, 0, None);
+        partial.unknown_reason = Some("partial_checkpoint_only".into());
+        let prior = [partial];
+        let c = ctx(Path::new("."), 2, &prior, CREATED);
+        let cumulative = Totals { input: 110, output: 15, cache_read: 20, cache_write: 0 };
+        assert_eq!(c.delta(cumulative), Err("missing_prior_attempt_baseline"));
+    }
+
+    #[test]
+    fn vibe_export_with_subagents_marks_excludes_subagent_usage() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut export = finished_export();
+        export["subagents"] =
+            json!([{"session_id": "sub-1", "usage": {"input_tokens": 50000, "output_tokens": 100}, "cost_usd": 1.5}]);
+        write_vibe_export(temp.path(), "", export);
+        let usage = extract(&make_run(vibe_launched(), 1, CREATED), ONE, temp.path());
+        assert_eq!(usage.source, "vibe_export");
+        // Root counters and cost are kept, but the entry is never marked complete.
+        assert_eq!(usage.input_tokens, Some(692309));
+        assert_eq!(usage.cost_usd, Some(2.987676));
+        assert_eq!(usage.unknown_reason.as_deref(), Some("excludes_subagent_usage"));
+        // An empty subagents list leaves the entry complete.
+        let mut export = finished_export();
+        export["subagents"] = json!([]);
+        write_vibe_export(temp.path(), "", export);
+        let usage = extract(&make_run(vibe_launched(), 1, CREATED), ONE, temp.path());
+        assert_eq!(usage.unknown_reason, None);
+    }
+
+    #[test]
+    fn vibe_export_cache_counters_exceeding_input_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        write_vibe_export(
+            temp.path(),
+            "",
+            json!({
+                "outcome": "finished",
+                "usage": {"input_tokens": 10, "output_tokens": 5, "cached_input_tokens": 30},
+                "cost_usd": 0.0, "config": null,
+            }),
+        );
+        let usage = extract(&make_run(vibe_launched(), 1, CREATED), ONE, temp.path());
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.unknown_reason.as_deref(), Some("inconsistent_usage_totals"));
     }
 }
