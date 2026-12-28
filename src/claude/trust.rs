@@ -5,7 +5,7 @@
 //! whenever a profile directory is set (even `$HOME/.claude`). Herder seeds
 //! only `{"hasTrustDialogAccepted": true}` for a managed worktree whose
 //! canonical source repo is already trusted in the same profile, preserves
-//! every other key and the file mode, and revokes exactly the seeded key on
+//! every other key and the file mode, and revokes exactly that flag on
 //! `herder clean`. The advisory `claude-trust.lock` is always taken last,
 //! after `claude-worker.lock`, `run.lock` and `claude-launch.lock`.
 
@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 use std::{
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -48,13 +48,17 @@ fn lock_store(store_root: &Path) -> Result<fs::File> {
 }
 
 /// Ok(None) when the store does not exist; Err when it is unreadable or malformed.
+/// The stamp comes from the same open handle the bytes are read from, so it always
+/// describes the exact content that was read.
 fn read_store(path: &Path) -> Result<Option<(Map<String, Value>, Stamp)>> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let meta = file.metadata().with_context(|| format!("stat {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).with_context(|| format!("read {}", path.display()))?;
     let map: Map<String, Value> =
         serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
     Ok(Some((map, stamp(&meta))))
@@ -73,7 +77,11 @@ fn write_store(path: &Path, map: &Map<String, Value>, read: Stamp) -> Result<boo
         return Ok(false);
     }
     temp.persist(path)?;
-    fs::File::open(parent)?.sync_all()?;
+    // The mutation is committed once persist succeeds; a parent-dir sync failure after
+    // that is logged, not returned, so callers never drop ownership of committed trust.
+    if let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+        eprintln!("herder: sync {}: {error} (trust mutation already committed)", parent.display());
+    }
     Ok(true)
 }
 
@@ -157,23 +165,31 @@ pub fn seed_for_managed_worktree(
     no(format!("{} kept changing; rerun the dispatch", trust_file.display()))
 }
 
-/// Remove only the seeded `projects[<worktree>]` key; idempotent when the store or
-/// key is already absent. Never touches any other project or top-level key.
+/// Remove only the seeded `hasTrustDialogAccepted` flag from `projects[<worktree>]`,
+/// dropping the project key only when the flag was its last key; idempotent when the
+/// store, key, or flag is already absent. Never touches other keys or projects, and
+/// never deletes a subsequent explicit `false` refusal.
 pub fn revoke_seeded(store_root: &Path, trust_file: &Path, worktree: &Path) -> Result<()> {
-    // The worktree may already be deleted; run.repo was recorded canonical, so the
-    // literal path is still the seeded key when canonicalization now fails.
-    let worktree = fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
-    let Ok(worktree_key) = key(&worktree) else { return Ok(()) };
+    // run.repo was recorded canonical at worktree creation; revoke by that exact key
+    // and never re-canonicalize a path that may since have been removed or replaced.
+    let Ok(worktree_key) = key(worktree) else { return Ok(()) };
     let _lock = lock_store(store_root)?;
     for _ in 0..3 {
         let Some((mut map, read)) = read_store(trust_file)? else { return Ok(()) };
-        let removed = map
-            .get_mut("projects")
-            .and_then(Value::as_object_mut)
-            .and_then(|projects| projects.remove(&worktree_key))
-            .is_some();
-        if !removed {
-            return Ok(());
+        let Some(projects) = map.get_mut("projects").and_then(Value::as_object_mut) else { return Ok(()) };
+        let drop_key = match projects.get_mut(&worktree_key).and_then(Value::as_object_mut) {
+            Some(project) => {
+                // Only the seeded `true` is ours to remove; a later `false` is the user's.
+                if project.get("hasTrustDialogAccepted") != Some(&Value::Bool(true)) {
+                    return Ok(());
+                }
+                project.remove("hasTrustDialogAccepted");
+                project.is_empty()
+            }
+            None => return Ok(()),
+        };
+        if drop_key {
+            projects.remove(&worktree_key);
         }
         if write_store(trust_file, &map, read)? {
             return Ok(());
@@ -410,5 +426,80 @@ mod tests {
         fs::remove_file(&f.trust_file).unwrap();
         revoke_seeded(&f.store, &f.trust_file, &f.worktree).unwrap();
         assert!(!f.trust_file.exists());
+    }
+
+    #[test]
+    fn seed_retains_ownership_when_the_postpersist_directory_sync_fails() {
+        let f = Fixture::new();
+        f.write_store(f.trusted_source());
+        // Writable and searchable but not readable: the atomic rename still commits,
+        // while opening the directory for the post-persist sync fails with EACCES.
+        fs::set_permissions(&f.profile, fs::Permissions::from_mode(0o300)).unwrap();
+        let outcome = f.seed();
+        fs::set_permissions(&f.profile, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(outcome, Ok(SeedOutcome::Seeded(_))), "expected Seeded");
+        assert_eq!(f.read()["projects"][f.worktree_key()], json!({ "hasTrustDialogAccepted": true }));
+    }
+
+    #[test]
+    fn revoke_removes_only_the_seeded_flag_and_preserves_other_project_keys() {
+        let f = Fixture::new();
+        let mut projects = Map::new();
+        projects.insert(f.source_key(), json!({ "hasTrustDialogAccepted": true }));
+        projects.insert(f.worktree_key(), json!({ "allowedTools": ["Read"] }));
+        f.write_store(Value::Object(projects));
+        assert!(matches!(f.seed(), Ok(SeedOutcome::Seeded(_))));
+
+        revoke_seeded(&f.store, &f.trust_file, &f.worktree).unwrap();
+        let stored = f.read();
+        assert_eq!(stored["projects"][f.worktree_key()], json!({ "allowedTools": ["Read"] }));
+        assert_eq!(stored["projects"][f.source_key()]["hasTrustDialogAccepted"], json!(true));
+        assert_eq!(stored["unknownTop"], json!({ "keep": [1, 2] }));
+    }
+
+    #[test]
+    fn revoke_preserves_a_subsequent_explicit_refusal() {
+        let f = Fixture::new();
+        f.write_store(f.trusted_source());
+        assert!(matches!(f.seed(), Ok(SeedOutcome::Seeded(_))));
+        let mut stored = f.read();
+        stored["projects"][f.worktree_key()]["hasTrustDialogAccepted"] = json!(false);
+        fs::write(&f.trust_file, stored.to_string()).unwrap();
+        let before = fs::read(&f.trust_file).unwrap();
+
+        revoke_seeded(&f.store, &f.trust_file, &f.worktree).unwrap();
+        assert_eq!(fs::read(&f.trust_file).unwrap(), before, "an explicit false must survive revocation");
+        assert_eq!(f.read()["projects"][f.worktree_key()]["hasTrustDialogAccepted"], json!(false));
+    }
+
+    #[test]
+    fn revoke_drops_a_herder_created_project_key_once_its_only_flag_is_removed() {
+        let f = Fixture::new();
+        f.write_store(f.trusted_source());
+        assert!(matches!(f.seed(), Ok(SeedOutcome::Seeded(_))));
+        assert_eq!(f.read()["projects"][f.worktree_key()], json!({ "hasTrustDialogAccepted": true }));
+
+        revoke_seeded(&f.store, &f.trust_file, &f.worktree).unwrap();
+        let stored = f.read();
+        assert!(stored["projects"].get(f.worktree_key()).is_none(), "{stored}");
+        assert_eq!(stored["projects"][f.source_key()]["hasTrustDialogAccepted"], json!(true));
+    }
+
+    #[test]
+    fn revoke_uses_the_recorded_key_even_when_the_path_now_resolves_elsewhere() {
+        let f = Fixture::new();
+        f.write_store(f.trusted_source());
+        assert!(matches!(f.seed(), Ok(SeedOutcome::Seeded(_))));
+        // The worktree is gone and a symlink at the same path now resolves elsewhere;
+        // revocation must still remove the exact recorded key, not the new resolution.
+        fs::remove_dir_all(&f.worktree).unwrap();
+        let elsewhere = f.root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &f.worktree).unwrap();
+
+        revoke_seeded(&f.store, &f.trust_file, &f.worktree).unwrap();
+        let stored = f.read();
+        assert!(stored["projects"].get(f.worktree_key()).is_none(), "{stored}");
+        assert_eq!(stored["projects"][f.source_key()]["hasTrustDialogAccepted"], json!(true));
     }
 }

@@ -207,3 +207,43 @@ fn no_inherit_trust_skips_seeding_and_validates_cleanly() {
     let rejected = f.dispatch("codex", &["--worktree", "--no-inherit-trust"], 2);
     assert_eq!(rejected["data"]["message"], json!("--no-inherit-trust applies only to Claude"));
 }
+
+#[test]
+fn clean_retries_a_failed_revocation_and_never_reports_it_as_done() {
+    let f = Fixture::new();
+    claude_worktree_stub(&f);
+    let file = write_trust(&f, None, trusted_source(&f));
+    let dispatched = f.dispatch("claude", &["--worktree"], 0);
+    let id = dispatched["data"]["run_id"].as_str().unwrap().to_owned();
+    let record = f.record(&id);
+    let worktree_key = worktree_key(&record);
+    let repo_key = fs::canonicalize(&f.repo).unwrap().to_str().unwrap().to_owned();
+    fs::write(f.skills.join("settled"), "").unwrap();
+
+    // A malformed store makes revocation fail after the worktree removal committed.
+    fs::write(&file, "not json").unwrap();
+    let failed = f.call(&["clean", &id], 1);
+    assert!(failed["error"].as_str().unwrap().contains("parse"), "{failed}");
+    let record = f.record(&id);
+    assert_eq!(record["worktree_managed"], json!(false));
+    assert_eq!(record["claude_trust_file"], json!(file));
+    assert!(!PathBuf::from(record["repo"].as_str().unwrap()).exists());
+
+    // Restoring the store lets a second clean retry the revocation to completion.
+    let mut projects = trusted_source(&f);
+    projects.as_object_mut().unwrap().insert(worktree_key.clone(), json!({ "hasTrustDialogAccepted": true }));
+    write_trust(&f, None, projects);
+    let cleaned = f.call(&["clean", &id], 0);
+    assert_eq!(cleaned["data"]["run"]["worktree_managed"], json!(false));
+    let stored = read_trust(&file);
+    assert!(stored["projects"].get(&worktree_key).is_none(), "{stored}");
+    assert_eq!(stored["projects"][repo_key.as_str()]["hasTrustDialogAccepted"], json!(true));
+    assert_eq!(stored["projects"][repo_key.as_str()]["allowedTools"], json!(["Bash"]));
+    assert_eq!(stored["unknownTop"], json!({ "keep": [1, 2] }));
+    assert!(f.record(&id).get("claude_trust_file").is_none());
+
+    // A third clean is a no-op again.
+    let before = fs::read(&file).unwrap();
+    f.call(&["clean", &id], 0);
+    assert_eq!(fs::read(&file).unwrap(), before);
+}

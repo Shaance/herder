@@ -181,10 +181,10 @@ fn handle_clean(store: &Store, selector: &str) -> Result<(Output, i32)> {
         return Ok((Output::Message(format!("run {} does not have a managed worktree", run.id)), 2));
     };
     let observation = runs::observe(&mut run, Some(&guard.locked));
-    if !wt.active {
+    if !wt.active && wt.claude_trust_file.is_none() {
         return Ok((Output::Run { run: Box::new(run), observation, detail: RunDetail::Clean { removed: false } }, 0));
     }
-    if matches!(observation.state(), State::Starting | State::Running | State::Blocked | State::Unknown) {
+    if wt.active && matches!(observation.state(), State::Starting | State::Running | State::Blocked | State::Unknown) {
         return Ok((
             Output::Message(format!(
                 "cannot clean worktree for run {} in state {}; stop it or wait for it to settle first",
@@ -194,16 +194,19 @@ fn handle_clean(store: &Store, selector: &str) -> Result<(Output, i32)> {
             2,
         ));
     }
-    crate::worktree::remove(&wt.source_repo, &run.repo)?;
-    if let Some(trust_file) = wt.claude_trust_file.clone() {
-        match crate::claude::trust::revoke_seeded(store.root(), &trust_file, &run.repo) {
-            Ok(()) => run.worktree.set_claude_trust_file(None),
-            Err(error) => eprintln!("herder: revoke seeded Claude trust for run {}: {error:#}", run.id),
-        }
+    if wt.active {
+        crate::worktree::remove(&wt.source_repo, &run.repo)?;
+        run.worktree.mark_removed();
+        guard.locked.save(&run)?;
     }
-    run.worktree.mark_removed();
-    guard.locked.save(&run)?;
-    Ok((Output::Run { run: Box::new(run), observation, detail: RunDetail::Clean { removed: true } }, 0))
+    if let Some(trust_file) = wt.claude_trust_file.clone() {
+        // Revocation retries on every clean until it succeeds; a failure keeps the
+        // ownership recorded and fails the command so cleanup is never reported done.
+        crate::claude::trust::revoke_seeded(store.root(), &trust_file, &run.repo)?;
+        run.worktree.set_claude_trust_file(None);
+        guard.locked.save(&run)?;
+    }
+    Ok((Output::Run { run: Box::new(run), observation, detail: RunDetail::Clean { removed: wt.active } }, 0))
 }
 
 pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
