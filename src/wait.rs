@@ -13,6 +13,16 @@ Produce your final report now summarizing: (1) completed work and verified evide
 
 const VIBE_NATIVE_LIMIT_BUFFER: Duration = Duration::from_secs(10);
 
+// Poll interval ramp: react within 200ms of any change, back off to the 5s steady
+// state while nothing moves. Resets to the first step on every observed change.
+const WAIT_POLL_RAMP: [Duration; 5] = [
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+
 #[derive(Clone, Copy)]
 pub(crate) struct SoftDeadline {
     pub soft_after: Duration,
@@ -207,7 +217,8 @@ fn update_claude_registration(
     observation: &Observation,
     refreshed: bool,
     dir: &Path,
-) {
+    eligible: &mut bool,
+) -> bool {
     let confirmed = match &run.launch {
         Launch::Launched {
             native: Native::Claude(native @ ClaudeNative { id, session_id, .. }),
@@ -215,14 +226,23 @@ fn update_claude_registration(
         } if !id.is_empty() && !session_id.is_empty() => Some(native),
         _ => None,
     };
+    let mut changed = false;
     if let Some(WaitRegistration::Claude { resume, repo, native }) = registration {
         if run.repo != *repo
             || confirmed != Some(native)
             || matches!(observation.cause(), Some(UnknownCause::IdentityMismatch))
         {
             resume.set_eligible(false);
+            if *eligible {
+                *eligible = false;
+                changed = true;
+            }
         } else if refreshed && observation.state() == State::Running {
             resume.set_eligible(true);
+            if !*eligible {
+                *eligible = true;
+                changed = true;
+            }
         }
     }
     if refreshed
@@ -236,7 +256,12 @@ fn update_claude_registration(
             repo: run.repo.clone(),
             native: native.clone(),
         });
+        if registration.is_some() {
+            *eligible = true;
+            changed = true;
+        }
     }
+    changed
 }
 
 fn next_sleep(
@@ -316,6 +341,7 @@ pub(crate) fn wait(
         None
     };
     let (pinned, mut registration) = replay.unzip();
+    let mut eligible = false;
     let (observed_store, source) = pinned.as_ref().map_or((store, source), |pinned| (pinned, ScriptSource::Embedded));
     let started = Instant::now();
     let timeout = Duration::from_secs(timeout);
@@ -327,7 +353,8 @@ pub(crate) fn wait(
     } else {
         None
     };
-    let interval = if repo.is_some() { Duration::from_secs(5).min(timeout / 3) } else { Duration::from_secs(5) };
+    let max_interval = if repo.is_some() { Duration::from_secs(5).min(timeout / 3) } else { Duration::from_secs(5) };
+    let mut ramp = 0usize;
     let mut previous = vec![None; ids.len()];
     let mut reported = vec![None; ids.len()];
     let mut phases: Vec<DeadlinePhase> = (0..ids.len()).map(|_| DeadlinePhase::Normal).collect();
@@ -335,6 +362,7 @@ pub(crate) fn wait(
     loop {
         let mut data = Vec::with_capacity(ids.len());
         let (mut settled, mut finished, mut unknown) = (0, 0, false);
+        let mut changed = false;
         for (index, id) in ids.iter().enumerate() {
             // The guard is dropped at the end of this iteration, before sleeping.
             let (locked, mut run) = observed_store.read_for_observation(id, repo, None)?.ok_or(ScopedNotFound)?;
@@ -346,10 +374,12 @@ pub(crate) fn wait(
             }
             let dir = observed_store.dir(id);
             if matches!(registration, Some(WaitRegistration::AwaitingClaude(_) | WaitRegistration::Claude { .. })) {
-                update_claude_registration(&mut registration, &run, &observation, refreshed, &dir);
+                changed |=
+                    update_claude_registration(&mut registration, &run, &observation, refreshed, &dir, &mut eligible);
             }
             let state = observation.state();
             if previous[index] != Some(state) {
+                changed = true;
                 if !json_output {
                     crate::render::wait_progress(&run, state);
                 }
@@ -370,6 +400,7 @@ pub(crate) fn wait(
                 {
                     eprintln!("{id} attempt {attempt}: report available at {}", path.escape_debug());
                     reported[index] = Some(attempt);
+                    changed = true;
                 }
             }
             settled += usize::from(matches!(state, State::Finished | State::Failed | State::Stopped | State::Blocked));
@@ -381,6 +412,12 @@ pub(crate) fn wait(
         // A status query can time out under load; only an unknown that outlasts the wait is reported.
         let remaining = timeout.saturating_sub(started.elapsed());
         if !met && !remaining.is_zero() {
+            let interval = if soft_deadline.is_some() {
+                max_interval
+            } else {
+                ramp = if changed { 0 } else { (ramp + 1).min(WAIT_POLL_RAMP.len() - 1) };
+                WAIT_POLL_RAMP[ramp].min(max_interval)
+            };
             let sleep = next_sleep(interval, remaining, soft_deadline, &phases, started);
             std::thread::sleep(sleep);
             if deadline.is_none_or(|end| Instant::now() < end) {

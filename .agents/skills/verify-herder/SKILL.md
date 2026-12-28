@@ -6,7 +6,7 @@ verified_paths:
   - src/writer_slot.rs
   - src/runs.rs
   - src/dispatch.rs
-sync_commit: e13f5493736f53a0da9c40ef6120670b67fee3e3
+sync_commit: b0fe913
 ---
 
 # Verify Herder's protected work-order lifecycle
@@ -58,7 +58,7 @@ mirrors in a `src/<file>.rs:<line>` comment. Compare the diff against those:
 | `CheckoutAvailable` | `guard.rs:117-146` (`require_available`) |
 | `Completed` | `guard.rs:269-283` (`protected_completion`) |
 | `VerifyStarts`, `VerifyEnds` | `handlers.rs:131-133`, `guard.rs:222-265` (`verify`) |
-| `Resume` | `runs.rs:436-439` (protected resume refusal), `runs.rs:421-550` |
+| `Resume` | `runs.rs:439-442` (protected resume refusal), `runs.rs:424-553` |
 | `LaunchAttempt`, `WorkerConfirmed` | `domain.rs:660-675` (`launch_attempt`, `confirm_identity`) |
 | Protected = direct Codex, no worktree | `dispatch/args.rs:108-114` |
 

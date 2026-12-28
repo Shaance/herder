@@ -105,7 +105,7 @@ WorkerConfirmed(r) ==
     /\ UNCHANGED <<owner, receipt, verifier, accepted>>
 
 \* The Codex worker exits: with turn.completed, or failed, or stopped by
-\* `herder stop` (src/runs.rs:296-356).
+\* `herder stop` (src/runs.rs:296-359).
 WorkerFinishes(r) ==
     /\ worker[r] = "working"
     /\ worker' = [worker EXCEPT ![r] = "finished"]

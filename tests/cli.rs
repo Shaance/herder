@@ -1191,8 +1191,7 @@ fn only_supported_waits_register_on_their_controlling_terminal() {
     assert!(out.status.success(), "{out:?}");
 }
 
-#[test]
-fn claude_wait_registers_only_after_a_fresh_worker_match() {
+fn claude_wait_scenario(scenario: &str) {
     let f = Fixture::new();
     let name = "Claude worker monitor";
     let session = "8347a7ea-43e1-4b81-a8a2-b5b68fb370a2";
@@ -1236,9 +1235,35 @@ test -z "${OSC7577_TOKEN+x}"
         .arg(env!("CARGO_BIN_EXE_herder"))
         .args([id, name])
         .arg(f.dir(id))
+        .arg(scenario)
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn claude_wait_cli_args_register_only_after_a_fresh_worker_match() {
+    claude_wait_scenario("cli_args");
+}
+
+#[test]
+fn claude_wait_mismatch_and_settled_never_register() {
+    claude_wait_scenario("mismatch_and_settled");
+}
+
+#[test]
+fn claude_wait_accepted_promotion_registers_after_a_fresh_match() {
+    claude_wait_scenario("accepted_promotion");
+}
+
+#[test]
+fn claude_wait_lock_withdraw_recover_finish() {
+    claude_wait_scenario("lock_withdraw_recover_finish");
+}
+
+#[test]
+fn claude_wait_sigint_clears_the_registration() {
+    claude_wait_scenario("sigint_clear");
 }
 
 #[test]
