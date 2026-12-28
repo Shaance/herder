@@ -400,6 +400,7 @@ pub(crate) fn wait(
                 {
                     eprintln!("{id} attempt {attempt}: report available at {}", path.escape_debug());
                     reported[index] = Some(attempt);
+                    changed = true;
                 }
             }
             settled += usize::from(matches!(state, State::Finished | State::Failed | State::Stopped | State::Blocked));
@@ -411,8 +412,13 @@ pub(crate) fn wait(
         // A status query can time out under load; only an unknown that outlasts the wait is reported.
         let remaining = timeout.saturating_sub(started.elapsed());
         if !met && !remaining.is_zero() {
-            ramp = if changed { 0 } else { (ramp + 1).min(WAIT_POLL_RAMP.len() - 1) };
-            let sleep = next_sleep(WAIT_POLL_RAMP[ramp].min(max_interval), remaining, soft_deadline, &phases, started);
+            let interval = if soft_deadline.is_some() {
+                max_interval
+            } else {
+                ramp = if changed { 0 } else { (ramp + 1).min(WAIT_POLL_RAMP.len() - 1) };
+                WAIT_POLL_RAMP[ramp].min(max_interval)
+            };
+            let sleep = next_sleep(interval, remaining, soft_deadline, &phases, started);
             std::thread::sleep(sleep);
             if deadline.is_none_or(|end| Instant::now() < end) {
                 continue;

@@ -74,10 +74,9 @@ jobs:
         with:
           filters: |
             macos:
-              - 'src/claude/release.rs'
-              - 'src/cli.rs'
-              - 'src/handlers.rs'
-              - 'tests/cli.rs'
+              - 'src/**'
+              - 'mcp/**'
+              - 'tests/**'
               - 'packaging/**'
               - 'Cargo.toml'
               - 'Cargo.lock'

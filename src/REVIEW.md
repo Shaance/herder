@@ -2,8 +2,8 @@
 
 ## Locking
 
-- Acquisition order: writer slot -> `claude-worker.lock` -> `run.lock`; guards
-  drop in reverse. Never invert it.
+- Acquisition order when combined: writer slot -> `claude-worker.lock` ->
+  `run.lock` (never invert; protected verification releases the slot early).
 - `claude-launch.lock` serializes simultaneous `claude --bg` launches; release
   holds the lifecycle lock through exit, never `run.lock`.
 
