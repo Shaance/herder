@@ -7,7 +7,7 @@ use crate::{
     process::{self, Script},
     store::{RunId, Store, timestamp},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::Metadata,
@@ -33,8 +33,9 @@ pub enum VerifyDeadline {
 }
 
 impl VerifyDeadline {
-    pub fn command_only_after(secs: u64) -> Self {
-        Self::CommandOnly(Instant::now() + Duration::from_secs(secs))
+    pub fn command_only_after(secs: u64) -> Result<Self> {
+        let end = Instant::now().checked_add(Duration::from_secs(secs)).context("verify timeout is too large")?;
+        Ok(Self::CommandOnly(end))
     }
 
     fn instant(self) -> Instant {
@@ -156,12 +157,12 @@ pub fn run_detailed(
     let mut skipped = false;
     for (command, mut cmd) in jobs {
         cmd.current_dir(&run.repo);
-        if let Some(VerifyDeadline::CommandOnly(end)) = deadline
-            && Instant::now() >= end
-        {
-            // A standalone --timeout stops running commands once its budget is spent.
+        if matches!(deadline, Some(VerifyDeadline::CommandOnly(end)) if Instant::now() >= end) {
+            // A standalone --timeout stops running commands once its budget is spent, but every
+            // requested command stays in the receipt so later implicit reuse keeps the full list.
             skipped = true;
-            break;
+            commands.push(Check { command, exit_code: None, output: "skipped after timeout".into() });
+            continue;
         }
         let result = match deadline {
             Some(VerifyDeadline::Overall(end)) => {

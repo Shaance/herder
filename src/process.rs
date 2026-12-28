@@ -5,6 +5,7 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicI32, Ordering},
     time::{Duration, Instant},
 };
 
@@ -103,6 +104,66 @@ fn bounded_output_bytes(cmd: &mut Command, deadline: Instant) -> Result<(Option<
 /// Grace period between SIGTERM and SIGKILL when terminating a verification command's process group.
 const VERIFY_COMMAND_GRACE: Duration = Duration::from_secs(2);
 
+static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn note_signal(signum: libc::c_int) {
+    RECEIVED_SIGNAL.store(signum, Ordering::SeqCst);
+}
+
+fn received_signal() -> Option<libc::c_int> {
+    match RECEIVED_SIGNAL.load(Ordering::SeqCst) {
+        0 => None,
+        signum => Some(signum),
+    }
+}
+
+/// Catches SIGTERM and SIGINT while a verification command runs, recording the signal instead of
+/// killing Herder at once, so the command's own process group is terminated before Herder exits.
+/// Restores the previous handlers on drop.
+struct SignalGuard {
+    previous: [(libc::c_int, libc::sigaction); 2],
+}
+
+impl SignalGuard {
+    fn install() -> Self {
+        // SAFETY: a zeroed sigaction is valid; the handler and mask are set field by field below.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = note_signal as *const () as usize;
+        // SAFETY: `action.sa_mask` is a valid, zeroed signal set.
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        // SAFETY: a zeroed sigaction is a valid slot for the previous handler.
+        let mut previous: [(libc::c_int, libc::sigaction); 2] = [(0, unsafe { std::mem::zeroed() }); 2];
+        for (slot, signum) in previous.iter_mut().zip([libc::SIGTERM, libc::SIGINT]) {
+            slot.0 = signum;
+            // SAFETY: `action` is a valid plain handler (no SA_SIGINFO) and `slot.1` receives the
+            // previous action for that signal.
+            unsafe { libc::sigaction(signum, &action, &mut slot.1) };
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        for (signum, action) in &self.previous {
+            // SAFETY: restores the handler that was active before `install`.
+            unsafe { libc::sigaction(*signum, action, std::ptr::null_mut()) };
+        }
+    }
+}
+
+/// Exits by the signal Herder received, after the check's process group has been terminated, so
+/// the exit status matches an unhandled signal.
+fn reraise(signum: libc::c_int) -> ! {
+    // SAFETY: restores the default action and re-raises; `abort` is unreachable unless the
+    // signal is blocked.
+    unsafe {
+        libc::signal(signum, libc::SIG_DFL);
+        libc::raise(signum);
+    }
+    std::process::abort()
+}
+
 /// Runs a verification command in its own process group with unlinked stdio captures, so a
 /// grandchild holding the command's stdout or stderr can never hang the reader. At `deadline`
 /// the whole group receives SIGTERM, then SIGKILL after a grace period; a group that outlives
@@ -117,9 +178,13 @@ fn run_verify_command_with_grace(
     deadline: Option<Instant>,
     grace: Duration,
 ) -> Result<(Option<ExitStatus>, String)> {
+    if let Some(signum) = received_signal() {
+        reraise(signum);
+    }
     if let Some(deadline) = deadline {
         ensure!(Instant::now() < deadline, "command deadline elapsed");
     }
+    let _signals = SignalGuard::install();
     // Unlinked capture avoids pipe-reader hangs when a command leaves descendants behind.
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -132,14 +197,23 @@ fn run_verify_command_with_grace(
         .spawn()?;
     let pgid = libc::pid_t::try_from(child.id()).unwrap_or(0);
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
+        if let Some(signum) = received_signal() {
+            terminate_process_group(&mut child, pgid, grace)?;
+            reraise(signum);
         }
+        // The deadline is checked before collecting an exit status, so a command that finishes
+        // after it is never accepted as completed.
         if deadline.is_some_and(|end| Instant::now() >= end) {
             terminate_process_group(&mut child, pgid, grace)?;
             break None;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        let pause = deadline.map_or(Duration::from_millis(20), |end| {
+            Duration::from_millis(20).min(end.saturating_duration_since(Instant::now()))
+        });
+        std::thread::sleep(pause);
     };
     if status.is_some() && group_alive(pgid) {
         // The leader exited but left background descendants behind in its group.
@@ -147,6 +221,9 @@ fn run_verify_command_with_grace(
     }
     let mut text = String::from_utf8_lossy(&read_capture(&mut stdout)?).into_owned();
     text.push_str(&String::from_utf8_lossy(&read_capture(&mut stderr)?));
+    if let Some(signum) = received_signal() {
+        reraise(signum);
+    }
     Ok((status, text))
 }
 
@@ -364,5 +441,25 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3), "waited for the grandchild");
         let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         assert!(wait_for_death(pid), "grandchild {pid} outlived its leader");
+    }
+
+    #[test]
+    fn verify_command_finishing_after_the_deadline_is_never_accepted() {
+        // Each command exits two milliseconds after its deadline. The poll loop must check the
+        // deadline before collecting an exit status, so every run reports a timeout; accepting any
+        // of them means the deadline was checked after try_wait. Deadlines step by 1ms so the 20ms
+        // poll phase sweeps every alignment and cannot systematically miss the late exit.
+        for step in 1..20u64 {
+            let budget_ms = 100 + step;
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", &format!("sleep 0.{:03}", budget_ms + 2)]);
+            let (status, _) = run_verify_command_with_grace(
+                &mut cmd,
+                Some(Instant::now() + Duration::from_millis(budget_ms)),
+                Duration::from_millis(50),
+            )
+            .unwrap();
+            assert!(status.is_none(), "step {step}: a command that finished after the deadline was accepted");
+        }
     }
 }

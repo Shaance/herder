@@ -165,7 +165,7 @@ fn handle_verify(
         return Ok((Output::Message("verify requires --path when none were recorded at dispatch".into()), 2));
     }
     drop(locked);
-    let deadline = timeout.map(crate::verify::VerifyDeadline::command_only_after);
+    let deadline = timeout.map(crate::verify::VerifyDeadline::command_only_after).transpose()?;
     let summary = crate::verify::run_detailed(&mut run, paths, checks, baseline, ignores, store, &id, deadline)?;
     let code = i32::from(matches!(summary.fresh.verdict, Verdict::Fail));
     let locked = store.try_lock(&id)?;
