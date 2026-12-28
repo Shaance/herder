@@ -121,7 +121,11 @@ impl ScriptExecutor {
             .env_remove("REX_SESSION")
             .env_remove("REX_BLOCK")
             .env_remove("REX_SERVER");
-        if let Some(model) = &run.model {
+        // Vibe 3.2.9 exits 1 on --resume with --model ("--model only applies to a new session"),
+        // like the --thinking gate below; other executors still take --model on resume.
+        if let Some(model) = &run.model
+            && !(matches!(run.launch.target(), Target::Vibe) && previous.is_some())
+        {
             cmd.arg("--model").arg(model);
         }
         let effective_extra = run.effective_extra();

@@ -148,3 +148,51 @@ fn read_only_work_show_never_records_usage() {
     let status = f.call(&["status", &id], 0);
     assert_eq!(status["data"]["run"]["attempt_usage"][0]["source"], "vibe_export");
 }
+
+#[test]
+fn vibe_resume_omits_model_while_codex_resume_keeps_it() {
+    let f = Fixture::new();
+    let brief = f.root.join("brief.md");
+    let brief = brief.to_str().unwrap();
+    let vibe = f.dispatch("vibe", &["--model", "model-x"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    let launch_args = fs::read_to_string(f.state.join("launch-args")).unwrap();
+    assert!(launch_args.contains("--model\nmodel-x"), "{launch_args}");
+    f.status("exited", "COMPLETED");
+    f.call(&["resume", &vibe, "--brief", brief], 0);
+    let resume_args = fs::read_to_string(f.state.join("resume-args")).unwrap();
+    assert!(!resume_args.contains("--model"), "vibe resume must not pass --model: {resume_args}");
+
+    let codex = f.dispatch("codex", &["--model", "model-y"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.status("exited", "COMPLETED");
+    f.call(&["resume", &codex, "--brief", brief], 0);
+    let resume_args = fs::read_to_string(f.state.join("resume-args")).unwrap();
+    assert!(resume_args.contains("--model\nmodel-y"), "codex resume keeps --model: {resume_args}");
+}
+
+#[test]
+fn status_vibe_sh_handles_null_config_exports() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("run.pid"), "99999999").unwrap();
+    write_jsonl(
+        &dir.join("events.jsonl"),
+        &[json!({"type": "message", "role": "assistant", "content": [{"type": "text", "text": "hi"}]})],
+    );
+    fs::create_dir_all(dir.join("out")).unwrap();
+    fs::write(
+        dir.join("out/export.json"),
+        json!({
+            "outcome": "usage_error", "usage": null, "cost_usd": null, "config": null, "steps": null,
+            "error": {"message": "price limit reached"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/ai-skills/vibe-implementer/scripts/status_vibe.sh");
+    let out = Command::new("bash").arg(script).arg(dir).env("HERDER_STATUS_READ_ONLY", "1").output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "status_vibe.sh crashed on a null-config export: {stdout}{stderr}");
+    assert!(stdout.contains("route=unknown"), "{stdout}");
+    assert!(stdout.contains("verdict: FAILED (usage_error)"), "{stdout}");
+}

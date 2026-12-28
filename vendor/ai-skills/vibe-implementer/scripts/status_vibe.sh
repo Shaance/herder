@@ -73,8 +73,8 @@ if [[ ${HERDER_STATUS_READ_ONLY:-} != 1 && ! -s "$FINAL" ]]; then
 fi
 
 OUTCOME=$(jq -r '.outcome' "$EXPORT")
-ROUTE=$(jq -r '.config.active_model as $a | .config.models[$a] // {} | "\($a) name=\(.name) thinking=\(.thinking)"' "$EXPORT")
-THINKING=$(jq -r '.config.active_model as $a | .config.models[$a].thinking // "unknown"' "$EXPORT")
+ROUTE=$(jq -r '.config.active_model as $a | if $a == null then "unknown" else (((.config.models // {})[$a] // {}) | "\($a) name=\(.name) thinking=\(.thinking)") end' "$EXPORT")
+THINKING=$(jq -r '.config.active_model as $a | if $a == null then "unknown" else ((.config.models // {})[$a].thinking // "unknown") end' "$EXPORT")
 MODE=$(cat "$RUN_DIR/execution-mode" 2>/dev/null || echo unknown)
 echo "outcome=$OUTCOME route=$ROUTE mode=$MODE configured_default_agent=$(jq -r '.config.default_agent' "$EXPORT") steps=$(jq -r '.steps' "$EXPORT") tokens=$(jq -r '.usage.total_tokens' "$EXPORT") cost_usd=$(jq -r '.cost_usd' "$EXPORT")"
 if [[ -n "$EXPECT" && "$THINKING" != "$EXPECT" ]]; then
