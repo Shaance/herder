@@ -44,10 +44,7 @@ fn data(output: &Output) -> Value {
         Output::Ls { runs, summary, verification_summary } => {
             json!({"runs":runs,"summary":summary,"verification_summary":verification_summary})
         }
-        Output::Wait { runs, message, timed_out } => match timed_out {
-            Some(timed_out) => json!({"runs":runs,"message":message,"timed_out":timed_out}),
-            None => json!({"runs":runs,"message":message}),
-        },
+        Output::Wait { runs, message, timed_out } => json!({"runs":runs,"message":message,"timed_out":timed_out}),
         Output::Launch(launched) => launch_data(launched),
         Output::Replayed { run_id } => json!({"outcome":"replayed","run_id":run_id}),
         Output::GuardVerification(verification) => json!(verification),
@@ -77,6 +74,13 @@ fn data(output: &Output) -> Value {
             });
             if matches!(detail, RunDetail::Status { .. }) {
                 data["verification"] = json!(run.observed_verification());
+            }
+            if let RunDetail::Status { progress, .. } = detail {
+                data["progress"] = json!(progress);
+            }
+            if let RunDetail::Verify(summary) = detail {
+                data["verification"] = json!(summary.verification);
+                data["changed_files"] = json!(summary.changed_files);
             }
             if let RunDetail::Status { tail: Some(tail), .. } = detail {
                 data["tail"] = match tail {
@@ -235,7 +239,7 @@ fn human(output: &Output) {
             );
         }
         Output::Run { run, observation, detail } => match detail {
-            RunDetail::Status { dir, tail } => {
+            RunDetail::Status { dir, tail, .. } => {
                 let state_label = if run.accept_with.is_some() { "worker state" } else { "state" };
                 println!("{state_label}: {}", observation.state().as_str());
                 if let Some(cause) = observation.cause() {
@@ -309,11 +313,11 @@ fn human(output: &Output) {
                     observation.state().as_str()
                 );
             }
-            RunDetail::Verify(verification) => {
-                if let Some(id) = &verification.reused_from {
+            RunDetail::Verify(summary) => {
+                if let Some(id) = &summary.fresh.reused_from {
                     println!("checks: reused from {}", id.escape_debug());
                 }
-                print!("{}", verification_text(&run.name, verification, color));
+                print!("{}", verification_text(&run.name, &summary.fresh, color));
             }
             RunDetail::Stop => {
                 println!("{}: {}", run.id.escape_debug(), observation.state().as_str());

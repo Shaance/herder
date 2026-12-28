@@ -2,7 +2,7 @@ use super::*;
 use std::{
     ffi::OsStr,
     io::{BufRead, BufReader, Read},
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, process::ExitStatusExt},
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -131,7 +131,7 @@ fn wait_any_returns_first_settled_and_all_polls_until_every_run_settles() {
     for (index, id) in [&second, &first].iter().enumerate() {
         assert_eq!(
             any["data"]["runs"][index],
-            json!({"id":id,"name":id,"state":if index == 0 {"running"} else {"failed"},"report_path":f.dir(id).join("final.md")})
+            json!({"id":id,"name":id,"state":if index == 0 {"running"} else {"failed"},"attempt":1,"report_path":f.dir(id).join("final.md")})
         );
     }
     let mut child =
@@ -1642,4 +1642,197 @@ fn dispatch_worktree_launch_failure_preserves_worktree_managed_when_remove_fails
     let cleaned = f.call(&["clean", failed_id], 0);
     assert_eq!(cleaned["data"]["run"]["worktree_managed"], false, "{cleaned}");
     assert!(!wt_path.exists(), "worktree {} still exists after clean", wt_path.display());
+}
+
+#[test]
+fn verify_json_emits_top_level_verification_and_changed_files() {
+    let f = Fixture::new();
+    let id = f.dispatch("codex", &["--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.write_repo("src/worker.rs", "worker edit");
+    f.write_repo("src/my notes.txt", "spaced name");
+    f.status("exited", "COMPLETED");
+    let result = f.call(&["verify", &id, "--check", "true"], 0);
+    assert_eq!(result["data"]["verification"]["verdict"], "pass");
+    assert_eq!(result["data"]["verification"]["attempt"], 1);
+    assert_eq!(result["data"]["verification"]["checks"][0]["command"], "baseline scope");
+    assert_eq!(result["data"]["changed_files"], json!(["src/my notes.txt", "src/worker.rs"]));
+    assert_eq!(result["data"]["run"]["verifications"][0]["verdict"], "pass");
+    assert_eq!(result["data"]["run"]["verifications"][0]["checks"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn verify_timeout_saves_failed_verdict_and_kills_the_check_group() {
+    let f = Fixture::new();
+    let id = f.dispatch("codex", &["--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.write_repo("src/worker.rs", "worker edit");
+    f.status("exited", "COMPLETED");
+    let started = Instant::now();
+    let result = f.call(
+        &[
+            "verify",
+            &id,
+            "--timeout",
+            "1",
+            "--check",
+            "sleep 30 & echo $! > \"$HERDER_STATE_DIR/grandchild.pid\"; wait",
+            "--check",
+            "touch \"$HERDER_STATE_DIR/second-check-ran\"",
+        ],
+        1,
+    );
+    assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+    assert_eq!(result["data"]["verification"]["verdict"], "fail");
+    let checks = result["data"]["verification"]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 4, "scope, evidence, the timed-out check and the skipped one: {checks:?}");
+    assert_eq!(checks[2]["exit_code"], Value::Null);
+    assert!(checks[2]["output"].as_str().unwrap().contains("command timed out"));
+    assert_eq!(checks[3]["exit_code"], Value::Null);
+    assert_eq!(checks[3]["output"], "skipped after timeout");
+    assert_eq!(f.record(&id)["verifications"][0]["verdict"], "fail");
+    assert!(!f.state.join("second-check-ran").exists(), "a check ran after the deadline");
+    let grandchild: libc::pid_t = fs::read_to_string(f.state.join("grandchild.pid")).unwrap().trim().parse().unwrap();
+    let reaped = (0..100).any(|_| {
+        if unsafe { libc::kill(grandchild, 0) } != 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        false
+    });
+    assert!(reaped, "grandchild {grandchild} outlived the timed-out check");
+}
+
+#[test]
+fn verify_timeout_keeps_unexecuted_commands_in_the_saved_receipt() {
+    let f = Fixture::new();
+    let id = f.dispatch("codex", &["--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.write_repo("src/worker.rs", "worker edit");
+    f.status("exited", "COMPLETED");
+    let result = f.call(&["verify", &id, "--timeout", "1", "--check", "sleep 30", "--check", "echo second"], 1);
+    for checks in [
+        result["data"]["verification"]["checks"].as_array().unwrap(),
+        result["data"]["run"]["verifications"][0]["checks"].as_array().unwrap(),
+    ] {
+        let commands: Vec<_> = checks.iter().map(|check| check["command"].as_str().unwrap()).collect();
+        assert_eq!(checks.len(), 4, "scope, evidence and both user commands: {checks:?}");
+        assert!(commands.contains(&"sleep 30"), "{commands:?}");
+        assert!(commands.contains(&"echo second"), "{commands:?}");
+        let skipped = checks.iter().find(|check| check["command"] == "echo second").unwrap();
+        assert_eq!(skipped["exit_code"], Value::Null);
+        assert_eq!(skipped["output"], "skipped after timeout");
+    }
+}
+
+#[test]
+fn verify_forwards_sigterm_to_the_running_check_group() {
+    let f = Fixture::new();
+    let id = f.dispatch("codex", &["--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.write_repo("src/worker.rs", "worker edit");
+    f.status("exited", "COMPLETED");
+    let mut herder = f
+        .cmd()
+        .arg("--json")
+        .args(["verify", &id, "--check", "echo $$ > \"$HERDER_STATE_DIR/check.pid\"; exec sleep 30"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid_file = f.state.join("check.pid");
+    for _ in 0..200 {
+        if pid_file.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let check: libc::pid_t = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    // SAFETY: signals only the herder child this test spawned.
+    assert_eq!(unsafe { libc::kill(herder.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    let status = herder.wait().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "herder did not exit by SIGTERM: {status:?}");
+    let reaped = (0..100).any(|_| {
+        if unsafe { libc::kill(check, 0) } != 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        false
+    });
+    assert!(reaped, "check process {check} survived herder's SIGTERM");
+}
+
+#[test]
+fn verify_kills_term_ignoring_descendant_within_outer_two_second_grace() {
+    let f = Fixture::new();
+    let id = f.dispatch("codex", &["--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.write_repo("src/worker.rs", "worker edit");
+    f.status("exited", "COMPLETED");
+    let mut herder = f
+        .cmd()
+        .arg("--json")
+        .args([
+            "verify",
+            &id,
+            "--check",
+            "trap '' TERM; (trap '' TERM; exec sleep 30) & echo $! > \"$HERDER_STATE_DIR/grandchild.pid\"; wait",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid_file = f.state.join("grandchild.pid");
+    for _ in 0..200 {
+        if pid_file.exists() && !fs::read_to_string(&pid_file).unwrap().trim().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let grandchild: libc::pid_t = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    let sent = std::time::Instant::now();
+    // SAFETY: signals only the herder child this test spawned.
+    assert_eq!(unsafe { libc::kill(herder.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    // Simulate Drover's 2s outer grace: Herder must escalate to SIGKILL and exit well before 1.8s.
+    let status = loop {
+        if let Some(status) = herder.try_wait().unwrap() {
+            break status;
+        }
+        if sent.elapsed() >= Duration::from_millis(1800) {
+            let _ = herder.kill();
+            let _ = herder.wait();
+            unsafe { libc::kill(grandchild, libc::SIGKILL) };
+            panic!("herder did not finish canceling TERM-ignoring descendant within 1.8s outer grace");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "herder did not exit by SIGTERM: {status:?}");
+    let reaped = (0..50).any(|_| {
+        if unsafe { libc::kill(grandchild, 0) } != 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        false
+    });
+    if !reaped {
+        unsafe { libc::kill(grandchild, libc::SIGKILL) };
+    }
+    assert!(reaped, "TERM-ignoring grandchild {grandchild} survived herder's SIGTERM");
+}
+
+#[test]
+fn verify_huge_timeout_returns_a_clean_error() {
+    let f = Fixture::new();
+    let id = f.dispatch("codex", &["--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.write_repo("src/worker.rs", "worker edit");
+    f.status("exited", "COMPLETED");
+    let result = f.call(&["verify", &id, "--timeout", "18446744073709551615", "--check", "true"], 1);
+    assert!(result["error"].as_str().unwrap().contains("too large"), "{result}");
+}
+
+#[test]
+fn verify_timeout_rejects_zero_and_conflicts_with_accept_with() {
+    let f = Fixture::new();
+    let id = f.dispatch("codex", &["--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.status("exited", "COMPLETED");
+    let zero = f.call(&["verify", &id, "--timeout", "0"], 2);
+    assert!(zero["error"].as_str().unwrap().contains("timeout"), "{zero}");
+    let conflict =
+        f.call(&["verify", &id, "--repo", ".", "--path", "src/", "--accept-with", "/bin/true", "--timeout", "5"], 2);
+    assert!(conflict["error"].as_str().unwrap().contains("accept-with"), "{conflict}");
 }

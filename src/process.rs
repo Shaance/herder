@@ -5,6 +5,7 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicI32, Ordering},
     time::{Duration, Instant},
 };
 
@@ -61,6 +62,14 @@ pub fn bounded_output(cmd: &mut Command, deadline: Instant) -> Result<(Option<Ex
     Ok((status, String::from_utf8_lossy(&stdout).into_owned(), String::from_utf8_lossy(&stderr).into_owned()))
 }
 
+fn read_capture(file: &mut std::fs::File) -> Result<Vec<u8>> {
+    let size = file.metadata()?.len();
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.take(size).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn bounded_output_bytes(cmd: &mut Command, deadline: Instant) -> Result<(Option<ExitStatus>, Vec<u8>, Vec<u8>)> {
     ensure!(Instant::now() < deadline, "command deadline elapsed");
     // Unlinked capture avoids pipe-reader hangs when a command leaves descendants behind.
@@ -89,14 +98,198 @@ fn bounded_output_bytes(cmd: &mut Command, deadline: Instant) -> Result<(Option<
         }
         std::thread::sleep(Duration::from_millis(20).min(remaining));
     };
-    let read_capture = |file: &mut std::fs::File| -> Result<Vec<u8>> {
-        let size = file.metadata()?.len();
-        file.rewind()?;
-        let mut bytes = Vec::new();
-        file.take(size).read_to_end(&mut bytes)?;
-        Ok(bytes)
-    };
     Ok((status, read_capture(&mut stdout)?, read_capture(&mut stderr)?))
+}
+
+/// Grace period between SIGTERM and SIGKILL when terminating a verification command's process group.
+const VERIFY_COMMAND_GRACE: Duration = Duration::from_secs(2);
+/// Shorter grace used when Herder itself receives SIGTERM/SIGINT, leaving margin inside an outer
+/// supervisor's own 2s SIGTERM->SIGKILL grace (such as Drover's) so resistant check groups are
+/// SIGKILL'd before Herder is killed.
+const VERIFY_CANCEL_GRACE: Duration = Duration::from_millis(500);
+
+static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn note_signal(signum: libc::c_int) {
+    RECEIVED_SIGNAL.store(signum, Ordering::SeqCst);
+}
+
+fn received_signal() -> Option<libc::c_int> {
+    match RECEIVED_SIGNAL.load(Ordering::SeqCst) {
+        0 => None,
+        signum => Some(signum),
+    }
+}
+
+/// Catches SIGTERM and SIGINT while a verification command runs, recording the signal instead of
+/// killing Herder at once, so the command's own process group is terminated before Herder exits.
+/// Restores the previous handlers on drop.
+struct SignalGuard {
+    previous: [(libc::c_int, libc::sigaction); 2],
+}
+
+impl SignalGuard {
+    fn install() -> Self {
+        // SAFETY: a zeroed sigaction is valid; the handler and mask are set field by field below.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = note_signal as *const () as usize;
+        // SAFETY: `action.sa_mask` is a valid, zeroed signal set.
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        // SAFETY: a zeroed sigaction is a valid slot for the previous handler.
+        let mut previous: [(libc::c_int, libc::sigaction); 2] = [(0, unsafe { std::mem::zeroed() }); 2];
+        for (slot, signum) in previous.iter_mut().zip([libc::SIGTERM, libc::SIGINT]) {
+            slot.0 = signum;
+            // SAFETY: `action` is a valid plain handler (no SA_SIGINFO) and `slot.1` receives the
+            // previous action for that signal.
+            unsafe { libc::sigaction(signum, &action, &mut slot.1) };
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        for (signum, action) in &self.previous {
+            // SAFETY: restores the handler that was active before `install`.
+            unsafe { libc::sigaction(*signum, action, std::ptr::null_mut()) };
+        }
+    }
+}
+
+/// Exits by the signal Herder received, after the check's process group has been terminated, so
+/// the exit status matches an unhandled signal.
+fn reraise(signum: libc::c_int) -> ! {
+    // SAFETY: restores the default action and re-raises; `abort` is unreachable unless the
+    // signal is blocked.
+    unsafe {
+        libc::signal(signum, libc::SIG_DFL);
+        libc::raise(signum);
+    }
+    std::process::abort()
+}
+
+/// Runs a verification command in its own process group with unlinked stdio captures, so a
+/// grandchild holding the command's stdout or stderr can never hang the reader. At `deadline`
+/// the whole group receives SIGTERM, then SIGKILL after a grace period; a group that outlives
+/// its leader on normal exit is terminated the same way. Returns the exit status (`None` on
+/// timeout) and the combined stdout + stderr captured so far.
+pub fn run_verify_command(cmd: &mut Command, deadline: Option<Instant>) -> Result<(Option<ExitStatus>, String)> {
+    run_verify_command_with_grace(cmd, deadline, VERIFY_COMMAND_GRACE)
+}
+
+fn run_verify_command_with_grace(
+    cmd: &mut Command,
+    deadline: Option<Instant>,
+    grace: Duration,
+) -> Result<(Option<ExitStatus>, String)> {
+    if let Some(signum) = received_signal() {
+        reraise(signum);
+    }
+    if let Some(deadline) = deadline {
+        ensure!(Instant::now() < deadline, "command deadline elapsed");
+    }
+    let _signals = SignalGuard::install();
+    // Unlinked capture avoids pipe-reader hangs when a command leaves descendants behind.
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = cmd
+        .env_remove(OSC7577_TOKEN)
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .process_group(0)
+        .spawn()?;
+    let pgid = libc::pid_t::try_from(child.id()).unwrap_or(0);
+    let status = loop {
+        if let Some(signum) = received_signal() {
+            terminate_process_group(&mut child, pgid, grace.min(VERIFY_CANCEL_GRACE))?;
+            reraise(signum);
+        }
+        // The deadline is checked before collecting an exit status, so a command that finishes
+        // after it is never accepted as completed.
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            terminate_process_group(&mut child, pgid, grace)?;
+            break None;
+        }
+        if let Some(status) = child.try_wait()? {
+            // Re-check after collecting status in case Herder was descheduled across the deadline.
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                if group_alive(pgid) {
+                    terminate_process_group(&mut child, pgid, grace)?;
+                }
+                break None;
+            }
+            break Some(status);
+        }
+        let pause = deadline.map_or(Duration::from_millis(20), |end| {
+            Duration::from_millis(20).min(end.saturating_duration_since(Instant::now()))
+        });
+        std::thread::sleep(pause);
+    };
+    if status.is_some() && group_alive(pgid) {
+        // The leader exited but left background descendants behind in its group.
+        terminate_process_group(&mut child, pgid, grace)?;
+    }
+    let mut text = String::from_utf8_lossy(&read_capture(&mut stdout)?).into_owned();
+    text.push_str(&String::from_utf8_lossy(&read_capture(&mut stderr)?));
+    if let Some(signum) = received_signal() {
+        reraise(signum);
+    }
+    Ok((status, text))
+}
+
+fn group_alive(pgid: libc::pid_t) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: signal zero only checks whether the process group exists.
+    let result = unsafe { libc::kill(-pgid, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Signals a whole process group: SIGTERM, up to `grace` for every member to exit, then SIGKILL.
+/// External cancellation arriving mid-grace shortens the remaining wait to `VERIFY_CANCEL_GRACE`
+/// so Herder escalates before an outer supervisor's own grace expires. Reaps the direct child
+/// either way and briefly waits for killed grandchildren to disappear.
+fn terminate_process_group(child: &mut std::process::Child, pgid: libc::pid_t, grace: Duration) -> Result<()> {
+    if pgid <= 0 {
+        return Ok(());
+    }
+    // SAFETY: the group id is the spawned child's own positive pid.
+    unsafe { libc::kill(-pgid, libc::SIGTERM) };
+    let mut deadline = Instant::now() + grace;
+    let mut shortened = false;
+    let mut alive = true;
+    loop {
+        let _ = child.try_wait()?;
+        if !group_alive(pgid) {
+            alive = false;
+            break;
+        }
+        if !shortened && received_signal().is_some() {
+            deadline = deadline.min(Instant::now() + VERIFY_CANCEL_GRACE);
+            shortened = true;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
+    }
+    if alive {
+        // SAFETY: same group id; SIGKILL cannot be caught or ignored.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    if alive {
+        // Init can lag reaping killed grandchildren; give the group a moment to disappear.
+        let reap_wait = if shortened { Duration::from_millis(200) } else { Duration::from_millis(500) };
+        let reap_deadline = Instant::now() + reap_wait;
+        while group_alive(pgid) && Instant::now() < reap_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(())
 }
 pub fn home() -> PathBuf {
     env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
@@ -223,5 +416,76 @@ mod tests {
         assert_eq!(stdout, "stdout");
         assert_eq!(stderr, "stderr");
         assert!(started.elapsed() < Duration::from_secs(4), "query waited for its descendant");
+    }
+
+    fn pid_exists(pid: libc::pid_t) -> bool {
+        // SAFETY: signal zero only checks whether the process exists.
+        (unsafe { libc::kill(pid, 0) }) == 0
+    }
+
+    fn wait_for_death(pid: libc::pid_t) -> bool {
+        (0..100).any(|_| {
+            if !pid_exists(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            false
+        })
+    }
+
+    #[test]
+    fn verify_command_timeout_kills_term_ignoring_grandchild_after_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        // The grandchild ignores SIGTERM, so only the post-grace SIGKILL removes it.
+        let script = format!("(trap '' TERM; exec sleep 30) & echo $! > '{}'; wait", pid_file.display());
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+        let started = Instant::now();
+        let (status, _) = run_verify_command_with_grace(
+            &mut cmd,
+            Some(Instant::now() + Duration::from_millis(300)),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert!(status.is_none(), "the hanging command reported an exit status");
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert!(wait_for_death(pid), "grandchild {pid} survived the timeout");
+    }
+
+    #[test]
+    fn verify_command_normal_exit_reaps_background_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > '{}'", pid_file.display());
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+        let started = Instant::now();
+        let (status, _) = run_verify_command_with_grace(&mut cmd, None, Duration::from_millis(100)).unwrap();
+        assert_eq!(status.map(|status| status.code()), Some(Some(0)));
+        assert!(started.elapsed() < Duration::from_secs(3), "waited for the grandchild");
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert!(wait_for_death(pid), "grandchild {pid} outlived its leader");
+    }
+
+    #[test]
+    fn verify_command_finishing_after_the_deadline_is_never_accepted() {
+        // Each command exits two milliseconds after its deadline. The poll loop must check the
+        // deadline before collecting an exit status, so every run reports a timeout; accepting any
+        // of them means the deadline was checked after try_wait. Deadlines step by 1ms so the 20ms
+        // poll phase sweeps every alignment and cannot systematically miss the late exit.
+        for step in 1..20u64 {
+            let budget_ms = 100 + step;
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", &format!("sleep 0.{:03}", budget_ms + 2)]);
+            let (status, _) = run_verify_command_with_grace(
+                &mut cmd,
+                Some(Instant::now() + Duration::from_millis(budget_ms)),
+                Duration::from_millis(50),
+            )
+            .unwrap();
+            assert!(status.is_none(), "step {step}: a command that finished after the deadline was accepted");
+        }
     }
 }

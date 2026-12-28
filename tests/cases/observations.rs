@@ -183,6 +183,32 @@ fn scoped_wait_deadline_bounds_a_hung_executor_probe() {
 }
 
 #[test]
+fn unscoped_wait_json_always_emits_attempt_and_timed_out() {
+    let f = Fixture::new();
+    let id = f.launch("codex");
+    let timed_out = f.call(&["wait", &id, "--timeout", "1"], 1);
+    assert_eq!(timed_out["data"]["timed_out"], true);
+    assert_eq!(timed_out["data"]["runs"][0]["attempt"], 1);
+    f.status("exited", "COMPLETED");
+    let settled = f.call(&["wait", &id, "--timeout", "5"], 0);
+    assert_eq!(settled["data"]["timed_out"], false);
+    assert_eq!(settled["data"]["runs"][0]["attempt"], 1);
+    assert_eq!(settled["data"]["runs"][0]["state"], "finished");
+}
+
+#[test]
+fn status_json_exposes_progress() {
+    let f = Fixture::new();
+    let id = f.launch("codex");
+    fs::write(f.dir(&id).join("events.jsonl"), "{\"type\":\"turn.started\"}\n").unwrap();
+    let status = f.call(&["status", &id], 0);
+    assert_eq!(status["data"]["progress"]["attempt"], 1);
+    assert_eq!(status["data"]["progress"]["kind"], "turn_started");
+    assert!(status["data"]["progress"]["updated_at"].is_string());
+    assert!(status["data"]["progress"]["age_seconds"].is_number());
+}
+
+#[test]
 fn context_reports_configured_directory_and_git_checkout_without_retargeting() {
     let f = Fixture::new();
     let branch = f.git(&["symbolic-ref", "--short", "HEAD"]);

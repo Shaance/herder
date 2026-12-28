@@ -397,13 +397,10 @@ pub(crate) fn wait(
                 let progress = (!met && matches!(state, State::Starting | State::Running | State::Unknown))
                     .then(|| crate::progress::last(&run, &observation, &dir, refreshed));
                 let report_path = observed_store.run_file(id, &run.report_name());
-                let attempt = repo.map(|_| run.launch_attempt());
+                let attempt = run.launch_attempt();
                 WaitEntry { id: run.id, name: run.name, state, attempt, report_path, progress }
             })
             .collect();
-        return Ok((
-            Output::Wait { runs, message, timed_out: repo.map(|_| !met) },
-            i32::from(!met || finished != settled),
-        ));
+        return Ok((Output::Wait { runs, message, timed_out: !met }, i32::from(!met || finished != settled)));
     }
 }
