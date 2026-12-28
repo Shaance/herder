@@ -212,6 +212,13 @@ fn run_verify_command_with_grace(
             break None;
         }
         if let Some(status) = child.try_wait()? {
+            // Re-check after collecting status in case Herder was descheduled across the deadline.
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                if group_alive(pgid) {
+                    terminate_process_group(&mut child, pgid, grace)?;
+                }
+                break None;
+            }
             break Some(status);
         }
         let pause = deadline.map_or(Duration::from_millis(20), |end| {
@@ -251,7 +258,7 @@ fn terminate_process_group(child: &mut std::process::Child, pgid: libc::pid_t, g
     // SAFETY: the group id is the spawned child's own positive pid.
     unsafe { libc::kill(-pgid, libc::SIGTERM) };
     let mut deadline = Instant::now() + grace;
-    let mut shortened = received_signal().is_some();
+    let mut shortened = false;
     let mut alive = true;
     loop {
         let _ = child.try_wait()?;
