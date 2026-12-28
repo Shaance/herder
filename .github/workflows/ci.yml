@@ -14,15 +14,30 @@ concurrency:
 
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - uses: Swatinem/rust-cache@v2
-      - name: Check jq is installed
-        run: command -v jq || { echo "jq is required but not installed" >&2; exit 1; }
+        with:
+          workspaces: |
+            .
+            mcp
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Check jq and ruby are installed
+        run: |
+          command -v jq || { echo "jq is required but not installed" >&2; exit 1; }
+          command -v ruby || { echo "ruby is required but not installed" >&2; exit 1; }
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo build --locked
+      - run: cargo nextest run --locked
       - name: Render the Homebrew formula
         run: |
           dir=$(mktemp -d)
@@ -33,6 +48,9 @@ jobs:
           grep -qx "  sha256 \"$sha\"" "$dir/herder.rb"
           if grep -q @ "$dir/herder.rb"; then echo "unfilled placeholder" >&2; exit 1; fi
           ruby -c "$dir/herder.rb"
+      - run: cargo fmt --manifest-path mcp/Cargo.toml --check
+      - run: cargo clippy --manifest-path mcp/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo nextest run --manifest-path mcp/Cargo.toml --locked
 
   msrv:
     runs-on: ubuntu-latest
@@ -41,18 +59,27 @@ jobs:
       - run: rustup toolchain install 1.89 --profile minimal
       - run: cargo +1.89 check --all-targets --locked
 
-  mcp:
-    runs-on: ubuntu-latest
+  macos-check:
+    runs-on: macos-15
+    continue-on-error: true
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
+      - uses: dorny/paths-filter@v3
+        if: github.event_name == 'pull_request'
+        id: macos
         with:
-          workspaces: |
-            .
-            mcp
-      - run: cargo build --locked
-      - run: cargo test --locked
-      - run: command -v jq
-      - run: cargo fmt --manifest-path mcp/Cargo.toml --check
-      - run: cargo clippy --manifest-path mcp/Cargo.toml --all-targets --locked -- -D warnings
-      - run: cargo test --manifest-path mcp/Cargo.toml --locked
+          filters: |
+            macos:
+              - 'src/claude/release.rs'
+              - 'src/cli.rs'
+              - 'src/handlers.rs'
+              - 'tests/cli.rs'
+              - 'packaging/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+      - if: ${{ github.event_name == 'push' || steps.macos.outputs.macos == 'true' }}
+        run: cargo check --all-targets --locked

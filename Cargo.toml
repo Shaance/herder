@@ -23,3 +23,9 @@ sha2 = "0.10.9"
 signal-hook = "0.3.18"
 tempfile = "3.27.0"
 time = { version = "0.3.55", default-features = false, features = ["parsing"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
