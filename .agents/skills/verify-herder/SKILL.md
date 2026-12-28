@@ -6,7 +6,7 @@ verified_paths:
   - src/writer_slot.rs
   - src/runs.rs
   - src/dispatch.rs
-sync_commit: c0e9e5290709dcdb331d2b400447f18d98c6b469
+sync_commit: b7158fd345b67c9978b05bff1777b44c8f252e19
 ---
 
 # Verify Herder's protected work-order lifecycle
