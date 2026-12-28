@@ -123,8 +123,8 @@ fn handle_verify(
     checks: Vec<String>,
     baseline: Option<String>,
     accept_with: Option<PathBuf>,
-    ignore_globs: Vec<String>,
-    no_default_ignores: bool,
+    ignores: &crate::verify::ScopeIgnores,
+    timeout: Option<u64>,
 ) -> Result<(Output, i32)> {
     if let (Some(repo), Some(check)) = (repo, accept_with) {
         store::require_external_state(repo, store.root())?;
@@ -133,10 +133,6 @@ fn handle_verify(
         return crate::guard::verify(run, locked, &check, &paths, slot)
             .map(|(result, code)| (Output::GuardVerification(result), code));
     }
-    let ignores = match crate::verify::ScopeIgnores::new(&ignore_globs, no_default_ignores) {
-        Ok(ignores) => ignores,
-        Err(message) => return Ok((Output::Rejection(message), 2)),
-    };
     let (id, locked, mut run) = read_for_observation(store, &run, repo)?;
     if run.accept_with.is_some() && baseline.is_some() {
         return Ok((Output::Rejection("cannot replace the baseline of a protected run".into()), 2));
@@ -169,12 +165,13 @@ fn handle_verify(
         return Ok((Output::Message("verify requires --path when none were recorded at dispatch".into()), 2));
     }
     drop(locked);
-    let verification = crate::verify::run(&mut run, paths, checks, baseline, &ignores, store, &id, None)?;
-    let code = i32::from(matches!(verification.verdict, Verdict::Fail));
+    let deadline = timeout.map(crate::verify::VerifyDeadline::command_only_after);
+    let summary = crate::verify::run_detailed(&mut run, paths, checks, baseline, ignores, store, &id, deadline)?;
+    let code = i32::from(matches!(summary.fresh.verdict, Verdict::Fail));
     let locked = store.try_lock(&id)?;
     let mut run = store.load(&id)?;
     let observation = runs::observe(&mut run, locked.as_ref());
-    Ok((Output::Run { run: Box::new(run), observation, detail: RunDetail::Verify(verification) }, code))
+    Ok((Output::Run { run: Box::new(run), observation, detail: RunDetail::Verify(summary) }, code))
 }
 
 fn handle_clean(store: &Store, selector: &str) -> Result<(Output, i32)> {
@@ -296,9 +293,11 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
         Action::Status { run, tail, .. } => {
             let (id, locked, mut run) = read_for_observation(&store, &run, repo)?;
             let dir = store.dir(&id);
+            let refreshed = locked.is_some();
             let observation = runs::observe(&mut run, locked.as_ref());
+            let progress = crate::progress::last(&run, &observation, &dir, refreshed);
             let tail = tail.map(|count| read_event_tail(&store, &id, &run, count));
-            (run, observation, RunDetail::Status { dir, tail }, 0)
+            (run, observation, RunDetail::Status { dir, tail, progress }, 0)
         }
         Action::Report { run, .. } => {
             let (id, locked, mut run) = read_for_observation(&store, &run, repo)?;
@@ -323,18 +322,14 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
             let observation = runs::resume(&mut run, &brief, request_id.as_deref(), overrides, &guard.locked)?;
             (run, observation, RunDetail::Resume, 0)
         }
-        Action::Verify { run, paths, checks, baseline, accept_with, ignore_globs, no_default_ignores, .. } => {
-            return handle_verify(
-                &store,
-                repo,
-                run,
-                paths,
-                checks,
-                baseline,
-                accept_with,
-                ignore_globs,
-                no_default_ignores,
-            );
+        Action::Verify {
+            run, paths, checks, baseline, accept_with, ignore_globs, no_default_ignores, timeout, ..
+        } => {
+            let ignores = match crate::verify::ScopeIgnores::new(&ignore_globs, no_default_ignores) {
+                Ok(ignores) => ignores,
+                Err(message) => return Ok((Output::Rejection(message), 2)),
+            };
+            return handle_verify(&store, repo, run, paths, checks, baseline, accept_with, &ignores, timeout);
         }
         Action::Clean { run } => return handle_clean(&store, &run),
     };

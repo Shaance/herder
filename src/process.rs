@@ -61,6 +61,14 @@ pub fn bounded_output(cmd: &mut Command, deadline: Instant) -> Result<(Option<Ex
     Ok((status, String::from_utf8_lossy(&stdout).into_owned(), String::from_utf8_lossy(&stderr).into_owned()))
 }
 
+fn read_capture(file: &mut std::fs::File) -> Result<Vec<u8>> {
+    let size = file.metadata()?.len();
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.take(size).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn bounded_output_bytes(cmd: &mut Command, deadline: Instant) -> Result<(Option<ExitStatus>, Vec<u8>, Vec<u8>)> {
     ensure!(Instant::now() < deadline, "command deadline elapsed");
     // Unlinked capture avoids pipe-reader hangs when a command leaves descendants behind.
@@ -89,14 +97,96 @@ fn bounded_output_bytes(cmd: &mut Command, deadline: Instant) -> Result<(Option<
         }
         std::thread::sleep(Duration::from_millis(20).min(remaining));
     };
-    let read_capture = |file: &mut std::fs::File| -> Result<Vec<u8>> {
-        let size = file.metadata()?.len();
-        file.rewind()?;
-        let mut bytes = Vec::new();
-        file.take(size).read_to_end(&mut bytes)?;
-        Ok(bytes)
-    };
     Ok((status, read_capture(&mut stdout)?, read_capture(&mut stderr)?))
+}
+
+/// Grace period between SIGTERM and SIGKILL when terminating a verification command's process group.
+const VERIFY_COMMAND_GRACE: Duration = Duration::from_secs(2);
+
+/// Runs a verification command in its own process group with unlinked stdio captures, so a
+/// grandchild holding the command's stdout or stderr can never hang the reader. At `deadline`
+/// the whole group receives SIGTERM, then SIGKILL after a grace period; a group that outlives
+/// its leader on normal exit is terminated the same way. Returns the exit status (`None` on
+/// timeout) and the combined stdout + stderr captured so far.
+pub fn run_verify_command(cmd: &mut Command, deadline: Option<Instant>) -> Result<(Option<ExitStatus>, String)> {
+    run_verify_command_with_grace(cmd, deadline, VERIFY_COMMAND_GRACE)
+}
+
+fn run_verify_command_with_grace(
+    cmd: &mut Command,
+    deadline: Option<Instant>,
+    grace: Duration,
+) -> Result<(Option<ExitStatus>, String)> {
+    if let Some(deadline) = deadline {
+        ensure!(Instant::now() < deadline, "command deadline elapsed");
+    }
+    // Unlinked capture avoids pipe-reader hangs when a command leaves descendants behind.
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = cmd
+        .env_remove(OSC7577_TOKEN)
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .process_group(0)
+        .spawn()?;
+    let pgid = libc::pid_t::try_from(child.id()).unwrap_or(0);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            terminate_process_group(&mut child, pgid, grace)?;
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if status.is_some() && group_alive(pgid) {
+        // The leader exited but left background descendants behind in its group.
+        terminate_process_group(&mut child, pgid, grace)?;
+    }
+    let mut text = String::from_utf8_lossy(&read_capture(&mut stdout)?).into_owned();
+    text.push_str(&String::from_utf8_lossy(&read_capture(&mut stderr)?));
+    Ok((status, text))
+}
+
+fn group_alive(pgid: libc::pid_t) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: signal zero only checks whether the process group exists.
+    let result = unsafe { libc::kill(-pgid, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Signals a whole process group: SIGTERM, up to `grace` for every member to exit, then SIGKILL.
+/// Reaps the direct child either way and briefly waits for killed grandchildren to disappear.
+fn terminate_process_group(child: &mut std::process::Child, pgid: libc::pid_t, grace: Duration) -> Result<()> {
+    if pgid <= 0 {
+        return Ok(());
+    }
+    // SAFETY: the group id is the spawned child's own positive pid.
+    unsafe { libc::kill(-pgid, libc::SIGTERM) };
+    let deadline = Instant::now() + grace;
+    loop {
+        let _ = child.try_wait()?;
+        if !group_alive(pgid) || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
+    }
+    if group_alive(pgid) {
+        // SAFETY: same group id; SIGKILL cannot be caught or ignored.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    // Init can lag reaping killed grandchildren; give the group a moment to disappear.
+    let reap_deadline = Instant::now() + Duration::from_millis(500);
+    while group_alive(pgid) && Instant::now() < reap_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
 }
 pub fn home() -> PathBuf {
     env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
@@ -223,5 +313,56 @@ mod tests {
         assert_eq!(stdout, "stdout");
         assert_eq!(stderr, "stderr");
         assert!(started.elapsed() < Duration::from_secs(4), "query waited for its descendant");
+    }
+
+    fn pid_exists(pid: libc::pid_t) -> bool {
+        // SAFETY: signal zero only checks whether the process exists.
+        (unsafe { libc::kill(pid, 0) }) == 0
+    }
+
+    fn wait_for_death(pid: libc::pid_t) -> bool {
+        (0..100).any(|_| {
+            if !pid_exists(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            false
+        })
+    }
+
+    #[test]
+    fn verify_command_timeout_kills_term_ignoring_grandchild_after_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        // The grandchild ignores SIGTERM, so only the post-grace SIGKILL removes it.
+        let script = format!("(trap '' TERM; exec sleep 30) & echo $! > '{}'; wait", pid_file.display());
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+        let started = Instant::now();
+        let (status, _) = run_verify_command_with_grace(
+            &mut cmd,
+            Some(Instant::now() + Duration::from_millis(300)),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert!(status.is_none(), "the hanging command reported an exit status");
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert!(wait_for_death(pid), "grandchild {pid} survived the timeout");
+    }
+
+    #[test]
+    fn verify_command_normal_exit_reaps_background_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > '{}'", pid_file.display());
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+        let started = Instant::now();
+        let (status, _) = run_verify_command_with_grace(&mut cmd, None, Duration::from_millis(100)).unwrap();
+        assert_eq!(status.map(|status| status.code()), Some(Some(0)));
+        assert!(started.elapsed() < Duration::from_secs(3), "waited for the grandchild");
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert!(wait_for_death(pid), "grandchild {pid} outlived its leader");
     }
 }

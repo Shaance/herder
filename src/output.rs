@@ -1,4 +1,4 @@
-use crate::domain::{FreshVerification, Observation, ObservedVerification, Run, State};
+use crate::domain::{FreshVerification, Observation, ObservedVerification, Run, State, Verification};
 use serde::Serialize;
 use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf};
 
@@ -14,7 +14,7 @@ pub enum Output {
     Wait {
         runs: Vec<WaitEntry>,
         message: Option<&'static str>,
-        timed_out: Option<bool>,
+        timed_out: bool,
     },
     Launch(Launched),
     Replayed {
@@ -56,12 +56,19 @@ pub enum LaunchOutcome {
 }
 
 pub enum RunDetail {
-    Status { dir: PathBuf, tail: Option<Tail> },
+    Status { dir: PathBuf, tail: Option<Tail>, progress: crate::progress::Progress },
     Report { path: String, content: Option<String> },
     Stop,
     Resume,
-    Verify(FreshVerification),
+    Verify(VerifySummary),
     Clean { removed: bool },
+}
+
+/// A standalone `verify` result: the human-rendered summary, the saved receipt and the scope audit's file list.
+pub struct VerifySummary {
+    pub fresh: FreshVerification,
+    pub verification: Verification,
+    pub changed_files: Vec<String>,
 }
 
 pub enum Tail {
@@ -83,8 +90,7 @@ pub struct WaitEntry {
     pub id: String,
     pub name: String,
     pub state: State,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attempt: Option<NonZeroU32>,
+    pub attempt: NonZeroU32,
     pub report_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<crate::progress::Progress>,

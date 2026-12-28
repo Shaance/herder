@@ -204,6 +204,9 @@ pub(crate) enum Action {
         /// Disable built-in untracked artifact ignore globs (__pycache__, .pytest_cache, .DS_Store)
         #[arg(long, conflicts_with = "accept_with")]
         no_default_ignores: bool,
+        /// Maximum seconds for verification scope checks and commands; a timed-out check fails the verification
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..), conflicts_with = "accept_with")]
+        timeout: Option<u64>,
     },
     #[command(
         about = "Remove a managed worktree created by dispatch --worktree",

@@ -3,6 +3,7 @@ mod glob;
 pub use self::glob::ScopeIgnores;
 use crate::{
     domain::{Check, FreshVerification, Run, StagedState, Verdict, Verification},
+    output::VerifySummary,
     process::{self, Script},
     store::{RunId, Store, timestamp},
 };
@@ -14,12 +15,40 @@ use std::{
     os::unix::fs::{DirEntryExt, MetadataExt},
     path::{Path, PathBuf},
     process::Command,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const SCOPE_CHECK: &str = "baseline scope";
 const EVIDENCE_CHECK: &str = "collect_evidence.sh";
 const SYMLINK_PREFIX: &str = "symlink:";
+
+/// How a verification deadline bounds the run.
+#[derive(Clone, Copy)]
+pub enum VerifyDeadline {
+    /// `dispatch --check`: the deadline also bounds saving the verification receipt.
+    Overall(Instant),
+    /// Standalone `verify --timeout`: only the scope checks and commands are bounded; a
+    /// timed-out verification is still saved under a fresh lock.
+    CommandOnly(Instant),
+}
+
+impl VerifyDeadline {
+    pub fn command_only_after(secs: u64) -> Self {
+        Self::CommandOnly(Instant::now() + Duration::from_secs(secs))
+    }
+
+    fn instant(self) -> Instant {
+        match self {
+            Self::Overall(end) | Self::CommandOnly(end) => end,
+        }
+    }
+}
+
+/// The scope check plus the verbatim, sorted list of checkout changes it audited.
+pub struct ScopeAudit {
+    pub check: Check,
+    pub changed_files: Vec<String>,
+}
 
 pub struct DirtyPaths {
     pub tracked: BTreeSet<String>,
@@ -63,15 +92,29 @@ fn user_checks(verification: &Verification) -> &[Check] {
 pub fn run(
     run: &mut Run,
     paths: Vec<String>,
-    mut commands: Vec<String>,
+    commands: Vec<String>,
     baseline: Option<String>,
     ignores: &ScopeIgnores,
     store: &Store,
     id: &RunId,
     deadline: Option<Instant>,
 ) -> Result<FreshVerification> {
+    Ok(run_detailed(run, paths, commands, baseline, ignores, store, id, deadline.map(VerifyDeadline::Overall))?.fresh)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_detailed(
+    run: &mut Run,
+    paths: Vec<String>,
+    mut commands: Vec<String>,
+    baseline: Option<String>,
+    ignores: &ScopeIgnores,
+    store: &Store,
+    id: &RunId,
+    deadline: Option<VerifyDeadline>,
+) -> Result<VerifySummary> {
     let mut reused_from = None;
-    if deadline.is_none() && commands.is_empty() {
+    if commands.is_empty() && !matches!(deadline, Some(VerifyDeadline::Overall(_))) {
         if let Some(previous) = run.verifications.iter().rfind(|v| !user_checks(v).is_empty()) {
             commands.extend(user_checks(previous).iter().map(|check| check.command.clone()));
             reused_from = Some(run.id.clone());
@@ -105,35 +148,61 @@ pub fn run(
         cmd.env("PYTHONDONTWRITEBYTECODE", "1").args(["-c", &text]);
         (text, cmd)
     }));
-    let mut scope = scope_check(run, paths, baseline.as_deref(), deadline, ignores);
+    let command_deadline = deadline.map(VerifyDeadline::instant);
+    let ScopeAudit { check: mut scope, changed_files } =
+        scope_audit(run, paths, baseline.as_deref(), command_deadline, ignores);
     scope.output = transition + &scope.output;
     let mut commands = Vec::new();
+    let mut skipped = false;
     for (command, mut cmd) in jobs {
         cmd.current_dir(&run.repo);
-        let result = if let Some(deadline) = deadline {
-            ensure!(
-                store.load(id)?.launch_attempt() == run.attempt,
-                "worker attempt changed before verification ended"
-            );
-            process::bounded_output(&mut cmd, deadline).map(|(status, stdout, stderr)| match status {
-                Some(status) => (status.code(), stdout + &stderr),
-                None => (None, "command timed out".into()),
-            })
-        } else {
-            process::output(&mut cmd)
+        if let Some(VerifyDeadline::CommandOnly(end)) = deadline
+            && Instant::now() >= end
+        {
+            // A standalone --timeout stops running commands once its budget is spent.
+            skipped = true;
+            break;
+        }
+        let result = match deadline {
+            Some(VerifyDeadline::Overall(end)) => {
+                ensure!(
+                    store.load(id)?.launch_attempt() == run.attempt,
+                    "worker attempt changed before verification ended"
+                );
+                process::run_verify_command(&mut cmd, Some(end)).map(|(status, output)| match status {
+                    Some(status) => (status.code(), output),
+                    None => (None, "command timed out".into()),
+                })
+            }
+            Some(VerifyDeadline::CommandOnly(end)) => {
+                process::run_verify_command(&mut cmd, Some(end)).map(|(status, output)| match status {
+                    Some(status) => (status.code(), output),
+                    None => (None, timed_out_output(output)),
+                })
+            }
+            None => process::run_verify_command(&mut cmd, None)
+                .map(|(status, output)| (status.and_then(|s| s.code()), output)),
         };
         let (exit_code, output) = result.unwrap_or_else(|e| (None, format!("{e:#}")));
         commands.push(Check { command, exit_code, output });
     }
-    let checks = std::iter::once(&scope).chain(&commands);
-    let verdict = if checks.clone().all(|c| c.exit_code == Some(0)) { Verdict::Pass } else { Verdict::Fail };
     let attempt = run.attempt;
-    let verification = Verification { verdict, checks: checks.cloned().collect(), timestamp: timestamp(), attempt };
-    let locked = store.lock_until(id, deadline)?;
+    let timestamp = timestamp();
+    let all_checks: Vec<Check> = std::iter::once(&scope).chain(&commands).cloned().collect();
+    let verdict =
+        if !skipped && all_checks.iter().all(|c| c.exit_code == Some(0)) { Verdict::Pass } else { Verdict::Fail };
+    let verification = Verification { verdict, checks: all_checks.clone(), timestamp: timestamp.clone(), attempt };
+    // A standalone --timeout still saves its verdict under a fresh normal lock; only an
+    // overall (dispatch --check) deadline bounds the receipt write itself.
+    let lock_deadline = match deadline {
+        Some(VerifyDeadline::Overall(end)) => Some(end),
+        _ => None,
+    };
+    let locked = store.lock_until(id, lock_deadline)?;
     let mut current = locked.load()?;
-    if let Some(deadline) = deadline {
+    if let Some(VerifyDeadline::Overall(end)) = deadline {
         ensure!(current.launch_attempt() == attempt, "worker attempt changed before verification ended");
-        ensure!(matches!(verdict, Verdict::Fail) || Instant::now() < deadline, "verification deadline elapsed");
+        ensure!(matches!(verdict, Verdict::Fail) || Instant::now() < end, "verification deadline elapsed");
     }
     if baseline.is_some() {
         current.baseline_commit = baseline;
@@ -141,7 +210,15 @@ pub fn run(
     current.verifications.push(verification);
     locked.save(&current)?;
     *run = current;
-    Ok(FreshVerification { verdict, scope, commands, attempt, reused_from })
+    Ok(VerifySummary {
+        fresh: FreshVerification { verdict, scope, commands, attempt, reused_from },
+        verification: Verification { verdict, checks: all_checks, timestamp, attempt },
+        changed_files,
+    })
+}
+
+fn timed_out_output(partial: String) -> String {
+    if partial.is_empty() { "command timed out".into() } else { format!("{partial}\ncommand timed out") }
 }
 
 pub fn scope_check(
@@ -151,6 +228,17 @@ pub fn scope_check(
     deadline: Option<Instant>,
     ignores: &ScopeIgnores,
 ) -> Check {
+    scope_audit(run, paths, baseline, deadline, ignores).check
+}
+
+fn scope_audit(
+    run: &Run,
+    paths: &[String],
+    baseline: Option<&str>,
+    deadline: Option<Instant>,
+    ignores: &ScopeIgnores,
+) -> ScopeAudit {
+    let mut changed_files = Vec::new();
     let scope = (|| -> Result<String> {
         let baseline = baseline
             .or(run.baseline_commit.as_deref())
@@ -210,6 +298,7 @@ pub fn scope_check(
                 changed.insert(path);
             }
         }
+        changed_files = changed.iter().cloned().collect();
         let violations: Vec<_> = changed.iter().filter(|f| !paths.iter().any(|p| under_prefix(f, p))).collect();
         let allowed = if paths.is_empty() {
             "none".to_owned()
@@ -244,7 +333,7 @@ pub fn scope_check(
         Ok(output) => (0, output),
         Err(error) => (1, format!("{error:#}")),
     };
-    Check { command: SCOPE_CHECK.into(), exit_code: Some(exit_code), output }
+    ScopeAudit { check: Check { command: SCOPE_CHECK.into(), exit_code: Some(exit_code), output }, changed_files }
 }
 
 pub fn under_prefix(path: &str, prefix: &str) -> bool {
