@@ -493,6 +493,8 @@ fn codex_status_preserves_saved_result_when_unrelated_pid_cannot_be_signaled() {
     let call = |args: &[&str]| {
         let mut command = f.cmd();
         command.env_remove("HERDER_SKILLS_DIR").env_remove("BASH_ENV");
+        // Keep rollout lookup away from any real Codex home so usage stays deterministically unknown.
+        command.env("CODEX_HOME", f.root.join("no-codex-home"));
         if !pid_one_denied {
             command.env("BASH_ENV", &shell_env);
         }
@@ -510,7 +512,23 @@ fn codex_status_preserves_saved_result_when_unrelated_pid_cannot_be_signaled() {
     assert_eq!(shown["data"]["runs"][0]["observation"]["state"], "finished", "{shown}");
     let status = call(&["status", id]);
     assert_eq!(status["data"]["observation"]["state"], "finished", "{status}");
-    assert_eq!(run_directory_snapshot(&dir), before);
+    // The writable status observation records the attempt's usage as explicitly unknown;
+    // every other file, and every other run.json key, stays byte-identical.
+    let settled = run_directory_snapshot(&dir);
+    assert_eq!(settled.len(), before.len());
+    for (path, contents) in &before {
+        if path != Path::new("run.json") {
+            assert_eq!(settled.get(path), Some(contents), "{path:?}");
+        }
+    }
+    let before_run: Value =
+        serde_json::from_slice(before.get(Path::new("run.json")).unwrap().as_ref().unwrap()).unwrap();
+    let settled_run: Value =
+        serde_json::from_slice(settled.get(Path::new("run.json")).unwrap().as_ref().unwrap()).unwrap();
+    let mut expected_run = before_run;
+    expected_run["attempt_usage"] =
+        json!([{"attempt": 1, "source": "unavailable", "unknown_reason": "no_turn_completed_or_rollout"}]);
+    assert_eq!(settled_run, expected_run);
 
     f.executable(&f.bin.join("ps"), "echo 'ps: permission denied' >&2\nexit 1");
     let shown = call(&["work", "show", "release", "--repo", "."]);
@@ -518,7 +536,7 @@ fn codex_status_preserves_saved_result_when_unrelated_pid_cannot_be_signaled() {
     let status = call(&["status", id]);
     assert_eq!(status["data"]["observation"]["state"], "unknown", "{status}");
     assert_eq!(status["data"]["observation"]["cause"], "unrecognized_status");
-    assert_eq!(run_directory_snapshot(&dir), before);
+    assert_eq!(run_directory_snapshot(&dir), settled);
 }
 
 #[test]

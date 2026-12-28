@@ -206,6 +206,7 @@ impl DispatchSpec<'_> {
             protected_verification: None,
             verifications: vec![],
             created_at: store::timestamp(),
+            attempt_usage: vec![],
         }
     }
 }

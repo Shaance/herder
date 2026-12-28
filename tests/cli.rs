@@ -24,6 +24,8 @@ mod observations;
 mod protected_dispatch;
 #[path = "cases/stop.rs"]
 mod stop;
+#[path = "cases/usage.rs"]
+mod usage;
 #[path = "cases/work_visibility.rs"]
 mod work_visibility;
 #[path = "cases/workflow.rs"]
@@ -2042,7 +2044,11 @@ fn failed_launch_observation_keeps_error_without_querying() {
             }
         }
         assert!(!f.state.join("queried").exists());
-        assert_eq!(f.record(id), record);
+        // Observation never queries the executor; the only record change is the failed
+        // attempt's usage, recorded as explicitly unknown.
+        let mut expected = record.clone();
+        expected["attempt_usage"] = json!([{"attempt": 1, "source": "unavailable", "unknown_reason": "launch_failed"}]);
+        assert_eq!(f.record(id), expected);
     }
 }
 
