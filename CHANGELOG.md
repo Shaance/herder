@@ -4,6 +4,8 @@ All notable changes to herder are listed here. herder follows [Semantic Versioni
 
 ## Unreleased
 
+## 0.15.0 (2026-12-28)
+
 - `run.json` gains `attempt_usage`: per-attempt token usage and the empirically observed effective model, extracted from executor artifacts when an observation holding the run lock settles a terminal state (read-only snapshots never write it). `input_tokens` is always total input tokens inclusive of `cache_read_tokens` and `cache_write_tokens`, `source` names the artifact read (`vibe_export`, `vibe_checkpoint`, `codex_events`, `codex_rollout`, `claude_cost_state`, `claude_transcript`, `agy_events`, `unavailable`), and a non-null `unknown_reason` marks missing or partial usage so downstream budgets fail closed; `effective_model` is only ever an observed model id, never the requested `run.model`. Records without the field decode unchanged and re-serialize without it, and human `herder status` prints a compact usage line for the current attempt.
 - `herder resume` no longer passes `--model` to Vibe (Vibe 3.2.9 exits 1 with "--model only applies to a new session"); other executors still receive it. The vendored `status_vibe.sh` now tolerates `null` config/usage exports (`usage_error`/`config_error`) instead of aborting jq with "Cannot index null with null".
 - `herder --json wait` now always emits `data.timed_out` and `data.runs[].attempt`, with or without `--repo`; unscoped waits previously omitted both.
