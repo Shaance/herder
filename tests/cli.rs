@@ -24,6 +24,8 @@ mod observations;
 mod protected_dispatch;
 #[path = "cases/stop.rs"]
 mod stop;
+#[path = "cases/usage.rs"]
+mod usage;
 #[path = "cases/work_visibility.rs"]
 mod work_visibility;
 #[path = "cases/workflow.rs"]
@@ -658,10 +660,12 @@ fn resume_selects_current_attempt_report_and_retains_native_session() {
         let report = f.call(&["report", &id], 0);
         assert_eq!(report["data"]["report"]["content"], "attempt 2\n");
         assert!(report["data"]["report"]["path"].as_str().unwrap().ends_with("final2.md"));
+        // Vibe 3.2.9 refuses --model on --resume; other executors still take it.
+        let model_args = if executor == "vibe" { "" } else { "--model\nmodel-x\n" };
         assert_eq!(
             fs::read_to_string(f.state.join("resume-args")).unwrap(),
             format!(
-                "{}\n{}\n{}\n2\n--\n--model\nmodel-x\n-c\nkey=value with spaces\n",
+                "{}\n{}\n{}\n2\n--\n{model_args}-c\nkey=value with spaces\n",
                 f.dir(&id).display(),
                 f.repo.display(),
                 f.dir(&id).join("input2.md").display()
@@ -2042,7 +2046,11 @@ fn failed_launch_observation_keeps_error_without_querying() {
             }
         }
         assert!(!f.state.join("queried").exists());
-        assert_eq!(f.record(id), record);
+        // Observation never queries the executor; the only record change is the failed
+        // attempt's usage, recorded as explicitly unknown.
+        let mut expected = record.clone();
+        expected["attempt_usage"] = json!([{"attempt": 1, "source": "unavailable", "unknown_reason": "launch_failed"}]);
+        assert_eq!(f.record(id), expected);
     }
 }
 

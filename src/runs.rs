@@ -116,7 +116,7 @@ pub fn observe_snapshot(run: &mut Run, dir: &Path, deadline: Instant) -> Observa
     )
 }
 
-enum ObservationStore<'a> {
+pub(crate) enum ObservationStore<'a> {
     Read(&'a Path),
     Write(&'a LockedRun),
 }
@@ -163,7 +163,9 @@ fn observe_with_deadlines(
         };
     };
     if let Launch::Failed { error, .. } = &run.launch {
-        return Observation::known(State::Failed, format!("{}; {}", error.message, error.remediation));
+        let observed = Observation::known(State::Failed, format!("{}; {}", error.message, error.remediation));
+        crate::usage::maybe_record(run, store.dir(), observed.state(), &store);
+        return observed;
     }
     let result = (|| -> Result<Observation> {
         let dir = store.dir();
@@ -275,12 +277,14 @@ fn observe_with_deadlines(
         }
         Ok(reconcile(run.launch.state(), observed))
     })();
-    result.unwrap_or_else(|e| {
+    let observed = result.unwrap_or_else(|e| {
         Observation::unknown(
             e.downcast_ref::<UnknownError>().map_or(UnknownCause::QueryFailed, |error| error.0),
             format!("recorded={:?}; executor query failed: {e:#}", run.launch.state()),
         )
-    })
+    });
+    crate::usage::maybe_record(run, store.dir(), observed.state(), &store);
+    observed
 }
 pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
     stop_with_source(run, store, ScriptSource::Configured)

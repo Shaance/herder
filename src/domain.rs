@@ -599,6 +599,8 @@ pub struct Run {
     pub protected_verification: Option<ProtectedVerification>,
     pub verifications: Vec<Verification>,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempt_usage: Vec<AttemptUsage>,
 }
 impl Run {
     pub fn source_root(&self) -> &Path {
@@ -668,6 +670,48 @@ impl Run {
     pub fn report_name(&self) -> String {
         format!("final{}.md", self.suffix())
     }
+    pub fn attempt_usage(&self, attempt: NonZeroU32) -> Option<&AttemptUsage> {
+        self.attempt_usage.iter().find(|usage| usage.attempt == attempt)
+    }
+    pub fn upsert_attempt_usage(&mut self, usage: AttemptUsage) {
+        match self.attempt_usage.iter_mut().find(|existing| existing.attempt == usage.attempt) {
+            Some(existing) => *existing = usage,
+            None => {
+                let at = self
+                    .attempt_usage
+                    .iter()
+                    .position(|existing| existing.attempt > usage.attempt)
+                    .unwrap_or(self.attempt_usage.len());
+                self.attempt_usage.insert(at, usage);
+            }
+        }
+    }
+}
+
+/// Per-attempt token usage and the model that actually served the attempt, extracted from the
+/// executor's own artifacts once the attempt settles. `input_tokens` is always TOTAL input tokens
+/// (inclusive of `cache_read_tokens` and `cache_write_tokens`), so every executor shares one
+/// invariant: `cache_read + cache_write <= input` and `total = input + output`. `effective_model`
+/// is only ever an empirically observed model id, never the requested `run.model`. A non-`None`
+/// `unknown_reason` means usage is missing or partial, so downstream budgets fail closed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AttemptUsage {
+    pub attempt: NonZeroU32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_reason: Option<String>,
 }
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -839,6 +883,47 @@ mod tests {
         assert!(check_executor_docs(README, &reference).unwrap_err().contains("expected one ## Set up your executor"));
         let readme = README.replacen("docs/reference.md#set-up-your-executor", "docs/reference.md#executor-codex", 1);
         assert!(check_executor_docs(&readme, REFERENCE).unwrap_err().starts_with("README.md Quick start:"));
+    }
+
+    #[test]
+    fn attempt_usage_is_additive_ordered_and_backward_compatible() {
+        // A v0.14.0 record has no attempt_usage key; it must decode and re-serialize without one.
+        let v0140 = serde_json::json!({
+            "id": "20261226-203100-b9f1", "name": "worker-1", "repo": "/repo", "brief": "/repo/input.md",
+            "model": "claude-opus-5-5-custom", "goal": null,
+            "launch": {"state": "launched", "native": {"executor": "vibe", "session_id": "s-1", "pid": 41}, "intent": {"state": "running"}},
+            "attempt": 1, "authorized_paths": ["src/"], "verifications": [], "created_at": "2026-12-26T20:31:00Z"
+        });
+        let run: Run = serde_json::from_value(v0140).unwrap();
+        assert!(run.attempt_usage.is_empty());
+        let serialized = serde_json::to_value(&run).unwrap();
+        assert!(serialized.get("attempt_usage").is_none(), "{serialized}");
+        // Entries round-trip, stay unique per attempt, and keep attempt order on upsert.
+        let mut run = run;
+        let entry = |attempt: u32, model: &str| AttemptUsage {
+            attempt: NonZeroU32::new(attempt).unwrap(),
+            effective_model: Some(model.into()),
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cost_usd: Some(0.5),
+            source: "vibe_export".into(),
+            unknown_reason: None,
+        };
+        run.upsert_attempt_usage(entry(2, "b"));
+        run.upsert_attempt_usage(entry(1, "a"));
+        run.upsert_attempt_usage(entry(2, "b2"));
+        assert_eq!(run.attempt_usage.len(), 2);
+        assert_eq!(run.attempt_usage[0].attempt.get(), 1);
+        assert_eq!(run.attempt_usage[1].effective_model.as_deref(), Some("b2"));
+        assert_eq!(run.attempt_usage(NonZeroU32::new(2).unwrap()).unwrap().effective_model.as_deref(), Some("b2"));
+        assert!(run.attempt_usage(NonZeroU32::new(3).unwrap()).is_none());
+        let roundtrip: Run = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+        assert_eq!(roundtrip.attempt_usage, run.attempt_usage);
+        let serialized = serde_json::to_value(&run).unwrap();
+        assert_eq!(serialized["attempt_usage"][0]["source"], "vibe_export");
+        assert!(serialized["attempt_usage"][0].get("cache_read_tokens").is_none());
     }
 
     #[test]

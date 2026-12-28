@@ -17,6 +17,7 @@ mod render;
 mod runs;
 mod scripts;
 mod store;
+mod usage;
 mod verify;
 mod wait;
 mod work;

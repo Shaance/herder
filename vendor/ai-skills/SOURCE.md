@@ -34,6 +34,12 @@ array expansion; the guarded form expands to nothing when the caller passed
 `--trust` (leaving the array empty) and to the quoted elements otherwise.
 Preserve this guard when refreshing from upstream.
 
+Herder-local fix: `status_vibe.sh` guards a `null` `.config.active_model`
+(`usage_error`/`config_error` exports write `"config": null` and `"usage": null`)
+before indexing `.config.models[$a]`, so `jq` never aborts with "Cannot index
+null with null" and the outcome/verdict lines still print. Preserve this guard
+when refreshing from upstream.
+
 To refresh, copy the scripts from their chosen ai-skills revisions into the mirrored
 directories, retain executable mode 0755, update the recorded revisions, and run the tests.
 These files are distributed under herder's MIT OR Apache-2.0 license.

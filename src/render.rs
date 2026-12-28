@@ -1,6 +1,6 @@
 use crate::{
     doctor::CheckStatus,
-    domain::{Executor, FreshVerification, ObservedVerification, Run, State, Verdict},
+    domain::{AttemptUsage, Executor, FreshVerification, ObservedVerification, Run, State, Verdict},
     output::{CheckedLaunchVerification, LaunchOutcome, Launched, ListEntry, Output, RunDetail, Tail},
 };
 use anyhow::Result;
@@ -286,6 +286,9 @@ fn human(output: &Output) {
                     println!("latest verdict: {}", latest.map(|v| v.as_str()).unwrap_or("none"));
                 }
                 println!("{}", status_effort_line(run));
+                if let Some(usage) = run.attempt_usage(run.launch_attempt()) {
+                    println!("{}", status_usage_line(usage));
+                }
                 match tail {
                     Some(Tail::Unavailable(_, message) | Tail::NoStream(message)) => println!("{message}"),
                     Some(Tail::Lines(path, lines)) => {
@@ -366,6 +369,29 @@ fn status_effort_line(run: &Run) -> String {
     } else {
         format!("requested effort: {}", effective.unwrap_or("-").escape_debug())
     }
+}
+
+fn status_usage_line(usage: &AttemptUsage) -> String {
+    let mut line = format!("usage: attempt {} via {}", usage.attempt, usage.source);
+    if let Some(model) = &usage.effective_model {
+        line.push_str(&format!(" model={}", model.escape_debug()));
+    }
+    if let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) {
+        line.push_str(&format!(" tokens={input}in/{output}out"));
+        if let Some(read) = usage.cache_read_tokens {
+            line.push_str(&format!(" cache_read={read}"));
+        }
+        if let Some(write) = usage.cache_write_tokens {
+            line.push_str(&format!(" cache_write={write}"));
+        }
+    }
+    if let Some(cost) = usage.cost_usd {
+        line.push_str(&format!(" cost_usd={cost}"));
+    }
+    if let Some(reason) = &usage.unknown_reason {
+        line.push_str(&format!(" unknown={reason}"));
+    }
+    line
 }
 
 fn terminal_run_row(run: &Run, state: State, verification: &ObservedVerification) -> [String; 9] {
