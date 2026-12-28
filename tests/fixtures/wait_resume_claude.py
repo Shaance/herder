@@ -12,7 +12,7 @@ import signal
 import sys
 import time
 
-binary, run, name, directory = sys.argv[1:]
+binary, run, name, directory, scenario = sys.argv[1:]
 run_dir = Path(directory)
 record_path = run_dir / 'run.json'
 record = json.loads(record_path.read_text())
@@ -129,78 +129,99 @@ def assert_argv(output):
     assert argv == [binary, 'wait', '--run-dir', directory], argv
 
 
-listing()
-for args in ([run], [name], ['--run-dir', directory]):
-    before = len(calls())
-    with monitor(*args) as (_, until):
-        assert_argv(until(b'\trunning'))
-        assert calls()[before:] == [f"{native['profile']}\t/\tagents --json --all"]
+def cli_args():
+    listing()
+    for args in ([run], [name], ['--run-dir', directory]):
+        before = len(calls())
+        with monitor(*args) as (_, until):
+            assert_argv(until(b'\trunning'))
+            assert calls()[before:] == [f"{native['profile']}\t/\tagents --json --all"]
 
-for changes in (dict(sessionId='different-session'), dict(cwd=directory), dict(id='other')):
-    listing(**changes)
+
+def mismatch_and_settled():
+    for changes in (dict(sessionId='different-session'), dict(cwd=directory), dict(id='other')):
+        listing(**changes)
+        with monitor(run) as (_, until):
+            assert osc not in until(b'\tunknown')
+
+    listing(status=None, state='stopped')
+    with monitor(run, exit_code=1) as (_, until):
+        assert osc not in until(b'\tstopped')
+
+    listing()
+    save_launch(dict(state='pending_resume', previous=native, attempt=2, error=None))
+    with monitor(run) as (_, until):
+        assert osc not in until(b'\trunning')
+
+
+def accepted_promotion():
+    save_launch(dict(state='accepted', id=native['id'], profile=None, error=None))
+    listing(id='other')
     with monitor(run) as (_, until):
         assert osc not in until(b'\tunknown')
+        assert json.loads(record_path.read_text())['launch']['state'] == 'accepted'
+        listing()
+        assert_argv(until(b'\trunning'))
+        assert json.loads(record_path.read_text())['launch']['native'] == dict(native, profile=None)
+        assert calls()[-1] == 'unset\t/\tagents --json --all'
 
-listing(status=None, state='stopped')
-with monitor(run, exit_code=1) as (_, until):
-    assert osc not in until(b'\tstopped')
 
-listing()
-save_launch(dict(state='pending_resume', previous=native, attempt=2, error=None))
-with monitor(run) as (_, until):
-    assert osc not in until(b'\trunning')
-
-save_launch(dict(state='accepted', id=native['id'], profile=None, error=None))
-listing(id='other')
-with monitor(run) as (_, until):
-    assert osc not in until(b'\tunknown')
-    assert json.loads(record_path.read_text())['launch']['state'] == 'accepted'
+def lock_withdraw_recover_finish():
     listing()
-    assert_argv(until(b'\trunning'))
-    assert json.loads(record_path.read_text())['launch']['native'] == dict(native, profile=None)
-    assert calls()[-1] == 'unset\t/\tagents --json --all'
+    save_launch(launch)
+    before = len(calls())
+    with (run_dir / 'run.lock').open('r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with monitor(run, exit_code=0) as (pid, until):
+            assert osc not in until(b'\trunning')
+            assert len(calls()) == before
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            assert_argv(until(b':mac='))
+            (fixture / 'agents.json').write_text('[]')
+            until(b'\tunknown')
+            withdrawn = len(until(b':clear=1'))
+            send(pid, signal.SIGCONT)
+            try:
+                until(b':argv=', withdrawn, timeout=0.5)
+            except TimeoutError:
+                pass
+            else:
+                raise AssertionError('SIGCONT published a withdrawn record')
 
-save_launch(launch)
-before = len(calls())
-with (run_dir / 'run.lock').open('r+') as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    with monitor(run, exit_code=0) as (pid, until):
-        assert osc not in until(b'\trunning')
-        assert len(calls()) == before
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        assert_argv(until(b':mac='))
+            listing()
+            recovered = until(b'\trunning', withdrawn)
+            assert_argv(recovered[withdrawn:])
+            assert json.loads(record_path.read_text())['launch'] == launch
+
+            resumed = len(recovered)
+            send(pid, signal.SIGCONT)
+            assert_argv(until(b':mac=', resumed)[resumed:])
+            completion = len(until(b'\x1b\\', resumed))
+            listing(status=None, state='done')
+            until(b'\tfinished', completion)
+            until(b':clear=1', completion)
+
+
+def sigint_clear():
+    listing()
+    with monitor(run, exit_code=-signal.SIGINT) as (pid, until):
+        assert_argv(until(b'\trunning'))
         (fixture / 'agents.json').write_text('[]')
-        until(b'\tunknown')
-        withdrawn = len(until(b':clear=1'))
-        send(pid, signal.SIGCONT)
-        try:
-            until(b':argv=', withdrawn, timeout=0.5)
-        except TimeoutError:
-            pass
-        else:
-            raise AssertionError('SIGCONT published a withdrawn record')
-
+        withdrawn = len(until(b'\tunknown'))
         listing()
         recovered = until(b'\trunning', withdrawn)
         assert_argv(recovered[withdrawn:])
-        assert json.loads(record_path.read_text())['launch'] == launch
+        interruption = len(recovered)
+        send(pid, signal.SIGINT)
+        until(b':clear=1', interruption)
 
-        resumed = len(recovered)
-        send(pid, signal.SIGCONT)
-        assert_argv(until(b':mac=', resumed)[resumed:])
-        completion = len(until(b'\x1b\\', resumed))
-        listing(status=None, state='done')
-        until(b'\tfinished', completion)
-        until(b':clear=1', completion)
 
-listing()
-with monitor(run, exit_code=-signal.SIGINT) as (pid, until):
-    assert_argv(until(b'\trunning'))
-    (fixture / 'agents.json').write_text('[]')
-    withdrawn = len(until(b'\tunknown'))
-    listing()
-    recovered = until(b'\trunning', withdrawn)
-    assert_argv(recovered[withdrawn:])
-    interruption = len(recovered)
-    send(pid, signal.SIGINT)
-    until(b':clear=1', interruption)
+SCENARIOS = {
+    'cli_args': cli_args,
+    'mismatch_and_settled': mismatch_and_settled,
+    'accepted_promotion': accepted_promotion,
+    'lock_withdraw_recover_finish': lock_withdraw_recover_finish,
+    'sigint_clear': sigint_clear,
+}
+
+SCENARIOS[scenario]()

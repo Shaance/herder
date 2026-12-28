@@ -314,7 +314,7 @@ pub fn stop_with_source(run: &mut Run, store: &LockedRun, source: ScriptSource) 
         }
         _ => bail!("no recorded identity"),
     };
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut deadline = Instant::now() + Duration::from_secs(2);
     let escalate_at = deadline - Duration::from_millis(500);
     let mut escalate = matches!(
         &run.launch,
@@ -326,6 +326,9 @@ pub fn stop_with_source(run: &mut Run, store: &LockedRun, source: ScriptSource) 
         if escalate && until_escalation <= poll {
             std::thread::sleep(until_escalation);
             scripts::kill_stop_descendants(run)?;
+            // Under load the escalation can consume most of the remaining window;
+            // guarantee the post-KILL observation at least one second of its own.
+            deadline = deadline.max(Instant::now() + Duration::from_secs(1));
             escalate = false;
         }
         let observe_by = if escalate { escalate_at } else { deadline };

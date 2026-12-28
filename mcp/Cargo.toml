@@ -21,3 +21,9 @@ tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-t
 
 [dev-dependencies]
 rmcp = { version = "3.11.0", default-features = false, features = ["client", "transport-child-process"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"

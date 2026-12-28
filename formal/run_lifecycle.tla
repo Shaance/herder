@@ -105,7 +105,7 @@ WorkerConfirmed(r) ==
     /\ UNCHANGED <<owner, receipt, verifier, accepted>>
 
 \* The Codex worker exits: with turn.completed, or failed, or stopped by
-\* `herder stop` (src/runs.rs:293-353).
+\* `herder stop` (src/runs.rs:293-356).
 WorkerFinishes(r) ==
     /\ worker[r] = "working"
     /\ worker' = [worker EXCEPT ![r] = "finished"]
@@ -116,13 +116,13 @@ WorkerEnds(r) ==
     /\ worker' = [worker EXCEPT ![r] = "ended"]
     /\ UNCHANGED <<owner, attempt, receipt, verifier, accepted>>
 
-\* `herder resume` on a settled run (src/runs.rs:418-547): it records
+\* `herder resume` on a settled run (src/runs.rs:421-550): it records
 \* Launch::PendingResume with attempt + 1 and keeps Run.attempt until the new
 \* identity is confirmed.  Every run here is protected, and resume_with_source
 \* refuses a protected run unless it replays a recorded request id, which
-\* returns without launching (src/runs.rs:433-436), so this step never happens.
+\* returns without launching (src/runs.rs:436-439), so this step never happens.
 Resume(r) ==
-    /\ FALSE                                                \* runs.rs:433-436
+    /\ FALSE                                                \* runs.rs:436-439
     /\ worker[r] \in Settled
     /\ verifier # r
     /\ attempt[r] < MaxAttempt
