@@ -119,6 +119,9 @@ pub(super) fn validate(args: &mut DispatchArgs, handoff: bool, checks: &[String]
     if profile.is_some() && !specs.iter().any(|(spec, _)| spec.executor == Executor::Claude) {
         return Err("--profile applies only to Claude".into());
     }
+    if args.no_inherit_trust && !specs.iter().any(|(spec, _)| spec.executor == Executor::Claude) {
+        return Err("--no-inherit-trust applies only to Claude".into());
+    }
 
     let mut resolved = specs
         .into_iter()
@@ -180,6 +183,7 @@ mod tests {
             expected_head: None,
             expected_branch: None,
             worktree: None,
+            no_inherit_trust: false,
             time_limit: None,
             extra: vec![],
         }
@@ -302,6 +306,21 @@ mod tests {
         bad_prof.profile = Some(PathBuf::from("/tmp/claude-prof"));
         bad_prof.arms = vec!["vibe:m1@low".into(), "codex:m2@high".into()];
         assert_eq!(validate(&mut bad_prof, false, &[]).unwrap_err(), "--profile applies only to Claude");
+    }
+
+    #[test]
+    fn no_inherit_trust_applies_only_to_claude() {
+        let mut codex = base_args();
+        codex.executor = Some(Executor::Codex);
+        codex.worktree = Some("from-head".into());
+        codex.no_inherit_trust = true;
+        assert_eq!(validate(&mut codex, false, &[]).unwrap_err(), "--no-inherit-trust applies only to Claude");
+
+        let mut claude = base_args();
+        claude.executor = Some(Executor::Claude);
+        claude.worktree = Some("from-head".into());
+        claude.no_inherit_trust = true;
+        assert!(matches!(validate(&mut claude, false, &[]).unwrap(), DispatchPlan::Single(_)));
     }
 
     #[test]

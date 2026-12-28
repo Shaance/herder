@@ -24,6 +24,8 @@ mod observations;
 mod protected_dispatch;
 #[path = "cases/stop.rs"]
 mod stop;
+#[path = "cases/trust.rs"]
+mod trust;
 #[path = "cases/usage.rs"]
 mod usage;
 #[path = "cases/work_visibility.rs"]

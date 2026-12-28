@@ -2,6 +2,7 @@ mod args;
 
 use self::args::{DispatchPlan, ResolvedArm};
 use crate::{
+    claude::trust::{self, SeedOutcome},
     cli::DispatchArgs,
     dispatch_request::DispatchRequest,
     domain::*,
@@ -51,6 +52,7 @@ struct DispatchSpec<'a> {
     expected_head: Option<String>,
     expected_branch: Option<String>,
     worktree: Option<String>,
+    no_inherit_trust: bool,
     time_limit: Option<u64>,
     /// The gateway admitted claude arms are pinned to; set by the isolation guard.
     claude_gateway: Option<String>,
@@ -211,23 +213,61 @@ impl DispatchSpec<'_> {
     }
 }
 
+/// Seed Claude trust for a managed worktree from its trusted source repo, recording the
+/// store in run.json before `.claude.json` is mutated so `herder clean` can always revoke.
+fn seed_claude_trust(run: &mut Run, locked: &LockedRun) {
+    let Target::Claude { profile } = run.launch.target() else { return };
+    let Some(source_repo) = run.worktree.as_ref().filter(|wt| wt.active).map(|wt| wt.source_repo.clone()) else {
+        return;
+    };
+    run.worktree.set_claude_trust_file(Some(trust::store_path(profile.as_deref())));
+    if let Err(error) = locked.save(run) {
+        eprintln!("herder: record Claude trust ownership: {error:#}");
+        run.worktree.set_claude_trust_file(None);
+        return;
+    }
+    match trust::seed_for_managed_worktree(&locked.root, profile.as_deref(), &source_repo, &run.repo) {
+        Ok(SeedOutcome::Seeded(path)) => run.worktree.set_claude_trust_file(Some(path)),
+        Ok(SeedOutcome::AlreadyTrusted) => run.worktree.set_claude_trust_file(None),
+        Ok(SeedOutcome::NotEligible(reason)) => {
+            eprintln!("herder: Claude trust not inherited: {reason}");
+            run.worktree.set_claude_trust_file(None);
+        }
+        Err(error) => {
+            eprintln!("herder: seed Claude worktree trust: {error:#}");
+            run.worktree.set_claude_trust_file(None);
+        }
+    }
+    let _ = locked.save(run);
+}
+
 fn launch_staged(
     mut run: Run,
     locked: &LockedRun,
     mut pending_wt: Option<PendingWorktree>,
     pane: bool,
+    inherit_trust: bool,
 ) -> (Launched, i32) {
+    if inherit_trust {
+        seed_claude_trust(&mut run, locked);
+    }
     let outcome = match runs::launch(&mut run, LaunchPhase::Initial, locked) {
         Err(error) => {
             if matches!(run.launch, Launch::Failed { .. })
                 && let Some(wt) = pending_wt.take()
             {
-                // Worker never started; clean up the staged worktree immediately.
+                // Worker never started; clean up the staged worktree and any seeded trust immediately.
                 // Keep `worktree_managed` active if removal fails so `herder clean` can retry later.
+                if let Some(trust_file) = run.worktree.claude_trust_file().map(Path::to_path_buf) {
+                    match trust::revoke_seeded(&locked.root, &trust_file, &run.repo) {
+                        Ok(()) => run.worktree.set_claude_trust_file(None),
+                        Err(error) => eprintln!("herder: revoke seeded trust: {error:#}; clean retries"),
+                    }
+                }
                 if wt.remove_now().is_ok() {
                     run.worktree.mark_removed();
-                    let _ = locked.save(&run);
                 }
+                let _ = locked.save(&run);
             } else if let Some(mut wt) = pending_wt.take() {
                 wt.defuse();
             }
@@ -292,6 +332,7 @@ fn dispatch_single(
             expected_head: spec.expected_head.as_deref(),
             expected_branch: spec.expected_branch.as_deref(),
             worktree: spec.worktree.as_deref(),
+            no_inherit_trust: spec.no_inherit_trust,
             time_limit: spec.time_limit,
             brief: &bytes,
         };
@@ -341,7 +382,7 @@ fn dispatch_single(
     if let Some(slot) = slot {
         slot.assign(&run.id)?;
     }
-    let (mut launched, code) = launch_staged(run, &locked, pending_wt, spec.pane);
+    let (mut launched, code) = launch_staged(run, &locked, pending_wt, spec.pane, !spec.no_inherit_trust);
     // Checked dispatch acquires the published run lock again.
     drop(locked);
     drop(lifecycle);
@@ -385,7 +426,7 @@ fn dispatch_matrix(spec: DispatchSpec<'_>, arms: Vec<ResolvedArm>) -> Result<(Ou
             let run = spec.build_run(&staged, run_name, &arm, &target, snapshot, None);
             let StagedRun { id, mut locked, lifecycle: _lifecycle, pending_wt, .. } = staged;
             spec.store.publish(&mut locked, &run, &spec.store.dir(&id))?;
-            Ok(launch_staged(run, &locked, pending_wt, spec.pane))
+            Ok(launch_staged(run, &locked, pending_wt, spec.pane, !spec.no_inherit_trust))
         })();
         match result {
             Ok((launched, one_code)) => {
@@ -434,6 +475,7 @@ pub(crate) fn dispatch(
         expected_head,
         expected_branch,
         worktree,
+        no_inherit_trust,
         time_limit,
         ..
     } = args;
@@ -450,6 +492,7 @@ pub(crate) fn dispatch(
         expected_head,
         expected_branch,
         worktree,
+        no_inherit_trust,
         time_limit,
         claude_gateway: None,
     };
@@ -490,9 +533,15 @@ struct DispatchPayload<'a> {
     expected_branch: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worktree: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_false")]
+    no_inherit_trust: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     time_limit: Option<u64>,
     brief: &'a [u8],
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn verify_launched_attempt(

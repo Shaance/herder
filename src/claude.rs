@@ -18,6 +18,7 @@ use std::{
 };
 
 pub mod release;
+pub mod trust;
 
 /// Provider and transport switches that route Claude Code away from the base URL.
 /// A pinned launch sets each to "" in herder's `--settings` env, which cancels any
