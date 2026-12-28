@@ -71,7 +71,10 @@ pub fn launch_with_source(
             {
                 let profile =
                     profile.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none (default)".into());
-                format!("open `claude` in {} under profile {profile} once and accept trust", run.repo.display())
+                format!(
+                    "open `claude` in {} under profile {profile} once and accept trust",
+                    run.source_root().display()
+                )
             } else {
                 "inspect the executor message and run herder doctor; correct the cause before retrying".into()
             };

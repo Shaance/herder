@@ -19,6 +19,9 @@ pub fn validate_request_id(id: &str) -> Result<(), &'static str> {
 pub struct ManagedWorktree {
     pub source_repo: PathBuf,
     pub active: bool,
+    /// Trust store holding this worktree's Herder-seeded Claude trust entry; optional
+    /// on the wire (old run.json files decode identically) via `WorktreeRecord`'s impls.
+    pub claude_trust_file: Option<PathBuf>,
 }
 
 /// Flattened `run.json` worktree metadata preserving flat `source_repo` / `worktree_managed` keys
@@ -28,7 +31,7 @@ pub struct WorktreeRecord(pub Option<ManagedWorktree>);
 
 impl WorktreeRecord {
     pub fn managed(source_repo: PathBuf) -> Self {
-        Self(Some(ManagedWorktree { source_repo, active: true }))
+        Self(Some(ManagedWorktree { source_repo, active: true, claude_trust_file: None }))
     }
 
     pub fn as_ref(&self) -> Option<&ManagedWorktree> {
@@ -37,6 +40,16 @@ impl WorktreeRecord {
 
     pub fn source_repo(&self) -> Option<&Path> {
         self.0.as_ref().map(|wt| wt.source_repo.as_path())
+    }
+
+    pub fn claude_trust_file(&self) -> Option<&Path> {
+        self.0.as_ref()?.claude_trust_file.as_deref()
+    }
+
+    pub fn set_claude_trust_file(&mut self, file: Option<PathBuf>) {
+        if let Some(wt) = &mut self.0 {
+            wt.claude_trust_file = file;
+        }
     }
 
     pub fn mark_removed(&mut self) {
@@ -52,9 +65,12 @@ impl Serialize for WorktreeRecord {
         match &self.0 {
             None => serializer.serialize_map(Some(0))?.end(),
             Some(wt) => {
-                let mut map = serializer.serialize_map(Some(2))?;
+                let mut map = serializer.serialize_map(Some(2 + usize::from(wt.claude_trust_file.is_some())))?;
                 map.serialize_entry("source_repo", &wt.source_repo)?;
                 map.serialize_entry("worktree_managed", &wt.active)?;
+                if let Some(file) = &wt.claude_trust_file {
+                    map.serialize_entry("claude_trust_file", file)?;
+                }
                 map.end()
             }
         }
@@ -69,12 +85,16 @@ impl<'de> Deserialize<'de> for WorktreeRecord {
             source_repo: Option<PathBuf>,
             #[serde(default)]
             worktree_managed: Option<bool>,
+            #[serde(default)]
+            claude_trust_file: Option<PathBuf>,
         }
         let raw = Raw::deserialize(deserializer)?;
-        match (raw.source_repo, raw.worktree_managed) {
-            (None, None) => Ok(Self(None)),
-            (Some(source_repo), Some(active)) => Ok(Self(Some(ManagedWorktree { source_repo, active }))),
-            (Some(_), None) | (None, Some(_)) => Err(serde::de::Error::custom(
+        match (raw.source_repo, raw.worktree_managed, raw.claude_trust_file) {
+            (None, None, None) => Ok(Self(None)),
+            (Some(source_repo), Some(active), claude_trust_file) => {
+                Ok(Self(Some(ManagedWorktree { source_repo, active, claude_trust_file })))
+            }
+            _ => Err(serde::de::Error::custom(
                 "run.json worktree metadata must provide both source_repo and worktree_managed",
             )),
         }
@@ -973,16 +993,32 @@ mod tests {
             serde_json::from_str(r#"{"repo":"/wt","source_repo":"/src","worktree_managed":false}"#).unwrap();
         assert_eq!(
             cleaned.worktree,
-            WorktreeRecord(Some(ManagedWorktree { source_repo: PathBuf::from("/src"), active: false }))
+            WorktreeRecord(Some(ManagedWorktree {
+                source_repo: PathBuf::from("/src"),
+                active: false,
+                claude_trust_file: None,
+            }))
         );
         assert_eq!(
             serde_json::to_string(&cleaned).unwrap(),
             r#"{"repo":"/wt","source_repo":"/src","worktree_managed":false}"#
         );
 
+        // The seeded trust store round-trips; old records without it decode identically.
+        let seeded: Wrapper = serde_json::from_str(
+            r#"{"repo":"/wt","source_repo":"/src","worktree_managed":true,"claude_trust_file":"/home/.claude.json"}"#,
+        )
+        .unwrap();
+        assert_eq!(seeded.worktree.claude_trust_file(), Some(Path::new("/home/.claude.json")));
+        assert_eq!(
+            serde_json::to_string(&seeded).unwrap(),
+            r#"{"repo":"/wt","source_repo":"/src","worktree_managed":true,"claude_trust_file":"/home/.claude.json"}"#
+        );
+
         for invalid in [
             r#"{"repo":"/wt","source_repo":"/src"}"#,
             r#"{"repo":"/wt","worktree_managed":true}"#,
+            r#"{"repo":"/wt","claude_trust_file":"/home/.claude.json"}"#,
             r#"{"repo":"/wt","source_repo":"/src","worktree_managed":"yes"}"#,
             r#"{"repo":"/wt","source_repo":123,"worktree_managed":true}"#,
         ] {

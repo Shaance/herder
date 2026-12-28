@@ -277,6 +277,10 @@ pub(crate) struct DispatchArgs {
     /// Defaults to `from-head` (pins current HEAD of --repo); optionally pass a commit or branch ref.
     #[arg(long, num_args = 0..=1, default_missing_value = "from-head", value_name = "REF")]
     pub worktree: Option<String>,
+    /// Do not seed Claude trust for a managed --worktree from a trusted source repo
+    /// (default: inherit, so a trusted checkout's worktrees launch without a trust prompt)
+    #[arg(long, requires = "worktree")]
+    pub no_inherit_trust: bool,
     /// Per-attempt wall-clock limit in seconds (passed as native --time-limit on Vibe; pass --soft-deadline to `herder wait` to enforce wall-clock deadlines on all executors, coordinating Vibe's native grace buffer)
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub time_limit: Option<u64>,

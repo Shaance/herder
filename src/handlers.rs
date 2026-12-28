@@ -195,6 +195,12 @@ fn handle_clean(store: &Store, selector: &str) -> Result<(Output, i32)> {
         ));
     }
     crate::worktree::remove(&wt.source_repo, &run.repo)?;
+    if let Some(trust_file) = wt.claude_trust_file.clone() {
+        match crate::claude::trust::revoke_seeded(store.root(), &trust_file, &run.repo) {
+            Ok(()) => run.worktree.set_claude_trust_file(None),
+            Err(error) => eprintln!("herder: revoke seeded Claude trust for run {}: {error:#}", run.id),
+        }
+    }
     run.worktree.mark_removed();
     guard.locked.save(&run)?;
     Ok((Output::Run { run: Box::new(run), observation, detail: RunDetail::Clean { removed: true } }, 0))
