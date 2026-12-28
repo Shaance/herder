@@ -343,14 +343,14 @@ fn codex(ctx: &Ctx, native: Option<&Native>, home: &Path) -> AttemptUsage {
         usage.effective_model = rollout.and_then(|rollout| rollout.model);
         return usage;
     }
-    let known_lower = (completed > 0 && consistent).then_some(turns).flatten();
+    let known_lower = (completed > 0).then_some(turns).flatten().filter(|t| t.invariant_ok());
     // Killed, stopped, failed or partial: the rollout's cumulative token_count is the only usage left.
     if let Some(rollout) = rollout {
         let mut usage = ctx.base("codex_rollout");
         match rollout.total.as_ref().and_then(codex_total) {
             None => usage.unknown_reason = Some("no_token_count_in_rollout".into()),
             Some(total) => match ctx.delta(total) {
-                Ok(delta) if ctx.attempt.get() == 1 || delta.input > 0 || delta.output > 0 => {
+                Ok(delta) => {
                     // Never replace a proven completed-turn lower bound with a smaller rollout delta.
                     if let Some(lower) = known_lower
                         && (delta.input < lower.input || delta.output < lower.output)
@@ -361,15 +361,16 @@ fn codex(ctx: &Ctx, native: Option<&Native>, home: &Path) -> AttemptUsage {
                         partial_usage.unknown_reason = Some(partial.unwrap_or("incomplete_codex_stream").into());
                         return partial_usage;
                     }
-                    delta.apply(&mut usage);
-                    usage.effective_model = rollout.model;
-                }
-                Ok(_) => {
-                    // Cumulative equals the prior baseline: the resume died before any new token
-                    // count; only a turn_context beyond the prior attempts is this attempt's.
-                    usage.unknown_reason = Some("no_attempt_usage_in_rollout".into());
-                    if rollout.turn_contexts > ctx.prior.len() {
+                    if ctx.attempt.get() == 1 || delta.input > 0 || delta.output > 0 {
+                        delta.apply(&mut usage);
                         usage.effective_model = rollout.model;
+                    } else {
+                        // Cumulative equals the prior baseline: the resume died before any new token
+                        // count; only a turn_context beyond the prior attempts is this attempt's.
+                        usage.unknown_reason = Some("no_attempt_usage_in_rollout".into());
+                        if rollout.turn_contexts > ctx.prior.len() {
+                            usage.effective_model = rollout.model;
+                        }
                     }
                 }
                 Err(reason) => usage.unknown_reason = Some(reason.into()),
@@ -518,9 +519,9 @@ fn claude(ctx: &Ctx, native: Option<&Native>) -> AttemptUsage {
                 } else {
                     bad_unkeyed_assistant = true;
                 }
-            } else if event.pointer("/message/usage").is_some() {
-                // Track distinct malformed/null usage messages so they fail closed unless another
-                // content block for the same message id supplies valid usage.
+            } else {
+                // Track every assistant message lacking valid usage (absent, null or malformed)
+                // so it fails closed unless another block for the same message id supplies usage.
                 match text(&event, "/message/id") {
                     Some(id) => {
                         bad_assistant_ids.insert(id.to_owned());
@@ -1521,6 +1522,20 @@ mod tests {
         let usage = extract(&make_run(claude_launched(&profile), 1, CREATED), ONE, temp.path());
         assert_eq!(usage.source, "claude_transcript");
         assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
+        // Same when a distinct assistant after cost-state omits the usage field completely.
+        write_transcript(
+            &profile,
+            "sess-1",
+            &[
+                assistant("m1", "real/model", false, 80, 8, 0, 0),
+                json!({"type": "cost-state", "totalCostUSD": 1.0, "hasUnknownModelCost": false,
+                    "modelUsage": {"a": {"inputTokens": 100, "outputTokens": 10}}}),
+                json!({"type": "assistant", "message": {"id": "m2", "model": "real/model"}}),
+            ],
+        );
+        let usage2 = extract(&make_run(claude_launched(&profile), 1, CREATED), ONE, temp.path());
+        assert_eq!(usage2.source, "claude_transcript");
+        assert_eq!(usage2.unknown_reason.as_deref(), Some("malformed_usage_stream"));
     }
 
     #[test]
@@ -1532,6 +1547,7 @@ mod tests {
         write_jsonl(
             &dir.join("events.jsonl"),
             &[
+                json!({"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 30, "output_tokens": 2}}),
                 json!({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 10}}),
                 json!({"type": "turn.failed"}),
             ],
@@ -1552,7 +1568,32 @@ mod tests {
         assert_eq!(usage.source, "codex_events");
         assert_eq!(usage.input_tokens, Some(100));
         assert_eq!(usage.output_tokens, Some(10));
-        assert_eq!(usage.unknown_reason.as_deref(), Some("incomplete_codex_stream"));
+        assert_eq!(usage.unknown_reason.as_deref(), Some("inconsistent_usage_totals"));
+        // Also on a resumed attempt with a zero-delta rollout after a valid completed turn.
+        write_jsonl(
+            &dir.join("events2.jsonl"),
+            &[
+                json!({"type": "turn.completed", "usage": {"input_tokens": 50, "output_tokens": 5}}),
+                json!({"type": "turn.failed"}),
+            ],
+        );
+        write_rollout(
+            &home,
+            CREATED,
+            "t-1",
+            &[
+                json!({"type": "turn_context", "payload": {"model": "azure_ai/gpt-6.3-astra"}}),
+                json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": 100, "output_tokens": 10}
+                }}}),
+            ],
+        );
+        let prior = [prior_entry(1, 100, 10, 0, 0, None)];
+        let resumed = codex(&ctx(&dir, 2, &prior, CREATED), Some(&native), &home);
+        assert_eq!(resumed.source, "codex_events");
+        assert_eq!(resumed.input_tokens, Some(50));
+        assert_eq!(resumed.output_tokens, Some(5));
+        assert_eq!(resumed.unknown_reason.as_deref(), Some("incomplete_codex_stream"));
     }
 
     #[test]
