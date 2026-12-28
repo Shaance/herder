@@ -131,7 +131,7 @@ fn wait_any_returns_first_settled_and_all_polls_until_every_run_settles() {
     for (index, id) in [&second, &first].iter().enumerate() {
         assert_eq!(
             any["data"]["runs"][index],
-            json!({"id":id,"name":id,"state":if index == 0 {"running"} else {"failed"},"report_path":f.dir(id).join("final.md")})
+            json!({"id":id,"name":id,"state":if index == 0 {"running"} else {"failed"},"attempt":1,"report_path":f.dir(id).join("final.md")})
         );
     }
     let mut child =
@@ -1642,4 +1642,52 @@ fn dispatch_worktree_launch_failure_preserves_worktree_managed_when_remove_fails
     let cleaned = f.call(&["clean", failed_id], 0);
     assert_eq!(cleaned["data"]["run"]["worktree_managed"], false, "{cleaned}");
     assert!(!wt_path.exists(), "worktree {} still exists after clean", wt_path.display());
+}
+
+#[test]
+fn verify_json_emits_top_level_verification_and_changed_files() {
+    let f = Fixture::new();
+    let id = f.dispatch("codex", &["--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.write_repo("src/worker.rs", "worker edit");
+    f.write_repo("src/my notes.txt", "spaced name");
+    f.status("exited", "COMPLETED");
+    let result = f.call(&["verify", &id, "--check", "true"], 0);
+    assert_eq!(result["data"]["verification"]["verdict"], "pass");
+    assert_eq!(result["data"]["verification"]["attempt"], 1);
+    assert_eq!(result["data"]["verification"]["checks"][0]["command"], "baseline scope");
+    assert_eq!(result["data"]["changed_files"], json!(["src/my notes.txt", "src/worker.rs"]));
+    assert_eq!(result["data"]["run"]["verifications"][0]["verdict"], "pass");
+    assert_eq!(result["data"]["run"]["verifications"][0]["checks"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn verify_timeout_saves_failed_verdict_and_kills_the_check_group() {
+    let f = Fixture::new();
+    let id = f.dispatch("codex", &["--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.write_repo("src/worker.rs", "worker edit");
+    f.status("exited", "COMPLETED");
+    let started = Instant::now();
+    let result = f.call(
+        &[
+            "verify",
+            &id,
+            "--timeout",
+            "2",
+            "--check",
+            "(sleep 2; touch \"$HERDER_STATE_DIR/grandchild-survived\") & wait",
+            "--check",
+            "touch \"$HERDER_STATE_DIR/second-check-ran\"",
+        ],
+        1,
+    );
+    assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+    assert_eq!(result["data"]["verification"]["verdict"], "fail");
+    let checks = result["data"]["verification"]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 3, "scope, evidence and the timed-out check; the rest are skipped: {checks:?}");
+    assert_eq!(checks[2]["exit_code"], Value::Null);
+    assert!(checks[2]["output"].as_str().unwrap().contains("command timed out"));
+    assert_eq!(f.record(&id)["verifications"][0]["verdict"], "fail");
+    assert!(!f.state.join("second-check-ran").exists(), "a check ran after the deadline");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!f.state.join("grandchild-survived").exists(), "a grandchild outlived the timed-out check");
 }
