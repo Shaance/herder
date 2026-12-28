@@ -103,6 +103,10 @@ fn bounded_output_bytes(cmd: &mut Command, deadline: Instant) -> Result<(Option<
 
 /// Grace period between SIGTERM and SIGKILL when terminating a verification command's process group.
 const VERIFY_COMMAND_GRACE: Duration = Duration::from_secs(2);
+/// Shorter grace used when Herder itself receives SIGTERM/SIGINT, leaving margin inside an outer
+/// supervisor's own 2s SIGTERM->SIGKILL grace (such as Drover's) so resistant check groups are
+/// SIGKILL'd before Herder is killed.
+const VERIFY_CANCEL_GRACE: Duration = Duration::from_millis(500);
 
 static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -198,7 +202,7 @@ fn run_verify_command_with_grace(
     let pgid = libc::pid_t::try_from(child.id()).unwrap_or(0);
     let status = loop {
         if let Some(signum) = received_signal() {
-            terminate_process_group(&mut child, pgid, grace)?;
+            terminate_process_group(&mut child, pgid, grace.min(VERIFY_CANCEL_GRACE))?;
             reraise(signum);
         }
         // The deadline is checked before collecting an exit status, so a command that finishes
@@ -237,31 +241,46 @@ fn group_alive(pgid: libc::pid_t) -> bool {
 }
 
 /// Signals a whole process group: SIGTERM, up to `grace` for every member to exit, then SIGKILL.
-/// Reaps the direct child either way and briefly waits for killed grandchildren to disappear.
+/// External cancellation arriving mid-grace shortens the remaining wait to `VERIFY_CANCEL_GRACE`
+/// so Herder escalates before an outer supervisor's own grace expires. Reaps the direct child
+/// either way and briefly waits for killed grandchildren to disappear.
 fn terminate_process_group(child: &mut std::process::Child, pgid: libc::pid_t, grace: Duration) -> Result<()> {
     if pgid <= 0 {
         return Ok(());
     }
     // SAFETY: the group id is the spawned child's own positive pid.
     unsafe { libc::kill(-pgid, libc::SIGTERM) };
-    let deadline = Instant::now() + grace;
+    let mut deadline = Instant::now() + grace;
+    let mut shortened = received_signal().is_some();
+    let mut alive = true;
     loop {
         let _ = child.try_wait()?;
-        if !group_alive(pgid) || Instant::now() >= deadline {
+        if !group_alive(pgid) {
+            alive = false;
+            break;
+        }
+        if !shortened && received_signal().is_some() {
+            deadline = deadline.min(Instant::now() + VERIFY_CANCEL_GRACE);
+            shortened = true;
+        }
+        if Instant::now() >= deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
     }
-    if group_alive(pgid) {
+    if alive {
         // SAFETY: same group id; SIGKILL cannot be caught or ignored.
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
         let _ = child.kill();
     }
     let _ = child.wait();
-    // Init can lag reaping killed grandchildren; give the group a moment to disappear.
-    let reap_deadline = Instant::now() + Duration::from_millis(500);
-    while group_alive(pgid) && Instant::now() < reap_deadline {
-        std::thread::sleep(Duration::from_millis(20));
+    if alive {
+        // Init can lag reaping killed grandchildren; give the group a moment to disappear.
+        let reap_wait = if shortened { Duration::from_millis(200) } else { Duration::from_millis(500) };
+        let reap_deadline = Instant::now() + reap_wait;
+        while group_alive(pgid) && Instant::now() < reap_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     Ok(())
 }

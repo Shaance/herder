@@ -1759,6 +1759,63 @@ fn verify_forwards_sigterm_to_the_running_check_group() {
 }
 
 #[test]
+fn verify_kills_term_ignoring_descendant_within_outer_two_second_grace() {
+    let f = Fixture::new();
+    let id = f.dispatch("codex", &["--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    f.write_repo("src/worker.rs", "worker edit");
+    f.status("exited", "COMPLETED");
+    let mut herder = f
+        .cmd()
+        .arg("--json")
+        .args([
+            "verify",
+            &id,
+            "--check",
+            "trap '' TERM; (trap '' TERM; exec sleep 30) & echo $! > \"$HERDER_STATE_DIR/grandchild.pid\"; wait",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid_file = f.state.join("grandchild.pid");
+    for _ in 0..200 {
+        if pid_file.exists() && !fs::read_to_string(&pid_file).unwrap().trim().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let grandchild: libc::pid_t = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    let sent = std::time::Instant::now();
+    // SAFETY: signals only the herder child this test spawned.
+    assert_eq!(unsafe { libc::kill(herder.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    // Simulate Drover's 2s outer grace: Herder must escalate to SIGKILL and exit well before 1.8s.
+    let status = loop {
+        if let Some(status) = herder.try_wait().unwrap() {
+            break status;
+        }
+        if sent.elapsed() >= Duration::from_millis(1800) {
+            let _ = herder.kill();
+            let _ = herder.wait();
+            unsafe { libc::kill(grandchild, libc::SIGKILL) };
+            panic!("herder did not finish canceling TERM-ignoring descendant within 1.8s outer grace");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "herder did not exit by SIGTERM: {status:?}");
+    let reaped = (0..50).any(|_| {
+        if unsafe { libc::kill(grandchild, 0) } != 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        false
+    });
+    if !reaped {
+        unsafe { libc::kill(grandchild, libc::SIGKILL) };
+    }
+    assert!(reaped, "TERM-ignoring grandchild {grandchild} survived herder's SIGTERM");
+}
+
+#[test]
 fn verify_huge_timeout_returns_a_clean_error() {
     let f = Fixture::new();
     let id = f.dispatch("codex", &["--path", "src/"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
