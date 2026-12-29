@@ -316,7 +316,7 @@ fn status_tail_emits_structured_vibe_events_parsed_before_line_truncation() {
     let tail = &status["data"]["tail"];
     // Raw lines stay truncated at 500 chars as before.
     assert!(tail["lines"].as_array().unwrap().iter().any(|line| line.as_str().unwrap().contains("...[+")));
-    // Structured events parse the full JSONL line before the 400/500-byte line truncation.
+    // Structured events parse the full JSONL line before the 500-character line truncation.
     let events = tail["events"].as_array().unwrap();
     assert_eq!(events.len(), 3, "{tail}");
     assert_eq!(events[0]["kind"], "todo");
@@ -368,6 +368,62 @@ fn status_tail_hides_hook_spam_so_real_tool_calls_survive_the_budget() {
     assert_eq!(events[0]["summary"], "git status #1");
     assert_eq!(events[1]["summary"], "git status #2");
     assert_eq!(tail["hooks_hidden"], 200, "{tail}");
+}
+
+/// Hooks placed after and between real tools never displace them from the budget.
+#[test]
+fn status_tail_keeps_real_tools_when_hooks_follow_and_interleave_them() {
+    let f = Fixture::new();
+    let id = f.launch("vibe");
+    let path = f.dir(&id).join("events.jsonl");
+    let hook = |index: usize| {
+        json!({"type": "checkpoint", "kind": "hook_run", "message": format!("hook {index}")}).to_string()
+    };
+    let tool = |index: usize| {
+        json!({
+            "type": "effect", "detail": {"kind": "shell", "display": {"settledMessage": format!("git status #{index}")}},
+            "state": {"status": "completed"},
+        })
+        .to_string()
+    };
+    let lines = [tool(0), hook(0), hook(1), tool(1), hook(2), tool(2), hook(3), hook(4)];
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let status = f.call(&["status", &id, "--tail", "2"], 0);
+    let tail = &status["data"]["tail"];
+    let events = tail["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2, "{tail}");
+    assert_eq!(events[0]["summary"], "git status #1");
+    assert_eq!(events[1]["summary"], "git status #2");
+    assert_eq!(tail["hooks_hidden"], 5, "{tail}");
+}
+
+/// Agy nests its result outcome; the tail reads `.result.{status,error,response}`.
+#[test]
+fn status_tail_parses_agy_nested_result_events() {
+    let f = Fixture::new();
+    let id = f.dispatch("agy", &["--model", "gemini-4-neon-high"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    let path = f.dir(&id).join("events.jsonl");
+    let lines = [
+        json!({"event": "result", "timestamp": "2026-12-29T10:00:00Z",
+            "result": {"status": "SUCCESS", "response": "Report header\nmore detail", "error": null}}),
+        json!({"event": "result", "result": {"status": "ERROR", "error": "interrupted", "response": null}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    fs::write(&path, lines).unwrap();
+    let status = f.call(&["status", &id, "--tail", "10"], 0);
+    let events = status["data"]["tail"]["events"].as_array().unwrap();
+    let success = events.iter().find(|event| event["summary"] == "Report header").expect("{status}");
+    assert_eq!(success["kind"], "lifecycle");
+    assert_eq!(success["name"], "result");
+    assert_eq!(success["status"], "ok");
+    assert_eq!(success["detail"], "Report header\nmore detail");
+    let failure = events.iter().find(|event| event["summary"] == "interrupted").expect("{status}");
+    assert_eq!(failure["status"], "error");
+    assert!(failure.get("detail").is_none(), "{failure}");
 }
 
 #[test]

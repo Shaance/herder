@@ -259,13 +259,79 @@ fn failure_detail_never_marks_terminated_usage_or_timeout_retryable() {
         assert_eq!(observation["failure"]["retryable"], json!(false), "{outcome}: {observation}");
         assert!(observation.get("rate_limited").is_none(), "{outcome}: {observation}");
     }
-    // A terminate signal recorded in evidence is Terminated, not a retryable provider error.
-    let stopped = f.launch("vibe");
-    fs::write(f.dir(&stopped).join("stderr.log"), "killed by herder stop\n").unwrap();
-    f.status("exited", "DIED");
-    let observation = observe(&f, &stopped);
-    assert_eq!(observation["failure"]["class"], "terminated", "{observation}");
+}
+
+/// A real `herder stop` classifies from the typed launch intent, never from stderr text.
+#[test]
+fn a_real_stop_classifies_terminated_from_the_typed_intent() {
+    let f = Fixture::new();
+    let id = f.launch("vibe");
+    let dir = f.dir(&id);
+    // The status adapter's argv must name the active attempt's out dir for the stop to confirm it.
+    f.write("skills/ps", &format!("vibe {}\n", dir.join("out").display()));
+    let stopped = f.call(&["stop", &id], 0);
+    let observation = &stopped["data"]["observation"];
+    assert_eq!(observation["state"], "stopped", "{stopped}");
+    // No artifact says "herder stop": the classification comes from Launch::Intent::Stopped.
+    assert!(!dir.join("stderr.log").exists());
+    assert_eq!(
+        observation["failure"],
+        json!({"class": "terminated", "retryable": false, "summary": "terminated"}),
+        "{stopped}"
+    );
+    assert!(observation.get("rate_limited").is_none(), "{stopped}");
+    // The same classification is served by every later observation of the stopped run.
+    let status = observe(&f, &id);
+    assert_eq!(status["failure"], observation["failure"], "{status}");
+}
+
+/// An earlier transient 429/500 in stderr never reclassifies a stopped run as retryable.
+#[test]
+fn a_stopped_run_with_earlier_rate_limit_or_http_error_evidence_stays_terminated() {
+    let f = Fixture::new();
+    let id = f.launch("vibe");
+    let dir = f.dir(&id);
+    f.write("skills/ps", &format!("vibe {}\n", dir.join("out").display()));
+    fs::write(
+        dir.join("stderr.log"),
+        "warning: provider returned HTTP status 429 (retrying)\nwarning: HTTP status 500 on attempt 2\nretry-after: 30\n",
+    )
+    .unwrap();
+    let stopped = f.call(&["stop", &id], 0);
+    let observation = &stopped["data"]["observation"];
+    assert_eq!(observation["state"], "stopped", "{stopped}");
+    assert_eq!(observation["failure"]["class"], "terminated", "{stopped}");
+    assert_eq!(observation["failure"]["retryable"], json!(false), "{stopped}");
+    // The newest matching line still names the HTTP status that was seen.
+    assert_eq!(observation["failure"]["http_status"], json!(500), "{stopped}");
+    assert!(observation.get("rate_limited").is_none(), "{stopped}");
+    assert!(observation.get("retry_after_seconds").is_none(), "{stopped}");
+}
+
+/// Only HTTP error statuses count, and the newest matching line wins.
+#[test]
+fn http_status_ignores_success_codes_and_takes_the_newest_error_line() {
+    let f = Fixture::new();
+    // A 200 response never becomes an http_status at all.
+    let ok = failed_with_export(&f, "upstream answered HTTP 200 with an empty body");
+    let observation = observe(&f, &ok);
+    assert_eq!(observation["failure"]["class"], "provider_error", "{observation}");
     assert_eq!(observation["failure"]["retryable"], json!(false), "{observation}");
+    assert!(observation["failure"].get("http_status").is_none(), "{observation}");
+
+    // An earlier 200 followed by a terminal 500 is a retryable provider error.
+    let later = failed_with_export(&f, "GET /health HTTP 200 OK\nprovider returned HTTP status 500");
+    let observation = observe(&f, &later);
+    assert_eq!(observation["failure"]["class"], "provider_error", "{observation}");
+    assert_eq!(observation["failure"]["http_status"], json!(500), "{observation}");
+    assert_eq!(observation["failure"]["retryable"], json!(true), "{observation}");
+
+    // An earlier 404 followed by a terminal 429 on the same line is a rate limit.
+    let limited = failed_with_export(&f, "cache lookup status code 404; provider returned HTTP 429");
+    let observation = observe(&f, &limited);
+    assert_eq!(observation["failure"]["class"], "rate_limited", "{observation}");
+    assert_eq!(observation["failure"]["http_status"], json!(429), "{observation}");
+    assert_eq!(observation["failure"]["retryable"], json!(true), "{observation}");
 }
 
 #[test]
@@ -332,10 +398,8 @@ fn finished_runs_stay_byte_identical_with_no_failure_field() {
     f.status("exited", "COMPLETED");
     let status = f.call(&["status", &id], 0);
     let observation = &status["data"]["observation"];
-    assert_eq!(observation["state"], "finished");
-    assert!(observation.get("failure").is_none(), "{observation}");
-    assert!(observation.get("rate_limited").is_none(), "{observation}");
-    assert!(observation.get("retry_after_seconds").is_none(), "{observation}");
+    // The finished observation is pinned: no failure, rate_limited or retry_after_seconds key.
+    assert_eq!(observation, &json!({"state":"finished","evidence":"state=exited pid=43210\nverdict: COMPLETED\n"}));
     let text = f.cmd().args(["--json", "status", &id]).output().unwrap();
     assert!(!String::from_utf8_lossy(&text.stdout).contains("failure"));
 }

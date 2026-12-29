@@ -314,6 +314,107 @@ fn stopped_vibe_usage_falls_back_to_cumulative_meta_delta_and_fails_closed_witho
     assert!(usage.get("unknown_reason").is_none(), "{usage}");
 }
 
+/// A normal finished attempt 1 (no cache-write counter in the export) is still an exact
+/// baseline for attempt 2's cumulative `meta.json` delta.
+#[test]
+fn finished_vibe_export_attempt_is_a_clean_baseline_for_a_stopped_second_attempt() {
+    let f = Fixture::new();
+    let save_dir = f.root.join("vibe-sessions");
+    let id = f.launch("vibe");
+    let dir = f.dir(&id);
+    fs::write(dir.join("vibe-session-save-dir"), format!("{}\n", save_dir.display())).unwrap();
+    fs::create_dir_all(dir.join("out")).unwrap();
+    fs::write(dir.join("out/export.json"), vibe_export().to_string()).unwrap();
+    f.status("exited", "COMPLETED");
+    let first = f.call(&["status", &id], 0);
+    let usage = &first["data"]["run"]["attempt_usage"][0];
+    assert_eq!(usage["source"], "vibe_export", "{usage}");
+    assert!(usage.get("cache_write_tokens").is_none(), "{usage}");
+    assert!(usage.get("unknown_reason").is_none(), "{usage}");
+
+    // Attempt 2 is stopped after the session store's cumulative total grew.
+    f.call(&["resume", &id, "--brief", f.root.join("brief.md").to_str().unwrap()], 0);
+    write_unified(
+        &save_dir,
+        "native-1",
+        Some(json!({"session_id": "native-1", "child_sessions": [], "token_usage": {
+            "input_tokens": 800000, "output_tokens": 20000, "cached_input_tokens": 600000,
+        }})),
+        &[],
+    );
+    fs::create_dir_all(dir.join("out2")).unwrap();
+    fs::write(dir.join("out2/export.json"), terminated_export(false).to_string()).unwrap();
+    fs::write(f.skills.join("status"), "state=exited pid=43211\nverdict: STOPPED (terminated)\n").unwrap();
+    let second = f.call(&["status", &id], 0);
+    let usage = &second["data"]["run"]["attempt_usage"][1];
+    assert_eq!(usage["attempt"], 2, "{usage}");
+    assert_eq!(usage["source"], "vibe_session_meta", "{usage}");
+    assert_eq!(usage["input_tokens"], 800000 - 692309, "{usage}");
+    assert_eq!(usage["output_tokens"], 20000 - 10922, "{usage}");
+    assert_eq!(usage["cache_read_tokens"], 600000 - 584647, "{usage}");
+    assert!(usage.get("unknown_reason").is_none(), "{usage}");
+}
+
+/// A pre-turn `usage_error` export never pulls the session's earlier tokens.
+#[test]
+fn usage_error_export_records_no_tokens_from_the_session_store() {
+    let f = Fixture::new();
+    let save_dir = f.root.join("vibe-sessions");
+    let id = f.launch("vibe");
+    let dir = f.dir(&id);
+    fs::write(dir.join("vibe-session-save-dir"), format!("{}\n", save_dir.display())).unwrap();
+    write_jsonl(&dir.join("events.jsonl"), &[json!({"type": "message", "turnId": "turn-one"})]);
+    write_unified(
+        &save_dir,
+        "native-1",
+        Some(json!({"session_id": "native-1", "child_sessions": [], "token_usage": {
+            "input_tokens": 999, "output_tokens": 99, "cached_input_tokens": 0,
+        }})),
+        &[vec![usage_session_updated("turn-one", 999, 99, 0)]],
+    );
+    fs::create_dir_all(dir.join("out")).unwrap();
+    fs::write(
+        dir.join("out/export.json"),
+        json!({"outcome": "usage_error", "usage": null, "cost_usd": null, "config": null,
+            "error": {"message": "price limit reached"}})
+        .to_string(),
+    )
+    .unwrap();
+    f.status("exited", "FAILED");
+    let status = f.call(&["status", &id], 0);
+    let usage = &status["data"]["run"]["attempt_usage"][0];
+    assert_eq!(usage["source"], "vibe_export", "{usage}");
+    assert!(usage.get("input_tokens").is_none(), "{usage}");
+    assert_eq!(usage["unknown_reason"], "export_usage_null", "{usage}");
+}
+
+/// A corrupt trailing event in the attempt's own stream fails the recovery closed.
+#[test]
+fn corrupt_event_stream_fails_vibe_usage_recovery_closed() {
+    let f = Fixture::new();
+    let save_dir = f.root.join("vibe-sessions");
+    let id = f.launch("vibe");
+    let dir = f.dir(&id);
+    fs::write(dir.join("vibe-session-save-dir"), format!("{}\n", save_dir.display())).unwrap();
+    fs::write(dir.join("events.jsonl"), "{\"type\":\"message\",\"turnId\":\"turn-one\"}\n{broken\n").unwrap();
+    write_unified(
+        &save_dir,
+        "native-1",
+        Some(json!({"session_id": "native-1", "child_sessions": [], "token_usage": {
+            "input_tokens": 250, "output_tokens": 25, "cached_input_tokens": 200,
+        }})),
+        &[vec![usage_session_updated("turn-one", 250, 25, 200)]],
+    );
+    fs::create_dir_all(dir.join("out")).unwrap();
+    fs::write(dir.join("out/export.json"), terminated_export(false).to_string()).unwrap();
+    f.status("exited", "STOPPED");
+    let status = f.call(&["status", &id], 0);
+    let usage = &status["data"]["run"]["attempt_usage"][0];
+    assert_eq!(usage["source"], "vibe_session_events", "{usage}");
+    assert!(usage.get("input_tokens").is_none(), "{usage}");
+    assert_eq!(usage["unknown_reason"], "malformed_usage_stream", "{usage}");
+}
+
 #[test]
 fn stopped_vibe_usage_meta_fallback_fails_closed_without_a_clean_attempt_two_baseline() {
     let f = Fixture::new();

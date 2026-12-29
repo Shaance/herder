@@ -6,7 +6,7 @@ verified_paths:
   - src/writer_slot.rs
   - src/runs.rs
   - src/dispatch.rs
-sync_commit: 1b3fe22
+sync_commit: ca3f56b
 ---
 
 # Verify Herder's protected work-order lifecycle
@@ -47,7 +47,7 @@ shortest path printed under each `## <Rule> breaks` heading, and the chart.
 
 ## Does a change touch the verified code?
 
-Run `git diff 1b3fe22b4f1d7ecc4e84e0c1681972da3b5422ed -- src/guard.rs src/writer_slot.rs src/runs.rs src/dispatch.rs src/domain.rs src/handlers.rs`
+Run `git diff ca3f56b -- src/guard.rs src/writer_slot.rs src/runs.rs src/dispatch.rs src/domain.rs src/handlers.rs`
 (replace the SHA with `sync_commit` above). Each model action names the code it
 mirrors in a `src/<file>.rs:<line>` comment. Compare the diff against those:
 
@@ -57,7 +57,7 @@ mirrors in a `src/<file>.rs:<line>` comment. Compare the diff against those:
 | `Dispatch` | `dispatch.rs:351-387`: slot lock, `require_available`, publish, `assign`, launch under the run lock |
 | `CheckoutAvailable` | `guard.rs:117-146` (`require_available`) |
 | `Completed` | `guard.rs:269-283` (`protected_completion`) |
-| `VerifyStarts`, `VerifyEnds` | `handlers.rs:115-117`, `guard.rs:222-265` (`verify`) |
+| `VerifyStarts`, `VerifyEnds` | `handlers.rs:113-115`, `guard.rs:222-265` (`verify`) |
 | `Resume` | `runs.rs:439-442` (protected resume refusal), `runs.rs:424-553` |
 | `LaunchAttempt`, `WorkerConfirmed` | `domain.rs:660-675` (`launch_attempt`, `confirm_identity`) |
 | Protected = direct Codex, no worktree | `dispatch/args.rs:108-114` |

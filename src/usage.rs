@@ -147,7 +147,13 @@ impl Ctx<'_> {
                 input: prior.input_tokens.ok_or("missing_prior_attempt_baseline")?,
                 output: prior.output_tokens.ok_or("missing_prior_attempt_baseline")?,
                 cache_read: prior.cache_read_tokens.ok_or("missing_prior_attempt_baseline")?,
-                cache_write: prior.cache_write_tokens.ok_or("missing_prior_attempt_baseline")?,
+                // Vibe reports no cache-write counter, so a finished export attempt records none
+                // and is still an exact baseline for a later cumulative meta total.
+                cache_write: match prior.cache_write_tokens {
+                    Some(cache_write) => cache_write,
+                    None if prior.source == "vibe_export" => 0,
+                    None => return Err("missing_prior_attempt_baseline"),
+                },
             };
             baseline = baseline.checked_add(recorded).ok_or("inconsistent_usage_totals")?;
         }
@@ -286,9 +292,15 @@ fn vibe(ctx: &Ctx, native: Option<&Native>) -> AttemptUsage {
         usage.effective_model = export_model(&json);
         let subagents = json.get("subagents").and_then(Value::as_array).is_some_and(|entries| !entries.is_empty());
         // A stopped/terminated export writes `"usage": null`; recover the attempt's tokens from the
-        // Vibe unified session store.
-        if usage_null && let Some(store) = session_id.and_then(|id| unified_store(ctx, id)) {
-            let model = usage.effective_model.take().or_else(|| store.model());
+        // Vibe unified session store. A pre-turn failure (usage_error/config_error) never ran a
+        // turn, so it never pulls the session's tokens, and its `effective_model` stays recorded.
+        let pre_turn_error =
+            matches!(json.get("outcome").and_then(Value::as_str), Some("usage_error" | "config_error"));
+        if usage_null
+            && !pre_turn_error
+            && let Some(store) = session_id.and_then(|id| unified_store(ctx, id))
+        {
+            let model = usage.effective_model.clone().or_else(|| store.model());
             let clean_stop = json.get("outcome").and_then(Value::as_str) == Some("terminated");
             return match unified_totals(ctx, &store) {
                 UnifiedOutcome::Tokens { totals, source } => {
@@ -400,8 +412,24 @@ fn unified_store(ctx: &Ctx, session_id: &str) -> Option<UnifiedStore> {
     if !dir.is_dir() {
         return None;
     }
-    let mut events: Vec<PathBuf> = fs::read_dir(dir.join("target"))
-        .ok()?
+    let events = session_event_files(&dir.join("target"))?;
+    let meta = read_json(&dir.join("meta.json"));
+    if meta.is_none() && events.is_empty() {
+        return None;
+    }
+    Some(UnifiedStore { events, meta })
+}
+
+/// `target/session.events.<N>.jsonl` files, sorted numerically by `<N>` so `.10.jsonl` follows
+/// `.9.jsonl`. A missing `target/` directory only means no event files were written yet; any
+/// other read error fails the store instead of silently dropping events.
+fn session_event_files(target: &Path) -> Option<Vec<PathBuf>> {
+    let entries = match fs::read_dir(target) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut events: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
@@ -410,12 +438,22 @@ fn unified_store(ctx: &Ctx, session_id: &str) -> Option<UnifiedStore> {
                 .is_some_and(|name| name.starts_with("session.events.") && name.ends_with(".jsonl"))
         })
         .collect();
-    events.sort();
-    let meta = read_json(&dir.join("meta.json"));
-    if meta.is_none() && events.is_empty() {
-        return None;
+    events.sort_by_key(|path| event_file_order(path));
+    Some(events)
+}
+
+/// Sort key for a `session.events.<N>.jsonl` file: its parsed `<N>`, or the file name (after every
+/// numbered file) when the number does not parse.
+fn event_file_order(path: &Path) -> (u64, Option<String>) {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let number = name
+        .strip_prefix("session.events.")
+        .and_then(|rest| rest.strip_suffix(".jsonl"))
+        .and_then(|digits| digits.parse::<u64>().ok());
+    match number {
+        Some(number) => (number, None),
+        None => (u64::MAX, Some(name.to_owned())),
     }
-    Some(UnifiedStore { events, meta })
 }
 
 enum UnifiedOutcome {
@@ -439,19 +477,24 @@ enum UnifiedOutcome {
 fn unified_totals(ctx: &Ctx, store: &UnifiedStore) -> UnifiedOutcome {
     const EVENTS: &str = "vibe_session_events";
     const META: &str = "vibe_session_meta";
-    if let Some(turn_id) = attempt_turn_id(ctx)
-        && let Some(found) = turn_usage(&store.events, &turn_id)
-    {
-        let (input, output, cache_read) = match found {
-            Ok(counts) => counts,
+    let turn_id = match attempt_turn_id(ctx) {
+        Ok(turn_id) => turn_id,
+        Err(reason) => return UnifiedOutcome::Broken { source: EVENTS, reason },
+    };
+    if let Some(turn_id) = turn_id {
+        match turn_usage(&store.events, &turn_id) {
             Err(reason) => return UnifiedOutcome::Broken { source: EVENTS, reason },
-        };
-        let totals = Totals { input, output, cache_read, cache_write: 0 };
-        return if totals.invariant_ok() {
-            UnifiedOutcome::Tokens { totals, source: EVENTS }
-        } else {
-            UnifiedOutcome::Broken { source: EVENTS, reason: "inconsistent_usage_totals" }
-        };
+            Ok(Some((input, output, cache_read))) => {
+                let totals = Totals { input, output, cache_read, cache_write: 0 };
+                return if totals.invariant_ok() {
+                    UnifiedOutcome::Tokens { totals, source: EVENTS }
+                } else {
+                    UnifiedOutcome::Broken { source: EVENTS, reason: "inconsistent_usage_totals" }
+                };
+            }
+            // No matching event: fall through to the meta cumulative delta.
+            Ok(None) => {}
+        }
     }
     // `meta.json` is session-cumulative across resumes, so attempt > 1 must subtract prior
     // attempts' recorded totals and fails closed without a clean baseline.
@@ -474,45 +517,57 @@ fn unified_totals(ctx: &Ctx, store: &UnifiedStore) -> UnifiedOutcome {
         return UnifiedOutcome::Broken { source: META, reason: "inconsistent_usage_totals" };
     }
     match ctx.delta(totals) {
+        Ok(delta) if ctx.attempt.get() > 1 && delta.input == 0 && delta.output == 0 => {
+            // Cumulative equals the prior baseline: the resumed attempt died before any new
+            // token was counted, so it fails closed as missing rather than reporting zero tokens.
+            UnifiedOutcome::Missing
+        }
         Ok(delta) => UnifiedOutcome::Tokens { totals: delta, source: META },
         Err(reason) => UnifiedOutcome::Broken { source: META, reason },
     }
 }
 
-/// The attempt's turn id from its own streaming `events{suffix}.jsonl` (the last one seen).
-fn attempt_turn_id(ctx: &Ctx) -> Option<String> {
+/// The attempt's turn id from its own streaming `events{suffix}.jsonl` (the last one seen); a
+/// stream that reads corrupt fails closed instead of answering an earlier turn.
+fn attempt_turn_id(ctx: &Ctx) -> Result<Option<String>, &'static str> {
     let path = ctx.dir.join(format!("events{}.jsonl", ctx.suffix));
     let mut turn_id = None;
-    for_each_jsonl(&path, |event| {
+    let clean = for_each_jsonl(&path, |event| {
         if let Some(id) = text(&event, "/turnId").filter(|id| !id.is_empty()) {
             turn_id = Some(id.to_owned());
         }
     });
-    turn_id
+    if !clean {
+        return Err("malformed_usage_stream");
+    }
+    Ok(turn_id)
 }
 
 /// The last `session_usage_updated` event for `turn_id` across the unified session event files, as
-/// `(inputTokens, outputTokens, cachedInputTokens)`.
-fn turn_usage(events: &[PathBuf], turn_id: &str) -> Option<Result<(u64, u64, u64), &'static str>> {
-    let mut found: Option<Value> = None;
+/// `(inputTokens, outputTokens, cachedInputTokens)`; Err on unreadable, corrupt or malformed
+/// evidence. A non-clean read never answers counts from a partial prefix.
+fn turn_usage(events: &[PathBuf], turn_id: &str) -> Result<Option<(u64, u64, u64)>, &'static str> {
+    let mut found: Option<Option<Value>> = None;
     for path in events {
-        for_each_jsonl(path, |event| {
+        let clean = for_each_jsonl(path, |event| {
             if text(&event, "/payload/type") == Some("session_usage_updated")
                 && text(&event, "/payload/turn/id") == Some(turn_id)
-                && let Some(usage) = event.pointer("/payload/turn/usage")
             {
-                found = Some(usage.clone());
+                // A matching update without `payload.turn.usage` is malformed evidence, never a
+                // silent carry-over of the previous cumulative count.
+                found = Some(event.pointer("/payload/turn/usage").cloned());
             }
         });
+        if !clean {
+            return Err("malformed_usage_stream");
+        }
     }
-    let usage = found?;
-    let parsed = (|| {
-        let input = req_u64(&usage, "inputTokens").ok_or("malformed_usage_stream")?;
-        let output = req_u64(&usage, "outputTokens").ok_or("malformed_usage_stream")?;
-        let cache_read = opt_u64(&usage, "cachedInputTokens").ok_or("malformed_usage_stream")?;
-        Ok((input, output, cache_read))
-    })();
-    Some(parsed)
+    let Some(usage) = found else { return Ok(None) };
+    let Some(usage) = usage else { return Err("malformed_usage_stream") };
+    let input = req_u64(&usage, "inputTokens").ok_or("malformed_usage_stream")?;
+    let output = req_u64(&usage, "outputTokens").ok_or("malformed_usage_stream")?;
+    let cache_read = opt_u64(&usage, "cachedInputTokens").ok_or("malformed_usage_stream")?;
+    Ok(Some((input, output, cache_read)))
 }
 
 /// Build the recovered attempt entry. `cost_usd` stays None (never estimate USD). A clean
@@ -1971,6 +2026,228 @@ mod tests {
         fs::write(save_dir.join("unified/s-1/meta.json"), meta.to_string()).unwrap();
         let with_children = extract(&make_run(vibe_launched(), 1, CREATED), ONE, &dir);
         assert_eq!(with_children.unknown_reason.as_deref(), Some("excludes_subagent_usage"));
+    }
+
+    #[test]
+    fn vibe_export_finished_attempt_is_a_baseline_for_a_later_meta_delta() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("sessions");
+        write_unified(
+            &save_dir,
+            "s-1",
+            Some(
+                json!({"child_sessions": [], "token_usage": {"input_tokens": 400, "output_tokens": 45, "cached_input_tokens": 300}}),
+            ),
+            &[],
+        );
+        let dir = temp.path().join("run");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("vibe-session-save-dir"), save_dir.display().to_string()).unwrap();
+        write_vibe_export(&dir, "2", terminated_export());
+        let mut prior = prior_entry(1, 100, 10, 60, 0, None);
+        prior.source = "vibe_export".into();
+        prior.cache_write_tokens = None;
+        let run = {
+            let mut run = make_run(vibe_launched(), 2, CREATED);
+            run.upsert_attempt_usage(prior);
+            run
+        };
+        let usage = extract(&run, NonZeroU32::new(2).unwrap(), &dir);
+        assert_eq!(usage.source, "vibe_session_meta");
+        assert_eq!(usage.input_tokens, Some(300));
+        assert_eq!(usage.output_tokens, Some(35));
+        assert_eq!(usage.cache_read_tokens, Some(240));
+        assert_eq!(usage.unknown_reason, None);
+        // A Claude/Codex prior entry with no cache-write counter is not a clean baseline.
+        for source in ["claude_cost_state", "codex_rollout"] {
+            let mut prior = prior_entry(1, 100, 10, 60, 0, None);
+            prior.source = source.into();
+            prior.cache_write_tokens = None;
+            let mut run = make_run(vibe_launched(), 2, CREATED);
+            run.upsert_attempt_usage(prior);
+            let usage = extract(&run, NonZeroU32::new(2).unwrap(), &dir);
+            assert_eq!(usage.unknown_reason.as_deref(), Some("missing_prior_attempt_baseline"), "{source}");
+        }
+    }
+
+    #[test]
+    fn vibe_turn_selection_picks_the_wanted_turn_among_later_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("sessions");
+        let dir = temp.path().join("run");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join("vibe-session-save-dir"), save_dir.display().to_string()).unwrap();
+        write_vibe_export(&dir, "", terminated_export());
+        // Three turns, the wanted one in the middle and updated twice: its own last update wins,
+        // never the later turn and never the different session aggregate in `meta.json`.
+        write_unified(
+            &save_dir,
+            "s-1",
+            Some(
+                json!({"child_sessions": [], "token_usage": {"input_tokens": 9000, "output_tokens": 900, "cached_input_tokens": 0}}),
+            ),
+            &[
+                session_usage_updated("turn-1", 100, 10, 60),
+                session_usage_updated("turn-2", 250, 25, 200),
+                session_usage_updated("turn-3", 700, 70, 600),
+                session_usage_updated("turn-2", 300, 30, 240),
+            ],
+        );
+        fs::write(dir.join("events.jsonl"), "{\"turnId\":\"turn-2\"}\n").unwrap();
+        let usage = extract(&make_run(vibe_launched(), 1, CREATED), ONE, &dir);
+        assert_eq!(usage.source, "vibe_session_events");
+        assert_eq!(usage.input_tokens, Some(300));
+        assert_eq!(usage.output_tokens, Some(30));
+        assert_eq!(usage.cache_read_tokens, Some(240));
+        assert_eq!(usage.unknown_reason, None);
+    }
+
+    #[test]
+    fn vibe_corrupt_jsonl_or_missing_turn_usage_fails_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("sessions");
+        let dir = temp.path().join("run");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join("vibe-session-save-dir"), save_dir.display().to_string()).unwrap();
+        write_vibe_export(&dir, "", terminated_export());
+        // A trailing corrupt event in the attempt's own stream fails the turn id closed.
+        write_unified(
+            &save_dir,
+            "s-1",
+            Some(
+                json!({"child_sessions": [], "token_usage": {"input_tokens": 250, "output_tokens": 25, "cached_input_tokens": 200}}),
+            ),
+            &[session_usage_updated("turn-2", 250, 25, 200)],
+        );
+        fs::write(dir.join("events.jsonl"), "{\"turnId\":\"turn-2\"}\nnot json\n").unwrap();
+        let usage = extract(&make_run(vibe_launched(), 1, CREATED), ONE, &dir);
+        assert_eq!(usage.source, "vibe_session_events");
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
+        // A matching update without `payload.turn.usage` never keeps the earlier cumulative count.
+        fs::write(dir.join("events.jsonl"), "{\"turnId\":\"turn-2\"}\n").unwrap();
+        write_unified(
+            &save_dir,
+            "s-1",
+            Some(
+                json!({"child_sessions": [], "token_usage": {"input_tokens": 250, "output_tokens": 25, "cached_input_tokens": 200}}),
+            ),
+            &[
+                session_usage_updated("turn-2", 150, 15, 100),
+                json!({"payload": {"type": "session_usage_updated", "turn": {"id": "turn-2"}}}),
+            ],
+        );
+        let usage = extract(&make_run(vibe_launched(), 1, CREATED), ONE, &dir);
+        assert_eq!(usage.source, "vibe_session_events");
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
+    }
+
+    #[test]
+    fn vibe_meta_only_store_without_target_and_numeric_event_sort() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("sessions");
+        let session = save_dir.join("unified/s-1");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(
+            session.join("meta.json"),
+            json!({"child_sessions": [], "token_usage": {"input_tokens": 250, "output_tokens": 25, "cached_input_tokens": 200}})
+                .to_string(),
+        )
+        .unwrap();
+        let dir = temp.path().join("run");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("vibe-session-save-dir"), save_dir.display().to_string()).unwrap();
+        write_vibe_export(&dir, "", terminated_export());
+        let usage = extract(&make_run(vibe_launched(), 1, CREATED), ONE, &dir);
+        assert_eq!(usage.source, "vibe_session_meta");
+        assert_eq!(usage.input_tokens, Some(250));
+        // `.10.jsonl` sorts after `.9.jsonl`, so the highest update wins.
+        write_jsonl(&session.join("target/session.events.9.jsonl"), &[session_usage_updated("turn-2", 111, 11, 100)]);
+        write_jsonl(&session.join("target/session.events.10.jsonl"), &[session_usage_updated("turn-2", 222, 22, 150)]);
+        fs::write(dir.join("events.jsonl"), "{\"turnId\":\"turn-2\"}\n").unwrap();
+        let usage = extract(&make_run(vibe_launched(), 1, CREATED), ONE, &dir);
+        assert_eq!(usage.source, "vibe_session_events");
+        assert_eq!(usage.input_tokens, Some(222));
+        assert_eq!(usage.output_tokens, Some(22));
+        assert_eq!(usage.cache_read_tokens, Some(150));
+    }
+
+    #[test]
+    fn vibe_session_meta_zero_delta_attempt_fails_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("sessions");
+        write_unified(
+            &save_dir,
+            "s-1",
+            Some(
+                json!({"child_sessions": [], "token_usage": {"input_tokens": 400, "output_tokens": 45, "cached_input_tokens": 300}}),
+            ),
+            &[],
+        );
+        let dir = temp.path().join("run");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("vibe-session-save-dir"), save_dir.display().to_string()).unwrap();
+        write_vibe_export(&dir, "2", terminated_export());
+        let mut prior = prior_entry(1, 400, 45, 300, 0, None);
+        prior.source = "vibe_export".into();
+        prior.cache_write_tokens = None;
+        let mut run = make_run(vibe_launched(), 2, CREATED);
+        run.upsert_attempt_usage(prior);
+        let usage = extract(&run, NonZeroU32::new(2).unwrap(), &dir);
+        assert_eq!(usage.source, "vibe_export");
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.unknown_reason.as_deref(), Some("export_usage_null"));
+    }
+
+    #[test]
+    fn vibe_usage_error_export_never_pulls_prior_session_tokens() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("sessions");
+        write_unified(
+            &save_dir,
+            "s-1",
+            Some(
+                json!({"child_sessions": [], "token_usage": {"input_tokens": 999, "output_tokens": 99, "cached_input_tokens": 0}}),
+            ),
+            &[session_usage_updated("turn-2", 999, 99, 0)],
+        );
+        let dir = temp.path().join("run");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("vibe-session-save-dir"), save_dir.display().to_string()).unwrap();
+        fs::write(dir.join("events.jsonl"), "{\"turnId\":\"turn-2\"}\n").unwrap();
+        write_vibe_export(
+            &dir,
+            "",
+            json!({"outcome": "usage_error", "usage": null, "cost_usd": null, "config": null,
+                "error": {"message": "price limit reached"}}),
+        );
+        let usage = extract(&make_run(vibe_launched(), 1, CREATED), ONE, &dir);
+        assert_eq!(usage.source, "vibe_export");
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.output_tokens, None);
+        assert_eq!(usage.unknown_reason.as_deref(), Some("export_usage_null"));
+    }
+
+    #[test]
+    fn vibe_missing_unified_usage_preserves_the_export_effective_model() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("sessions");
+        let session = save_dir.join("unified/s-1");
+        fs::create_dir_all(session.join("target")).unwrap();
+        fs::write(session.join("meta.json"), json!({"child_sessions": []}).to_string()).unwrap();
+        let dir = temp.path().join("run");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("vibe-session-save-dir"), save_dir.display().to_string()).unwrap();
+        // The export names a model but carries no usage; the store answers Missing, so the
+        // export's own effective_model must survive.
+        let export = json!({"outcome": "terminated", "stop_reason": "interrupted", "usage": null, "cost_usd": null,
+            "config": {"active_model": "alias", "models": {"alias": {"name": "provider/export-model"}}}});
+        write_vibe_export(&dir, "", export);
+        let usage = extract(&make_run(vibe_launched(), 1, CREATED), ONE, &dir);
+        assert_eq!(usage.source, "vibe_export");
+        assert_eq!(usage.unknown_reason.as_deref(), Some("export_usage_null"));
+        assert_eq!(usage.effective_model.as_deref(), Some("provider/export-model"));
     }
 
     #[test]

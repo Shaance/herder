@@ -1,5 +1,5 @@
 use crate::domain::{FailureDetail, FreshVerification, Observation, ObservedVerification, Run, State, Verification};
-use crate::tail::TailEvent;
+use crate::tail::TailView;
 use serde::Serialize;
 use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf};
 
@@ -74,7 +74,7 @@ pub struct VerifySummary {
 }
 
 pub enum Tail {
-    Lines { path: String, lines: Vec<String>, events: Vec<TailEvent>, hooks_hidden: usize },
+    Lines(TailView),
     Unavailable(String, String),
     NoStream(String),
 }

@@ -84,11 +84,19 @@ fn data(output: &Output) -> Value {
             }
             if let RunDetail::Status { tail: Some(tail), .. } = detail {
                 data["tail"] = match tail {
-                    Tail::Lines { path, lines, events, hooks_hidden } => json!({
-                        "path": path, "lines": lines, "events": events, "hooks_hidden": hooks_hidden, "message": null
+                    Tail::Lines(view) => json!({
+                        "path": view.path,
+                        "lines": view.lines,
+                        "events": view.events,
+                        "hooks_hidden": view.hooks_hidden,
+                        "message": null,
                     }),
-                    Tail::Unavailable(path, message) => json!({"path":path,"lines":[],"message":message}),
-                    Tail::NoStream(message) => json!({"path":null,"lines":[],"message":message}),
+                    Tail::Unavailable(path, message) => {
+                        json!({"path":path,"lines":[],"events":[],"hooks_hidden":0,"message":message})
+                    }
+                    Tail::NoStream(message) => {
+                        json!({"path":null,"lines":[],"events":[],"hooks_hidden":0,"message":message})
+                    }
                 };
             }
             data
@@ -295,9 +303,9 @@ fn human(output: &Output) {
                 }
                 match tail {
                     Some(Tail::Unavailable(_, message) | Tail::NoStream(message)) => println!("{message}"),
-                    Some(Tail::Lines { path, lines, .. }) => {
-                        println!("tail: {path}");
-                        for line in lines {
+                    Some(Tail::Lines(view)) => {
+                        println!("tail: {}", view.path);
+                        for line in &view.lines {
                             println!("  {line}");
                         }
                     }

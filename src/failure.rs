@@ -5,7 +5,7 @@
 //! and `retry_after_seconds` are always derived from one place.
 
 use crate::{
-    domain::{FailureClass, FailureDetail, Launch},
+    domain::{FailureClass, FailureDetail, Intent, Launch},
     text::single_line,
 };
 use std::fs::File;
@@ -33,9 +33,12 @@ pub fn classify(run: &Launch, dir: &Path, suffix: &str) -> FailureDetail {
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
     let error_message = export
         .as_ref()
-        .and_then(|json| json.pointer("/error/message")?.as_str().map(str::to_owned))
+        .and_then(|json| json.pointer("/error/message"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .filter(|message| !message.trim().is_empty())
         .or_else(|| match run {
-            Launch::Failed { error, .. } => Some(error.message.clone()),
+            Launch::Failed { error, .. } => Some(error.message.clone()).filter(|message| !message.trim().is_empty()),
             _ => None,
         });
     let stderr = read_bounded(&dir.join(format!("stderr{suffix}.log")));
@@ -49,15 +52,16 @@ pub fn classify(run: &Launch, dir: &Path, suffix: &str) -> FailureDetail {
         .and_then(|json| json.pointer("/error/code"))
         .and_then(|code| code.as_str())
         .filter(|code| !code.is_empty());
-    let rate_limited = texts.iter().any(|text| mentions_rate_limit(text)) || status == Some(429);
+    let rate_limited = texts.iter().any(|text| mentions_rate_limit(text));
     let meaningful = error_message.is_some() || stderr.as_deref().and_then(stderr_summary).is_some();
+    let terminated_intent = matches!(run, Launch::Launched { intent: Intent::Stopped | Intent::StopSent { .. }, .. });
     let class = classify_class(Classify {
         outcome,
         stop_reason,
         error_code,
         rate_limited,
         status,
-        terminated_evidence: texts.iter().any(|text| text.to_ascii_lowercase().contains("herder stop")),
+        terminated_intent,
         meaningful,
         launch_failed: matches!(run, Launch::Failed { .. }),
     });
@@ -71,11 +75,12 @@ pub fn classify(run: &Launch, dir: &Path, suffix: &str) -> FailureDetail {
     }
 }
 
-/// Only a rate limit or a provider error carrying a retryable HTTP status (429 or 5xx) is
-/// retryable; terminated, usage, timeout and launch failures never are.
+/// Only a rate limit or a provider error carrying a retryable HTTP status (5xx) is retryable;
+/// an HTTP 429 is always a rate limit already, and terminated, usage, timeout and launch
+/// failures never are.
 fn retryable(class: FailureClass, status: Option<u16>) -> bool {
     matches!(class, FailureClass::RateLimited)
-        || (matches!(class, FailureClass::ProviderError) && matches!(status, Some(429 | 500 | 502 | 503 | 504)))
+        || (matches!(class, FailureClass::ProviderError) && matches!(status, Some(500 | 502 | 503 | 504)))
 }
 
 struct Classify<'a> {
@@ -84,24 +89,30 @@ struct Classify<'a> {
     error_code: Option<&'a str>,
     rate_limited: bool,
     status: Option<u16>,
-    /// Evidence that the worker was stopped by herder rather than by the provider.
-    terminated_evidence: bool,
+    /// The recorded launch intent says herder stopped this worker (typed, never stderr text).
+    terminated_intent: bool,
     /// Any producer-side error evidence beyond Vibe's unconditional Keychain boilerplate.
     meaningful: bool,
     launch_failed: bool,
 }
 
 fn classify_class(signals: Classify) -> FailureClass {
-    if signals.rate_limited {
-        return FailureClass::RateLimited;
-    }
+    // Explicit non-retryable terminal outcomes win over any transient rate-limit or HTTP error
+    // line left earlier in the artifacts: an old 429/500 never reclassifies a stopped,
+    // timed-out or usage-error run as retryable.
     match signals.outcome {
         Some("terminated") => return FailureClass::Terminated,
         Some("deadline" | "time_limit") => return FailureClass::Timeout,
         Some("usage_error" | "config_error") => return FailureClass::UsageError,
         _ => {}
     }
-    if signals.stop_reason == Some("interrupted") || signals.terminated_evidence {
+    if signals.terminated_intent {
+        return FailureClass::Terminated;
+    }
+    if signals.rate_limited {
+        return FailureClass::RateLimited;
+    }
+    if signals.stop_reason == Some("interrupted") {
         return FailureClass::Terminated;
     }
     if signals.status.is_some()
@@ -143,15 +154,26 @@ fn stderr_summary(stderr: &str) -> Option<String> {
         .rev()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .find(|line| !line.contains(KEYCHAIN_BOILERPLATE) && !line.to_ascii_lowercase().contains(RETRY_AFTER_LEAD))
+        .find(|line| {
+            let lowered = line.to_ascii_lowercase();
+            !line.contains(KEYCHAIN_BOILERPLATE)
+                && !lowered.contains(RETRY_AFTER_LEAD)
+                && !lowered.contains(RESET_STAMP_LEAD)
+        })
         .map(|line| single_line(line, SUMMARY_LIMIT))
         .filter(|line| !line.is_empty())
 }
 
-/// Extract an explicit HTTP status code from a strict phrase; a bare three-digit number or a longer
-/// status number (`HTTP status 4290`) never matches.
+/// Extract the rightmost explicit HTTP error status (4xx/5xx) from a strict phrase on the newest
+/// matching line; a bare or longer number (`HTTP status 4290`) and non-error statuses (`HTTP 200`)
+/// never match.
 pub fn http_status(text: &str) -> Option<u16> {
-    let lowered = text.to_ascii_lowercase();
+    text.lines().rev().find_map(line_status)
+}
+
+fn line_status(line: &str) -> Option<u16> {
+    let lowered = line.to_ascii_lowercase();
+    let mut rightmost: Option<(usize, u16)> = None;
     for prefix in ["http status ", "status code ", "http "] {
         for (at, _) in lowered.match_indices(prefix) {
             let rest = &lowered[at + prefix.len()..];
@@ -159,18 +181,13 @@ pub fn http_status(text: &str) -> Option<u16> {
             if digits.len() != 3 {
                 continue;
             }
-            let boundary = rest.chars().nth(3).is_none_or(|next| !next.is_ascii_digit());
-            if !boundary {
-                continue;
-            }
-            if let Ok(status) = digits.parse::<u16>()
-                && (100..=599).contains(&status)
-            {
-                return Some(status);
+            let Ok(status) = digits.parse::<u16>() else { continue };
+            if (400..=599).contains(&status) && rightmost.is_none_or(|(best, _)| at > best) {
+                rightmost = Some((at, status));
             }
         }
     }
-    None
+    rightmost.map(|(_, status)| status)
 }
 
 fn mentions_rate_limit(text: &str) -> bool {
@@ -178,9 +195,8 @@ fn mentions_rate_limit(text: &str) -> bool {
     if RATE_LIMIT_PHRASES.iter().any(|phrase| lowered.contains(phrase)) {
         return true;
     }
-    if http_status(text) == Some(429) {
-        return true;
-    }
+    // The three strict 429 prefixes already carry the phrase boundary, so a bare or longer
+    // number (`status code 4291`) never matches.
     RATE_LIMIT_STATUS_PREFIXES.iter().any(|prefix| {
         lowered
             .match_indices(prefix)
@@ -267,14 +283,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_status_matches_only_strict_phrases_at_boundaries() {
+    fn http_status_matches_only_strict_error_phrases_on_the_newest_matching_line() {
         assert_eq!(http_status("failed with HTTP status 500: litellm"), Some(500));
         assert_eq!(http_status("provider returned HTTP 429"), Some(429));
         assert_eq!(http_status("upstream status code 503 then retry"), Some(503));
         assert_eq!(http_status("HTTP status 4290"), None);
         assert_eq!(http_status("status code 4291"), None);
         assert_eq!(http_status("worker exited after 4290ms on pid 429"), None);
-        assert_eq!(http_status("http 101"), Some(101));
+        // Only HTTP error statuses count: a happy 2xx or a redirect never becomes an http_status.
+        assert_eq!(http_status("http 101"), None);
+        assert_eq!(http_status("HTTP 200 OK"), None);
+        // The newest matching line wins, and the rightmost phrase on that line wins.
+        assert_eq!(http_status("earlier HTTP 200 then HTTP 500"), Some(500));
+        assert_eq!(http_status("HTTP 200\nHTTP status 500"), Some(500));
+        assert_eq!(http_status("HTTP 500\nHTTP 200\nretrying"), Some(500));
+        assert_eq!(http_status("http status 503 then http 429"), Some(429));
     }
 
     #[test]
@@ -286,7 +309,7 @@ mod tests {
                 error_code,
                 rate_limited,
                 status,
-                terminated_evidence: false,
+                terminated_intent: false,
                 meaningful: false,
                 launch_failed,
             })
@@ -310,6 +333,37 @@ mod tests {
     }
 
     #[test]
+    fn explicit_terminal_outcomes_beat_an_earlier_rate_limit_or_http_error() {
+        let class = |outcome, terminated_intent, rate_limited, status| {
+            classify_class(Classify {
+                outcome,
+                stop_reason: None,
+                error_code: None,
+                rate_limited,
+                status,
+                terminated_intent,
+                meaningful: false,
+                launch_failed: false,
+            })
+        };
+        // An earlier transient 429/500 in stderr never reclassifies a terminal outcome.
+        for outcome in ["terminated", "deadline", "time_limit", "usage_error", "config_error"] {
+            let expected = match outcome {
+                "terminated" => FailureClass::Terminated,
+                "deadline" | "time_limit" => FailureClass::Timeout,
+                _ => FailureClass::UsageError,
+            };
+            assert_eq!(class(Some(outcome), false, true, Some(429)), expected, "{outcome}");
+            assert_eq!(class(Some(outcome), true, true, Some(500)), expected, "{outcome}");
+        }
+        // A typed stop intent wins even when the export has no outcome at all.
+        assert_eq!(class(None, true, true, Some(429)), FailureClass::Terminated);
+        assert_eq!(class(None, true, false, Some(500)), FailureClass::Terminated);
+        // An explicit export outcome stays primary over the recorded stop intent.
+        assert_eq!(class(Some("deadline"), true, true, Some(429)), FailureClass::Timeout);
+    }
+
+    #[test]
     fn retryable_is_never_true_for_terminated_usage_timeout_or_launch_failed() {
         for class in [
             FailureClass::Terminated,
@@ -325,19 +379,24 @@ mod tests {
         }
         assert!(retryable(FailureClass::RateLimited, None));
         assert!(retryable(FailureClass::RateLimited, Some(429)));
-        for status in [429, 500, 502, 503, 504] {
+        for status in [500, 502, 503, 504] {
             assert!(retryable(FailureClass::ProviderError, Some(status)), "{status} should be retryable");
         }
-        for status in [None, Some(400), Some(401), Some(404), Some(501)] {
+        for status in [None, Some(400), Some(401), Some(404), Some(429), Some(501)] {
             assert!(!retryable(FailureClass::ProviderError, status), "{status:?} must not be retryable");
         }
     }
 
     #[test]
-    fn stderr_summary_skips_keychain_boilerplate() {
+    fn stderr_summary_skips_keychain_boilerplate_and_rate_limit_hints() {
         let stderr = "Reading API keys from the macOS Keychain (set them as environment variables to skip this)\nfatal: provider rejected request\n";
         assert_eq!(stderr_summary(stderr).as_deref(), Some("fatal: provider rejected request"));
         let only_boilerplate = "Reading API keys from the macOS Keychain\n";
         assert_eq!(stderr_summary(only_boilerplate), None);
+        // Both wait-hint shapes are carried structurally, so neither becomes the summary.
+        for hint in ["retry-after: 45", "Limit resets at: 2026-01-01 00:00:00 UTC"] {
+            let stderr = format!("fatal: provider rejected request\n{hint}\n");
+            assert_eq!(stderr_summary(&stderr).as_deref(), Some("fatal: provider rejected request"), "{hint}");
+        }
     }
 }

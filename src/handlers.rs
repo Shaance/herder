@@ -91,9 +91,7 @@ fn read_event_tail(store: &Store, id: &RunId, run: &Run, count: u16) -> Tail {
     let path = store.run_file(id, &run.launch_events_name());
     let executor = run.launch.target().executor();
     match crate::tail::read(Path::new(&path), usize::from(count), executor) {
-        Ok(view) => {
-            Tail::Lines { path: view.path, lines: view.lines, events: view.events, hooks_hidden: view.hooks_hidden }
-        }
+        Ok(view) => Tail::Lines(view),
         Err(message) => Tail::Unavailable(path, message),
     }
 }

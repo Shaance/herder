@@ -995,6 +995,9 @@ fn status_tail_reads_current_attempt_without_changing_status() {
         let missing = f.call(&["status", &id, "--tail", "2"], 0);
         assert_eq!(missing["data"]["tail"]["path"], json!(path));
         assert_eq!(missing["data"]["tail"]["lines"], json!([]));
+        // Unavailable streams keep the same data.tail shape as a readable one.
+        assert_eq!(missing["data"]["tail"]["events"], json!([]));
+        assert_eq!(missing["data"]["tail"]["hooks_hidden"], 0);
         assert!(missing["data"]["tail"]["message"].as_str().unwrap().contains("stream does not exist yet"));
         let human = f.cmd().args(["status", &id, "--tail", "2"]).output().unwrap();
         assert!(
@@ -1043,6 +1046,33 @@ fn status_tail_reads_current_attempt_without_changing_status() {
     }
 }
 
+/// The structured window is 2 MiB, but raw lines always come from the full stream.
+#[test]
+fn status_tail_returns_requested_raw_lines_past_the_two_mib_window() {
+    let f = Fixture::new();
+    let id = f.launch("codex");
+    let path = f.dir(&id).join("events.jsonl");
+    let mut body = String::new();
+    for index in 0..3000 {
+        body.push_str(&format!("line {index:04} {}\n", "x".repeat(1015)));
+    }
+    fs::write(&path, &body).unwrap();
+    let long = f.call(&["status", &id, "--tail", "1000"], 0);
+    let lines = long["data"]["tail"]["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1000, "{:?}", &lines[..2.min(lines.len())]);
+    assert!(lines[0].as_str().unwrap().starts_with("line 2000"), "{}", lines[0]);
+    assert!(lines[999].as_str().unwrap().starts_with("line 2999"), "{}", lines[999]);
+    // A single line longer than the window still returns as one capped line.
+    let huge = format!("head {} tail", "y".repeat(3 * 1024 * 1024));
+    fs::write(&path, format!("{huge}\n")).unwrap();
+    let one = f.call(&["status", &id, "--tail", "1"], 0);
+    let lines = one["data"]["tail"]["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1);
+    let line = lines[0].as_str().unwrap();
+    assert!(line.starts_with("head yyy"), "{}", &line[..20]);
+    assert!(line.contains("...[+"), "{}", &line[line.len() - 30..]);
+}
+
 #[test]
 fn status_uses_moved_state_directory_for_tail_and_display_paths() {
     let f = Fixture::new();
@@ -1074,7 +1104,7 @@ fn status_tail_explains_claude_stream_absence() {
     let id = f.launch("claude");
     let message = "tail: none (Claude runs have no herder-recorded event stream)";
     let result = f.call(&["status", &id, "--tail", "1"], 0);
-    assert_eq!(result["data"]["tail"], json!({"path":null,"lines":[],"message":message}));
+    assert_eq!(result["data"]["tail"], json!({"path":null,"lines":[],"events":[],"hooks_hidden":0,"message":message}));
     let human = f.cmd().args(["status", &id, "--tail", "1"]).output().unwrap();
     assert!(String::from_utf8_lossy(&human.stdout).ends_with(&format!("{message}\n")));
 }

@@ -27,7 +27,6 @@ pub enum TailEventKind {
     Message,
     Todo,
     Error,
-    Hook,
     Lifecycle,
 }
 
@@ -46,12 +45,6 @@ pub struct TailEvent {
     pub duration_ms: Option<u64>,
 }
 
-/// One structured event read from the tail window, before hook filtering.
-struct TailLine {
-    event: TailEvent,
-    hook: bool,
-}
-
 pub struct TailView {
     pub path: String,
     pub lines: Vec<String>,
@@ -59,71 +52,90 @@ pub struct TailView {
     pub hooks_hidden: usize,
 }
 
-/// Read the bounded tail of `path` once: the newest `count` raw lines (400-byte capped, as before)
-/// plus structured `events` parsed from complete JSON lines. Hook checkpoints and notices are
-/// counted in `hooks_hidden` rather than crowding out the last `count` meaningful events.
+/// Read the tail of `path`: the newest `count` raw lines (500-character capped, as before) plus
+/// structured `events` parsed from complete JSON lines in the newest 2 MiB window. Hook
+/// checkpoints and notices are counted in `hooks_hidden` rather than crowding out the last `count`
+/// meaningful events. The 2 MiB window is enough for the structured events, but raw `lines` always
+/// come from the full stream so a multi-MB log still returns every requested line.
 pub fn read(path: &Path, count: usize, executor: Executor) -> Result<TailView, String> {
-    let content = read_raw_window(path)?;
-    let text = String::from_utf8_lossy(&content);
-    let raw: Vec<_> = text.lines().collect();
-    if raw.is_empty() {
-        return Ok(TailView { path: path.display().to_string(), lines: vec![], events: vec![], hooks_hidden: 0 });
-    }
-    let lines = raw
-        .iter()
-        .rev()
-        .take(count)
-        .map(|line| match line.char_indices().nth(500) {
-            Some((cut, _)) => format!("{} ...[+{} bytes]", &line[..cut], line.len() - cut),
-            None => (*line).to_owned(),
+    let open = || {
+        File::open(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!("tail: stream does not exist yet: {}", path.display())
+            } else {
+                format!("tail: cannot read {}: {error}", path.display())
+            }
         })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    };
+    let mut file = open()?;
+    let len = file.metadata().map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?.len();
+    let window_start = len.saturating_sub(EVENT_TAIL_BYTES);
+    if window_start > 0 {
+        file.seek(SeekFrom::Start(window_start))
+            .map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?;
+    }
+    let mut content = Vec::new();
+    file.take(EVENT_TAIL_BYTES)
+        .read_to_end(&mut content)
+        .map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?;
+    // Drop the partial first line when the window starts mid-stream.
+    if window_start > 0
+        && let Some(newline) = content.iter().position(|&b| b == b'\n')
+    {
+        content.drain(..=newline);
+    }
+    let text = String::from_utf8_lossy(&content);
+    let raw: Vec<&str> = text.lines().collect();
     let mut meaningful = Vec::new();
     let mut hooks_hidden = 0usize;
     for line in raw.iter() {
         let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
         let Some(parsed) = parse_event(&value, executor) else { continue };
-        if parsed.hook {
-            hooks_hidden += 1;
-        } else {
-            meaningful.push(parsed.event);
+        match parsed {
+            Parsed::Hook => hooks_hidden += 1,
+            Parsed::Event(event) => meaningful.push(event),
         }
     }
     let events = meaningful.split_off(meaningful.len().saturating_sub(count));
+    let lines = tail_lines(path, &raw, window_start, count)?;
     Ok(TailView { path: path.display().to_string(), lines, events, hooks_hidden })
 }
 
-/// Raw bytes from at most the newest `EVENT_TAIL_BYTES`, aligned to a line start unless the whole
-/// file fits.
-fn read_raw_window(path: &Path) -> Result<Vec<u8>, String> {
-    let mut file = File::open(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            format!("tail: stream does not exist yet: {}", path.display())
-        } else {
-            format!("tail: cannot read {}: {error}", path.display())
-        }
-    })?;
-    let len = file.metadata().map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?.len();
-    let start = len.saturating_sub(EVENT_TAIL_BYTES);
-    if start > 0 {
-        file.seek(SeekFrom::Start(start)).map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?;
+/// The newest `count` raw lines, 500-character capped. The 2 MiB window answers whenever it covers
+/// the whole file and holds `count` complete lines; otherwise the full stream is read so the exact
+/// last `count` lines still come back (including a single line longer than the window).
+fn tail_lines(path: &Path, window: &[&str], window_start: u64, count: usize) -> Result<Vec<String>, String> {
+    let window_lines: Vec<String> = window.iter().map(|line| cap_line(line)).collect();
+    if window_start == 0 && window_lines.len() >= count {
+        return Ok(window_lines.into_iter().rev().take(count).collect::<Vec<_>>().into_iter().rev().collect());
     }
-    let mut bytes = Vec::new();
-    file.take(EVENT_TAIL_BYTES)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?;
-    if start > 0
-        && let Some(newline) = bytes.iter().position(|&b| b == b'\n')
-    {
-        bytes.drain(..=newline);
-    }
-    Ok(bytes)
+    let bytes = std::fs::read(path).map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?;
+    Ok(String::from_utf8_lossy(&bytes)
+        .lines()
+        .rev()
+        .take(count)
+        .map(cap_line)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect())
 }
 
-fn parse_event(value: &Value, executor: Executor) -> Option<TailLine> {
+/// One raw tail line, capped at 500 characters with the byte count of the cut suffix.
+fn cap_line(line: &str) -> String {
+    match line.char_indices().nth(500) {
+        Some((cut, _)) => format!("{} ...[+{} bytes]", &line[..cut], line.len() - cut),
+        None => line.to_owned(),
+    }
+}
+
+/// One parsed stream line: either a display-safe event, or a hook line counted separately.
+enum Parsed {
+    Event(TailEvent),
+    Hook,
+}
+
+fn parse_event(value: &Value, executor: Executor) -> Option<Parsed> {
     match executor {
         Executor::Codex => parse_codex(value).or_else(|| parse_generic(value)),
         Executor::Vibe => parse_vibe(value).or_else(|| parse_generic(value)),
@@ -132,7 +144,7 @@ fn parse_event(value: &Value, executor: Executor) -> Option<TailLine> {
     }
 }
 
-fn parse_vibe(value: &Value) -> Option<TailLine> {
+fn parse_vibe(value: &Value) -> Option<Parsed> {
     let kind = value.get("type").and_then(Value::as_str)?;
     let ts = timestamp(value);
     let duration_ms = updated_duration(value);
@@ -159,25 +171,7 @@ fn parse_vibe(value: &Value) -> Option<TailLine> {
                 state.and_then(|state| state.get("outputText").and_then(Value::as_str)).filter(|text| !text.is_empty());
             let input = detail.get("input");
             let tool_detail = if tool_kind == "todo" {
-                input
-                    .and_then(|input| input.get("todos"))
-                    .and_then(Value::as_array)
-                    .map(|todos| {
-                        todos
-                            .iter()
-                            .filter_map(|todo| {
-                                let content = todo.get("content").and_then(Value::as_str)?;
-                                let mark = match todo.get("status").and_then(Value::as_str) {
-                                    Some("completed") => "[x]",
-                                    Some("in_progress") => "[~]",
-                                    _ => "[ ]",
-                                };
-                                Some(format!("{mark} {content}"))
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .filter(|text| !text.is_empty())
+                todo_detail(input)
             } else {
                 let command = input.and_then(|input| input.get("command")).and_then(Value::as_str);
                 let args = input
@@ -202,7 +196,7 @@ fn parse_vibe(value: &Value) -> Option<TailLine> {
                 status,
                 duration_ms,
             };
-            Some(TailLine { event, hook: false })
+            Some(Parsed::Event(event))
         }
         "reasoning" => {
             let summary = value
@@ -228,7 +222,7 @@ fn parse_vibe(value: &Value) -> Option<TailLine> {
                 status: None,
                 duration_ms,
             };
-            Some(TailLine { event, hook: false })
+            Some(Parsed::Event(event))
         }
         "message" => {
             let role = value.get("role").and_then(Value::as_str).unwrap_or("message");
@@ -243,7 +237,7 @@ fn parse_vibe(value: &Value) -> Option<TailLine> {
                 status: None,
                 duration_ms,
             };
-            Some(TailLine { event, hook: false })
+            Some(Parsed::Event(event))
         }
         "checkpoint" | "notice" => {
             let message = value
@@ -257,38 +251,54 @@ fn parse_vibe(value: &Value) -> Option<TailLine> {
                 .or_else(|| value.pointer("/detail/kind").and_then(Value::as_str))
                 .unwrap_or(kind)
                 .to_owned();
-            let hook = kind == "notice" || name == "hook_run";
-            let event = TailEvent {
+            if kind == "notice" || name == "hook_run" {
+                return Some(Parsed::Hook);
+            }
+            Some(Parsed::Event(TailEvent {
                 ts,
-                kind: if hook { TailEventKind::Hook } else { TailEventKind::Lifecycle },
+                kind: TailEventKind::Lifecycle,
                 name,
                 summary: message,
                 detail: None,
                 status: None,
                 duration_ms,
-            };
-            Some(TailLine { event, hook })
+            }))
         }
         _ => None,
     }
 }
 
-fn parse_codex(value: &Value) -> Option<TailLine> {
+/// Vibe `todo` tool input rendered as checkbox lines; None when there is nothing to show.
+fn todo_detail(input: Option<&Value>) -> Option<String> {
+    let todos = input.and_then(|input| input.get("todos")).and_then(Value::as_array)?;
+    let rendered: Vec<String> = todos
+        .iter()
+        .filter_map(|todo| {
+            let content = todo.get("content").and_then(Value::as_str)?;
+            let mark = match todo.get("status").and_then(Value::as_str) {
+                Some("completed") => "[x]",
+                Some("in_progress") => "[~]",
+                _ => "[ ]",
+            };
+            Some(format!("{mark} {content}"))
+        })
+        .collect();
+    (!rendered.is_empty()).then(|| rendered.join("\n"))
+}
+
+fn parse_codex(value: &Value) -> Option<Parsed> {
     let kind = value.get("type").and_then(Value::as_str)?;
     let ts = timestamp(value);
     match kind {
-        "thread.started" => Some(TailLine {
-            event: TailEvent {
-                ts,
-                kind: TailEventKind::Lifecycle,
-                name: "thread_started".into(),
-                summary: "thread started".into(),
-                detail: None,
-                status: None,
-                duration_ms: None,
-            },
-            hook: false,
-        }),
+        "thread.started" => Some(Parsed::Event(TailEvent {
+            ts,
+            kind: TailEventKind::Lifecycle,
+            name: "thread_started".into(),
+            summary: "thread started".into(),
+            detail: None,
+            status: None,
+            duration_ms: None,
+        })),
         "turn.started" | "turn.completed" | "turn.failed" => {
             let name = kind.replace('.', "_");
             let summary = match kind {
@@ -300,33 +310,27 @@ fn parse_codex(value: &Value) -> Option<TailLine> {
                 _ => "turn started".into(),
             };
             let status = (kind == "turn.failed").then(|| "error".into());
-            Some(TailLine {
-                event: TailEvent {
-                    ts,
-                    kind: TailEventKind::Lifecycle,
-                    name,
-                    summary,
-                    detail: None,
-                    status,
-                    duration_ms: None,
-                },
-                hook: false,
-            })
+            Some(Parsed::Event(TailEvent {
+                ts,
+                kind: TailEventKind::Lifecycle,
+                name,
+                summary,
+                detail: None,
+                status,
+                duration_ms: None,
+            }))
         }
         "error" => {
             let summary = single_line(value.get("message").and_then(Value::as_str).unwrap_or("error"), SUMMARY_LIMIT);
-            Some(TailLine {
-                event: TailEvent {
-                    ts,
-                    kind: TailEventKind::Error,
-                    name: "error".into(),
-                    summary,
-                    detail: None,
-                    status: Some("error".into()),
-                    duration_ms: None,
-                },
-                hook: false,
-            })
+            Some(Parsed::Event(TailEvent {
+                ts,
+                kind: TailEventKind::Error,
+                name: "error".into(),
+                summary,
+                detail: None,
+                status: Some("error".into()),
+                duration_ms: None,
+            }))
         }
         "item.started" | "item.updated" | "item.completed" => {
             let item = value.get("item")?;
@@ -440,28 +444,25 @@ fn parse_codex(value: &Value) -> Option<TailLine> {
                     duration_ms: None,
                 },
             };
-            Some(TailLine { event, hook: false })
+            Some(Parsed::Event(event))
         }
         _ => None,
     }
 }
 
-fn parse_agy(value: &Value) -> Option<TailLine> {
+fn parse_agy(value: &Value) -> Option<Parsed> {
     let event = value.get("event").and_then(Value::as_str)?;
     let ts = value.get("timestamp").and_then(Value::as_str).map(|text| text.to_owned());
     match event {
-        "init" => Some(TailLine {
-            event: TailEvent {
-                ts,
-                kind: TailEventKind::Lifecycle,
-                name: "init".into(),
-                summary: "session initialized".into(),
-                detail: value.get("conversation_id").and_then(Value::as_str).map(str::to_owned),
-                status: None,
-                duration_ms: None,
-            },
-            hook: false,
-        }),
+        "init" => Some(Parsed::Event(TailEvent {
+            ts,
+            kind: TailEventKind::Lifecycle,
+            name: "init".into(),
+            summary: "session initialized".into(),
+            detail: value.get("conversation_id").and_then(Value::as_str).map(str::to_owned),
+            status: None,
+            duration_ms: None,
+        })),
         "step_update" => {
             let name = value
                 .get("step_type")
@@ -476,37 +477,50 @@ fn parse_agy(value: &Value) -> Option<TailLine> {
                 .and_then(Value::as_str)
                 .map(|text| single_line(text, SUMMARY_LIMIT))
                 .unwrap_or_else(|| single_line(&name, SUMMARY_LIMIT));
-            Some(TailLine {
-                event: TailEvent {
-                    ts,
-                    kind: TailEventKind::Tool,
-                    name,
-                    summary,
-                    detail: None,
-                    status: None,
-                    duration_ms: None,
-                },
-                hook: false,
-            })
-        }
-        "result" => Some(TailLine {
-            event: TailEvent {
+            Some(Parsed::Event(TailEvent {
                 ts,
-                kind: TailEventKind::Lifecycle,
-                name: "result".into(),
-                summary: single_line(value.get("status").and_then(Value::as_str).unwrap_or("result"), SUMMARY_LIMIT),
+                kind: TailEventKind::Tool,
+                name,
+                summary,
                 detail: None,
                 status: None,
                 duration_ms: None,
-            },
-            hook: false,
-        }),
+            }))
+        }
+        "result" => {
+            // Agy nests the outcome: `.result.{status,error,response}`, matching
+            // `vendor/ai-skills/agy-review/scripts/status_agy.sh`.
+            let result = value.get("result");
+            let status_text = result.and_then(|result| result.get("status")).and_then(Value::as_str);
+            let error = result
+                .and_then(|result| result.get("error"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty());
+            let response = result
+                .and_then(|result| result.get("response"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty());
+            let summary = error
+                .or_else(|| response.and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty())))
+                .or(status_text)
+                .unwrap_or("result");
+            Some(Parsed::Event(TailEvent {
+                ts,
+                kind: TailEventKind::Lifecycle,
+                name: "result".into(),
+                summary: single_line(summary, SUMMARY_LIMIT),
+                detail: response.map(|text| bounded_detail(text, DETAIL_LIMIT)),
+                status: status_text
+                    .map(|status| if status.eq_ignore_ascii_case("error") { "error".into() } else { "ok".into() }),
+                duration_ms: None,
+            }))
+        }
         _ => None,
     }
 }
 
 /// Fallback for unrecognized shapes: keep a lifecycle row instead of failing the tail.
-fn parse_generic(value: &Value) -> Option<TailLine> {
+fn parse_generic(value: &Value) -> Option<Parsed> {
     let name = value
         .get("type")
         .and_then(Value::as_str)
@@ -519,18 +533,15 @@ fn parse_generic(value: &Value) -> Option<TailLine> {
         .map(|text| single_line(text, SUMMARY_LIMIT))
         .unwrap_or_else(|| single_line(name, SUMMARY_LIMIT));
     let ts = timestamp(value);
-    Some(TailLine {
-        event: TailEvent {
-            ts,
-            kind: TailEventKind::Lifecycle,
-            name: name.to_owned(),
-            summary,
-            detail: None,
-            status: None,
-            duration_ms: updated_duration(value),
-        },
-        hook: false,
-    })
+    Some(Parsed::Event(TailEvent {
+        ts,
+        kind: TailEventKind::Lifecycle,
+        name: name.to_owned(),
+        summary,
+        detail: None,
+        status: None,
+        duration_ms: updated_duration(value),
+    }))
 }
 
 /// Normalized short tool label for a Vibe unified `detail.kind`, shared with `progress.rs`.
@@ -622,8 +633,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn parse(value: Value, executor: Executor) -> Option<TailLine> {
-        parse_event(&value, executor)
+    /// Parse one stream line and require a display-safe event (never a hook line).
+    fn parse(value: Value, executor: Executor) -> TailEvent {
+        match parse_event(&value, executor) {
+            Some(Parsed::Event(event)) => event,
+            Some(Parsed::Hook) => panic!("expected an event, got a hook line"),
+            None => panic!("expected an event, got none"),
+        }
+    }
+
+    fn parse_hook(value: Value, executor: Executor) -> bool {
+        matches!(parse_event(&value, executor), Some(Parsed::Hook))
     }
 
     #[test]
@@ -636,15 +656,14 @@ mod tests {
             },
             "state": {"status": "completed", "outputText": "fn main() {}"},
         });
-        let parsed = parse(event, Executor::Vibe).unwrap();
-        assert!(!parsed.hook);
-        assert_eq!(parsed.event.kind, TailEventKind::Tool);
-        assert_eq!(parsed.event.name, "read_file");
-        assert_eq!(parsed.event.summary, "src/main.rs");
-        assert_eq!(parsed.event.status.as_deref(), Some("ok"));
-        assert_eq!(parsed.event.duration_ms, Some(472));
-        assert_eq!(parsed.event.detail.as_deref(), Some("fn main() {}"));
-        assert!(parsed.event.ts.as_deref().unwrap().ends_with('Z'));
+        let parsed = parse(event, Executor::Vibe);
+        assert_eq!(parsed.kind, TailEventKind::Tool);
+        assert_eq!(parsed.name, "read_file");
+        assert_eq!(parsed.summary, "src/main.rs");
+        assert_eq!(parsed.status.as_deref(), Some("ok"));
+        assert_eq!(parsed.duration_ms, Some(472));
+        assert_eq!(parsed.detail.as_deref(), Some("fn main() {}"));
+        assert!(parsed.ts.as_deref().unwrap().ends_with('Z'));
         for (kind, label) in [
             ("shell", "bash"),
             ("file_edit", "edit"),
@@ -658,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn vibe_hooks_and_notices_are_flagged_for_hiding() {
+    fn vibe_hooks_and_notices_are_counted_never_emitted() {
         let checkpoint = json!({
             "type": "checkpoint", "kind": "hook_run", "message": "Hook builtin:session_start_context continued",
         });
@@ -666,10 +685,36 @@ mod tests {
             "type": "notice", "level": "info", "message": "Running hooks", "detail": {"kind": "hook_run_started"},
         });
         for raw in [checkpoint, notice] {
-            let parsed = parse(raw, Executor::Vibe).unwrap();
-            assert!(parsed.hook);
-            assert_eq!(parsed.event.kind, TailEventKind::Hook);
+            assert!(parse_hook(raw, Executor::Vibe));
         }
+        // A non-hook checkpoint stays a lifecycle event.
+        let lifecycle = json!({"type": "checkpoint", "kind": "session_saved", "message": "session saved"});
+        let parsed = parse(lifecycle, Executor::Vibe);
+        assert_eq!(parsed.kind, TailEventKind::Lifecycle);
+        assert_eq!(parsed.name, "session_saved");
+    }
+
+    #[test]
+    fn agy_result_reads_the_nested_result_object() {
+        let success = json!({
+            "event": "result", "timestamp": "2026-12-29T10:00:00Z",
+            "result": {"status": "SUCCESS", "response": "first line\nrest of report", "error": null},
+        });
+        let parsed = parse(success, Executor::Agy);
+        assert_eq!(parsed.kind, TailEventKind::Lifecycle);
+        assert_eq!(parsed.name, "result");
+        assert_eq!(parsed.summary, "first line");
+        assert_eq!(parsed.detail.as_deref(), Some("first line\nrest of report"));
+        assert_eq!(parsed.status.as_deref(), Some("ok"));
+        // An error result surfaces the nested error text and an error status.
+        let failure = json!({
+            "event": "result",
+            "result": {"status": "ERROR", "error": "interrupted", "response": null},
+        });
+        let parsed = parse(failure, Executor::Agy);
+        assert_eq!(parsed.summary, "interrupted");
+        assert_eq!(parsed.status.as_deref(), Some("error"));
+        assert_eq!(parsed.detail, None);
     }
 
     #[test]
@@ -677,18 +722,18 @@ mod tests {
         let reasoning = json!({
             "type": "reasoning", "text": "first line\nsecond line", "summary": [],
         });
-        let parsed = parse(reasoning, Executor::Vibe).unwrap();
-        assert_eq!(parsed.event.kind, TailEventKind::Think);
-        assert_eq!(parsed.event.name, "thinking");
-        assert_eq!(parsed.event.summary, "first line");
-        assert_eq!(parsed.event.detail.as_deref(), Some("first line\nsecond line"));
+        let parsed = parse(reasoning, Executor::Vibe);
+        assert_eq!(parsed.kind, TailEventKind::Think);
+        assert_eq!(parsed.name, "thinking");
+        assert_eq!(parsed.summary, "first line");
+        assert_eq!(parsed.detail.as_deref(), Some("first line\nsecond line"));
         let message = json!({
             "type": "message", "role": "assistant", "content": [{"type": "text", "text": "Header\n\nBody"}],
         });
-        let parsed = parse(message, Executor::Vibe).unwrap();
-        assert_eq!(parsed.event.kind, TailEventKind::Message);
-        assert_eq!(parsed.event.name, "assistant");
-        assert_eq!(parsed.event.summary, "Header");
+        let parsed = parse(message, Executor::Vibe);
+        assert_eq!(parsed.kind, TailEventKind::Message);
+        assert_eq!(parsed.name, "assistant");
+        assert_eq!(parsed.summary, "Header");
     }
 
     #[test]
@@ -700,19 +745,42 @@ mod tests {
                 "aggregated_output": "ok", "exit_code": 1, "status": "completed",
             },
         });
-        let parsed = parse(event, Executor::Codex).unwrap();
-        assert_eq!(parsed.event.kind, TailEventKind::Tool);
-        assert_eq!(parsed.event.name, "command");
-        assert_eq!(parsed.event.summary, "cargo test");
-        assert_eq!(parsed.event.status.as_deref(), Some("error"));
-        assert!(parsed.event.detail.as_deref().unwrap().contains("cargo test"));
-        assert!(parsed.event.detail.as_deref().unwrap().contains("ok"));
+        let parsed = parse(event, Executor::Codex);
+        assert_eq!(parsed.kind, TailEventKind::Tool);
+        assert_eq!(parsed.name, "command");
+        assert_eq!(parsed.summary, "cargo test");
+        assert_eq!(parsed.status.as_deref(), Some("error"));
+        assert!(parsed.detail.as_deref().unwrap().contains("cargo test"));
+        assert!(parsed.detail.as_deref().unwrap().contains("ok"));
         let started = json!({
             "type": "item.started",
             "item": {"id": "item_2", "type": "command_execution", "command": "sleep 1", "status": "in_progress"},
         });
-        let parsed = parse(started, Executor::Codex).unwrap();
-        assert_eq!(parsed.event.status.as_deref(), Some("running"));
+        let parsed = parse(started, Executor::Codex);
+        assert_eq!(parsed.status.as_deref(), Some("running"));
+    }
+
+    #[test]
+    fn raw_lines_come_from_the_full_stream_past_the_two_mib_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.jsonl");
+        // 3000 short lines, each 1 KiB: about 3 MiB, so the 2 MiB window holds only the newest part.
+        let mut body = String::new();
+        for index in 0..3000 {
+            body.push_str(&format!("line {index:04} {}\n", "x".repeat(1015)));
+        }
+        std::fs::write(&path, &body).unwrap();
+        let view = read(&path, 1000, Executor::Vibe).unwrap();
+        assert_eq!(view.lines.len(), 1000);
+        assert!(view.lines[0].starts_with("line 2000 "));
+        assert!(view.lines[999].starts_with("line 2999 "));
+        // A single line longer than the window still comes back as one capped line.
+        let huge = format!("head {} tail", "y".repeat(3 * 1024 * 1024));
+        std::fs::write(&path, format!("{huge}\n")).unwrap();
+        let view = read(&path, 1, Executor::Vibe).unwrap();
+        assert_eq!(view.lines.len(), 1);
+        assert!(view.lines[0].starts_with("head yyy"), "{}", &view.lines[0][..40.min(view.lines[0].len())]);
+        assert!(view.lines[0].contains("...[+"));
     }
 
     #[test]
