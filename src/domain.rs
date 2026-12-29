@@ -768,14 +768,32 @@ pub struct Observation {
     evidence: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     cause: Option<UnknownCause>,
+    /// `Some(true)` only when the attempt's own artifacts report a provider rate limit; omitted
+    /// otherwise, so output for every other run stays byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate_limited: Option<bool>,
+    /// Bounded wait hint in seconds parsed from the rate-limit evidence, when it carries one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u64>,
 }
 impl Observation {
     pub fn known(state: State, evidence: String) -> Self {
         assert_ne!(state, State::Unknown);
-        Self { state, evidence, cause: None }
+        Self { state, evidence, cause: None, rate_limited: None, retry_after_seconds: None }
     }
     pub fn unknown(cause: UnknownCause, evidence: String) -> Self {
-        Self { state: State::Unknown, evidence, cause: Some(cause) }
+        Self { state: State::Unknown, evidence, cause: Some(cause), rate_limited: None, retry_after_seconds: None }
+    }
+    pub fn rate_limited(&self) -> Option<bool> {
+        self.rate_limited
+    }
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        self.retry_after_seconds
+    }
+    /// Record rate-limit evidence found in the attempt's artifacts.
+    pub fn note_rate_limit(&mut self, retry_after_seconds: Option<u64>) {
+        self.rate_limited = Some(true);
+        self.retry_after_seconds = retry_after_seconds;
     }
     pub fn evidence(&self) -> &str {
         &self.evidence

@@ -108,6 +108,8 @@ Pass `--repo ROOT` to `status`, `report`, or `wait` to observe an exact run ID i
 
 JSON `status` also adds `data.progress`: the observed attempt's `attempt`, a `kind` such as `turn_started`, `command_started`, `session_opened`, `report_updated`, `executor_reports_working` or `no_progress_observed`, and, when an event stream or report file exists, its `updated_at` timestamp and `age_seconds`, plus an unknown-state `cause` when one applies.
 
+A terminal `failed` or `stopped` observation also carries additive `rate_limited: true` and a bounded `retry_after_seconds` (`1..=300`) when the current attempt's `out{suffix}/export.json` error message or `stderr{suffix}.log` tail holds explicit rate-limit evidence: `rate_limit_exceeded`, `rate limit exceeded`, `too many requests`, or `HTTP 429` / `HTTP status 429` / `status code 429` followed by a non-digit. A bare `429` and a longer number such as `HTTP status 4290` never classify. The hint comes from the newest `retry-after: <seconds>` header or `Limit resets at: YYYY-MM-DD HH:MM:SS UTC` line in the 64 KiB tail, clamped to those bounds. Runs without such evidence omit both fields, leaving their output unchanged.
+
 ## Goal work visibility
 
 A goal label and a canonical checkout identify one current assignment. Individual runs keep their own optional step or blocker. The coordinator can move on to a new assignment while other workers report progress on theirs.
@@ -160,6 +162,19 @@ In JSON, each readable `ls` row and the `status` reply include `verification` al
 `ls --json` counts worker states by executor in `data.summary` and results by kind in `data.verification_summary`, for example `{"ordinary":{"fail":1,"unchecked":1}}`. Both tallies follow the list filters and omit unreadable records and zero counts. Piped text keeps its eight tab-separated fields and worker state tally. Use JSON for verification results in scripts.
 
 `EFFORT` follows `MODEL` and shows the requested `--effort` (`run.requested_effort` in JSON). A dash means the flag was omitted.
+
+## Reclaim disk space
+
+`herder gc` reclaims disk space from settled runs and unreferenced Vibe session stores. Duration units are `s`, `m`, `h`, `d` and `w`.
+
+```sh
+herder gc --older-than 7d --keep 50 --dry-run
+herder gc --older-than 30d --keep 0 --prune-runs
+```
+
+A run is eligible only when it is both older than `--older-than` (default `7d`) and outside the newest `--keep` runs (default `50`; `0` disables the floor). The default pass compacts: it removes `out*/session` checkpoints of attempts whose usage has settled, `stderr*.log` of finished runs, a `brief.md` whose bytes match `input.md`, and unreferenced `vibe-sessions/unified/<id>` stores, while keeping `run.json`, `final*.md`, `out*/export.json`, `input*.md`, `launch*.log` and `events*.jsonl`. Compaction never deletes a retained run's `vibe-sessions/unified/<session-id>` store, so `herder resume` keeps working; that store is swept only after no retained run owns it. `stderr*.log` survives on failed and stopped runs, so rate-limit and DIED diagnostics read from it stay available. `--prune-runs` removes whole eligible run directories, renamed out of `runs/` in one step before deletion, and their orphaned dispatch receipts.
+
+Starting, running and blocked workers, unknown observations, active managed worktrees, pending Claude trust entries and runs still named by a writer slot or goal link are never reclaimed, and a held `run.lock` is never overridden. `--force` waives only the age floor for unreferenced session stores and vanished receipts. `--dry-run` observes runs passively and probes existing locks without creating any, so its counts match the pass that follows it. `--json` returns the report in `data` and exits 1 when any run produced an error.
 
 ## Dispatch and executor arguments
 

@@ -35,6 +35,7 @@ pub enum Output {
         observation: Observation,
         detail: RunDetail,
     },
+    Gc(crate::gc::Report),
     Message(String),
     Rejection(String),
 }
@@ -94,4 +95,8 @@ pub struct WaitEntry {
     pub report_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<crate::progress::Progress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limited: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
 }

@@ -5,6 +5,7 @@ mod dispatch;
 mod dispatch_request;
 mod doctor;
 mod domain;
+mod gc;
 mod guard;
 mod handlers;
 mod handoff;

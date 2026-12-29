@@ -341,6 +341,11 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
             return handle_verify(&store, repo, run, paths, checks, baseline, accept_with, &ignores, timeout);
         }
         Action::Clean { run } => return handle_clean(&store, &run),
+        Action::Gc { older_than, keep, prune_runs, dry_run, force } => {
+            let report = crate::gc::run(&store, &crate::gc::Options { older_than, keep, prune_runs, dry_run, force })?;
+            let code = i32::from(!report.errors.is_empty());
+            return Ok((Output::Gc(report), code));
+        }
     };
     Ok((Output::Run { run: Box::new(run), observation, detail }, code))
 }

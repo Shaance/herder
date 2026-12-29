@@ -435,7 +435,16 @@ pub(crate) fn wait(
                     .then(|| crate::progress::last(&run, &observation, &dir, refreshed));
                 let report_path = observed_store.run_file(id, &run.report_name());
                 let attempt = run.launch_attempt();
-                WaitEntry { id: run.id, name: run.name, state, attempt, report_path, progress }
+                WaitEntry {
+                    id: run.id,
+                    name: run.name,
+                    state,
+                    attempt,
+                    report_path,
+                    progress,
+                    rate_limited: observation.rate_limited(),
+                    retry_after_seconds: observation.retry_after_seconds(),
+                }
             })
             .collect();
         return Ok((Output::Wait { runs, message, timed_out: !met }, i32::from(!met || finished != settled)));
