@@ -287,7 +287,7 @@ fn observe_with_deadlines(
         )
     });
     crate::usage::maybe_record(run, store.dir(), observed.state(), &store);
-    observed
+    classify_rate_limit(run, store.dir(), observed)
 }
 pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
     stop_with_source(run, store, ScriptSource::Configured)
@@ -593,4 +593,111 @@ pub fn pane(run: &Run, dir: &Path) -> Result<()> {
     }
     process::checked(&mut cmd)?;
     Ok(())
+}
+
+/// Rate-limit phrases specific enough that a bare status number never matches them.
+const RATE_LIMIT_PATTERNS: &[&str] =
+    &["http status 429", "status code 429", "rate_limit_exceeded", "rate limit exceeded", "too many requests"];
+/// Bounded read: stderr logs grow without limit; rate-limit failures sit at the tail.
+const RATE_LIMIT_READ_BYTES: u64 = 64 * 1024;
+/// A parsed wait hint, never a zero delay and never a promise longer than five minutes.
+const WAIT_HINT_SECONDS: std::ops::RangeInclusive<u64> = 1..=300;
+const RESET_STAMP_LEAD: &str = "limit resets at:";
+const RETRY_AFTER_LEAD: &str = "retry-after:";
+
+/// Record rate-limit evidence from the current attempt's own artifacts on a terminal
+/// observation. Anything else leaves `rate_limited` unset, so output stays byte-identical.
+fn classify_rate_limit(run: &Run, dir: &Path, mut observed: Observation) -> Observation {
+    if !matches!(observed.state(), State::Failed | State::Stopped) {
+        return observed;
+    }
+    let suffix = match run.launch_attempt().get() {
+        1 => String::new(),
+        attempt => attempt.to_string(),
+    };
+    let message = std::fs::read(dir.join(format!("out{suffix}/export.json")))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|json| json.pointer("/error/message")?.as_str().map(str::to_owned));
+    // The limit phrase and its wait hint can land in either artifact, so both are read.
+    let artifact = message.into_iter().chain(read_bounded(&dir.join(format!("stderr{suffix}.log"))));
+    let evidence: Vec<String> = artifact.collect();
+    if !evidence.iter().any(|text| mentions_rate_limit(text)) {
+        return observed;
+    }
+    let hint = evidence.iter().find_map(|text| retry_after_header(text)).or_else(|| reset_hint(&evidence));
+    observed.note_rate_limit(hint);
+    observed
+}
+
+fn mentions_rate_limit(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    RATE_LIMIT_PATTERNS.iter().any(|pattern| lowered.contains(pattern))
+}
+
+/// An explicit `retry-after: <N>` header, the most precise wait hint available.
+fn retry_after_header(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let at = line.to_ascii_lowercase().find(RETRY_AFTER_LEAD)? + RETRY_AFTER_LEAD.len();
+        let digits: String = line[at..].trim_start().chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok().map(bounded_delay)
+    })
+}
+
+/// Wait hint from a `Limit resets at: YYYY-MM-DD HH:MM:SS UTC` line, clamped to bounds.
+fn reset_hint(evidence: &[String]) -> Option<u64> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    evidence.iter().find_map(|text| {
+        text.lines().find_map(|line| {
+            let at = line.to_ascii_lowercase().find(RESET_STAMP_LEAD)? + RESET_STAMP_LEAD.len();
+            let delay = parse_utc_stamp(&line[at..])?.max(0).unsigned_abs().saturating_sub(now);
+            Some(bounded_delay(delay))
+        })
+    })
+}
+
+fn bounded_delay(seconds: u64) -> u64 {
+    seconds.clamp(*WAIT_HINT_SECONDS.start(), *WAIT_HINT_SECONDS.end())
+}
+
+/// Parse `yyyy-mm-dd hh:mm:ss utc` as seconds since the epoch.
+fn parse_utc_stamp(stamp: &str) -> Option<i64> {
+    let stamp = stamp.trim().to_ascii_lowercase();
+    let stamp = stamp.strip_suffix("utc")?.trim_end();
+    let bytes = stamp.as_bytes();
+    if bytes.len() != 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b' '
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let field = |range: std::ops::Range<usize>| stamp.get(range)?.parse::<u32>().ok();
+    let date = time::Date::from_calendar_date(
+        i32::try_from(field(0..4)?).ok()?,
+        time::Month::try_from(u8::try_from(field(5..7)?).ok()?).ok()?,
+        u8::try_from(field(8..10)?).ok()?,
+    )
+    .ok()?;
+    let clock = time::Time::from_hms(
+        u8::try_from(field(11..13)?).ok()?,
+        u8::try_from(field(14..16)?).ok()?,
+        u8::try_from(field(17..19)?).ok()?,
+    )
+    .ok()?;
+    Some(date.with_time(clock).assume_utc().unix_timestamp())
+}
+
+fn read_bounded(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > RATE_LIMIT_READ_BYTES {
+        file.seek(SeekFrom::Start(len - RATE_LIMIT_READ_BYTES)).ok()?;
+    }
+    let mut bytes = Vec::new();
+    file.take(RATE_LIMIT_READ_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }

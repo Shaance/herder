@@ -14,6 +14,8 @@ mod contracts;
 mod corrections;
 #[path = "cases/durability.rs"]
 mod durability;
+#[path = "cases/gc.rs"]
+mod gc;
 #[path = "cases/handoff.rs"]
 mod handoff;
 #[path = "cases/lifecycle.rs"]
@@ -22,6 +24,8 @@ mod lifecycle;
 mod observations;
 #[path = "cases/protected_dispatch.rs"]
 mod protected_dispatch;
+#[path = "cases/rate_limit.rs"]
+mod rate_limit;
 #[path = "cases/stop.rs"]
 mod stop;
 #[path = "cases/trust.rs"]
@@ -1605,6 +1609,7 @@ fn every_help_has_example_and_usage_errors_are_json() {
         vec!["resume"],
         vec!["verify"],
         vec!["clean"],
+        vec!["gc"],
     ] {
         let out = f.cmd().args(command).arg("--help").output().unwrap();
         assert!(out.status.success());

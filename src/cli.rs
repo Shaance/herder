@@ -216,6 +216,27 @@ pub(crate) enum Action {
         /// Run id or unique dispatch name
         run: String,
     },
+    #[command(
+        about = "Reclaim disk space from settled runs and orphan session stores",
+        after_help = "Example: herder gc --older-than 7d --keep 50 --dry-run\nDuration units are s, m, h, d and w. A run is eligible only when it is both older than --older-than and outside the newest --keep runs; --keep 0 disables the keep floor.\nThe default pass compacts: it removes out*/session checkpoints, stderr*.log, a duplicate brief.md and unreferenced session stores while keeping run.json, final*.md, out*/export.json, input*.md, launch*.log and events*.jsonl.\n--prune-runs deletes whole eligible run directories and their dispatch receipts instead. --force overrides non-live safety skips; a held run.lock is never overridden."
+    )]
+    Gc {
+        /// Only consider runs older than this duration (s, m, h, d, w)
+        #[arg(long, default_value = "7d", value_name = "DUR", value_parser = crate::gc::parse_duration)]
+        older_than: std::time::Duration,
+        /// Keep the newest N runs regardless of age (0 disables the floor)
+        #[arg(long, default_value_t = 50)]
+        keep: usize,
+        /// Delete whole eligible run directories and their dispatch request receipts
+        #[arg(long)]
+        prune_runs: bool,
+        /// Report the counts and bytes reclaimed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Override non-live safety skips
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Args, Clone)]
