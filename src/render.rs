@@ -91,6 +91,7 @@ fn data(output: &Output) -> Value {
             }
             data
         }
+        Output::Gc(report) => json!(report),
         Output::Message(message) | Output::Rejection(message) => json!({"message":message}),
     }
 }
@@ -231,6 +232,7 @@ fn human(output: &Output) {
                 eprintln!("{error}");
             }
         }
+        Output::Gc(report) => print_gc(report),
         Output::Message(message) => println!("{message}"),
         Output::Rejection(message) => {
             println!(
@@ -336,6 +338,24 @@ fn human(output: &Output) {
                 }
             }
         },
+    }
+}
+
+fn print_gc(report: &crate::gc::Report) {
+    if report.dry_run {
+        println!("dry run: nothing deleted");
+    }
+    println!("runs compacted: {}", report.runs_compacted);
+    println!("runs pruned: {}", report.runs_pruned);
+    println!("sessions pruned: {}", report.sessions_pruned);
+    println!("requests pruned: {}", report.requests_pruned);
+    println!("bytes reclaimed: {}", report.bytes_reclaimed);
+    println!(
+        "skipped: {} live, {} worktree, {} referenced",
+        report.skipped_live, report.skipped_worktree, report.skipped_referenced
+    );
+    for failure in &report.errors {
+        eprintln!("gc: {failure}");
     }
 }
 

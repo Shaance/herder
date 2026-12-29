@@ -35,6 +35,7 @@ pub enum Output {
         observation: Observation,
         detail: RunDetail,
     },
+    Gc(crate::gc::Report),
     Message(String),
     Rejection(String),
 }

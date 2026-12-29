@@ -168,7 +168,7 @@ fn observe_with_deadlines(
     if let Launch::Failed { error, .. } = &run.launch {
         let observed = Observation::known(State::Failed, format!("{}; {}", error.message, error.remediation));
         crate::usage::maybe_record(run, store.dir(), observed.state(), &store);
-        return observed;
+        return classify_rate_limit(run, store.dir(), observed);
     }
     let result = (|| -> Result<Observation> {
         let dir = store.dir();
@@ -595,9 +595,11 @@ pub fn pane(run: &Run, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Rate-limit phrases specific enough that a bare status number never matches them.
-const RATE_LIMIT_PATTERNS: &[&str] =
-    &["http status 429", "status code 429", "rate_limit_exceeded", "rate limit exceeded", "too many requests"];
+/// Rate-limit phrases specific enough that a bare status number never matches them. The HTTP
+/// status phrases require a non-digit boundary after `429`, so `HTTP 429` matches and
+/// `HTTP status 4290` does not.
+const RATE_LIMIT_PHRASES: &[&str] = &["rate_limit_exceeded", "rate limit exceeded", "too many requests"];
+const RATE_LIMIT_STATUS_PREFIXES: &[&str] = &["http 429", "http status 429", "status code 429"];
 /// Bounded read: stderr logs grow without limit; rate-limit failures sit at the tail.
 const RATE_LIMIT_READ_BYTES: u64 = 64 * 1024;
 /// A parsed wait hint, never a zero delay and never a promise longer than five minutes.
@@ -632,23 +634,32 @@ fn classify_rate_limit(run: &Run, dir: &Path, mut observed: Observation) -> Obse
 
 fn mentions_rate_limit(text: &str) -> bool {
     let lowered = text.to_ascii_lowercase();
-    RATE_LIMIT_PATTERNS.iter().any(|pattern| lowered.contains(pattern))
+    if RATE_LIMIT_PHRASES.iter().any(|phrase| lowered.contains(phrase)) {
+        return true;
+    }
+    RATE_LIMIT_STATUS_PREFIXES.iter().any(|prefix| {
+        lowered
+            .match_indices(prefix)
+            .any(|(at, _)| lowered[at + prefix.len()..].chars().next().is_none_or(|next| !next.is_ascii_digit()))
+    })
 }
 
-/// An explicit `retry-after: <N>` header, the most precise wait hint available.
+/// An explicit `retry-after: <N>` header, the most precise wait hint available. The newest one in
+/// the tail wins, so a retry after a later attempt's reset is not shadowed by an older line.
 fn retry_after_header(text: &str) -> Option<u64> {
-    text.lines().find_map(|line| {
+    text.lines().rev().find_map(|line| {
         let at = line.to_ascii_lowercase().find(RETRY_AFTER_LEAD)? + RETRY_AFTER_LEAD.len();
         let digits: String = line[at..].trim_start().chars().take_while(char::is_ascii_digit).collect();
         digits.parse().ok().map(bounded_delay)
     })
 }
 
-/// Wait hint from a `Limit resets at: YYYY-MM-DD HH:MM:SS UTC` line, clamped to bounds.
+/// Wait hint from a `Limit resets at: YYYY-MM-DD HH:MM:SS UTC` line, clamped to bounds. The newest
+/// stamp in the tail wins.
 fn reset_hint(evidence: &[String]) -> Option<u64> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-    evidence.iter().find_map(|text| {
-        text.lines().find_map(|line| {
+    evidence.iter().rev().find_map(|text| {
+        text.lines().rev().find_map(|line| {
             let at = line.to_ascii_lowercase().find(RESET_STAMP_LEAD)? + RESET_STAMP_LEAD.len();
             let delay = parse_utc_stamp(&line[at..])?.max(0).unsigned_abs().saturating_sub(now);
             Some(bounded_delay(delay))
@@ -660,12 +671,13 @@ fn bounded_delay(seconds: u64) -> u64 {
     seconds.clamp(*WAIT_HINT_SECONDS.start(), *WAIT_HINT_SECONDS.end())
 }
 
-/// Parse `yyyy-mm-dd hh:mm:ss utc` as seconds since the epoch.
+/// Parse a leading `yyyy-mm-dd hh:mm:ss` followed by whitespace and the zone `utc` (any case) as
+/// seconds since the epoch. Trailing punctuation or text such as `.`, `\"}` or `(in 45s)` is
+/// ignored, and `utc` must end at a word boundary so `utched` is not a zone.
 fn parse_utc_stamp(stamp: &str) -> Option<i64> {
-    let stamp = stamp.trim().to_ascii_lowercase();
-    let stamp = stamp.strip_suffix("utc")?.trim_end();
+    let stamp = stamp.trim_start();
     let bytes = stamp.as_bytes();
-    if bytes.len() != 19
+    if bytes.len() < 19
         || bytes[4] != b'-'
         || bytes[7] != b'-'
         || bytes[10] != b' '
@@ -674,7 +686,16 @@ fn parse_utc_stamp(stamp: &str) -> Option<i64> {
     {
         return None;
     }
-    let field = |range: std::ops::Range<usize>| stamp.get(range)?.parse::<u32>().ok();
+    let digits: String = stamp.get(..19)?.to_owned();
+    let rest = stamp.get(19..)?.trim_start();
+    let zone = rest.get(..3)?;
+    if !zone.eq_ignore_ascii_case("utc") {
+        return None;
+    }
+    if rest.get(3..).and_then(|tail| tail.chars().next()).is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    let field = |range: std::ops::Range<usize>| digits.get(range)?.parse::<u32>().ok();
     let date = time::Date::from_calendar_date(
         i32::try_from(field(0..4)?).ok()?,
         time::Month::try_from(u8::try_from(field(5..7)?).ok()?).ok()?,

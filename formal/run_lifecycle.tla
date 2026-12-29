@@ -116,13 +116,13 @@ WorkerEnds(r) ==
     /\ worker' = [worker EXCEPT ![r] = "ended"]
     /\ UNCHANGED <<owner, attempt, receipt, verifier, accepted>>
 
-\* `herder resume` on a settled run (src/runs.rs:421-550): it records
+\* `herder resume` on a settled run (src/runs.rs:424-553): it records
 \* Launch::PendingResume with attempt + 1 and keeps Run.attempt until the new
 \* identity is confirmed.  Every run here is protected, and resume_with_source
 \* refuses a protected run unless it replays a recorded request id, which
-\* returns without launching (src/runs.rs:436-439), so this step never happens.
+\* returns without launching (src/runs.rs:439-442), so this step never happens.
 Resume(r) ==
-    /\ FALSE                                                \* runs.rs:436-439
+    /\ FALSE                                                \* runs.rs:439-442
     /\ worker[r] \in Settled
     /\ verifier # r
     /\ attempt[r] < MaxAttempt

@@ -46,6 +46,34 @@ pub fn maybe_record(run: &mut Run, dir: &Path, state: State, store: &Observation
     }
 }
 
+/// Read-only preview of the usage `maybe_record` would record for a settled attempt: it returns
+/// the same entry without writing `run.json`, so a dry run computes the same eligibility as a
+/// real pass. None when the attempt is unsettled, its entry is already final, or the run cannot
+/// yield usage at all.
+pub fn preview(run: &Run, dir: &Path, state: State) -> Option<AttemptUsage> {
+    if !matches!(state, State::Finished | State::Failed | State::Stopped) {
+        return None;
+    }
+    if matches!(run.launch, Launch::Starting { .. } | Launch::Accepted { .. } | Launch::PendingResume { .. }) {
+        return None;
+    }
+    let attempt = run.launch_attempt();
+    if let Some(existing) = run.attempt_usage(attempt)
+        && existing.unknown_reason.is_none()
+        && existing.source != "claude_transcript"
+    {
+        return Some(existing.clone());
+    }
+    Some(extract(run, attempt, dir))
+}
+
+/// True when the attempt's `out<N>/export.json` parses as JSON, so extraction reads it instead of
+/// falling back to the session checkpoint. An empty or corrupt file is not export evidence.
+pub fn export_readable(dir: &Path, attempt: NonZeroU32) -> bool {
+    let suffix = if attempt.get() == 1 { String::new() } else { attempt.to_string() };
+    read_json(&dir.join(format!("out{suffix}/export.json"))).is_some()
+}
+
 fn extract(run: &Run, attempt: NonZeroU32, dir: &Path) -> AttemptUsage {
     let (executor, native) = match &run.launch {
         Launch::Launched { native, .. } => (native.target().executor(), Some(native)),

@@ -14,19 +14,23 @@ fn observe(f: &Fixture, id: &str) -> Value {
     status["data"]["observation"].clone()
 }
 
-#[test]
-fn rate_limited_is_set_from_a_429_export_with_a_bounded_retry_hint() {
-    let f = Fixture::new();
+/// A failed run whose `out/export.json` carries `message` as its error.
+fn failed_with_export(f: &Fixture, message: &str) -> String {
     let id = f.launch("vibe");
     let dir = f.dir(&id);
     fs::create_dir_all(dir.join("out")).unwrap();
-    fs::write(
-        dir.join("out/export.json"),
-        json!({"outcome": "error", "error": {"message": "provider returned HTTP status 429"}}).to_string(),
-    )
-    .unwrap();
-    fs::write(dir.join("stderr.log"), format!("Limit resets at: {}\n", stamp(90))).unwrap();
+    fs::write(dir.join("out/export.json"), json!({"outcome": "error", "error": {"message": message}}).to_string())
+        .unwrap();
     f.status("exited", "FAILED");
+    id
+}
+
+#[test]
+fn rate_limited_is_set_from_a_429_export_with_a_bounded_retry_hint() {
+    let f = Fixture::new();
+    let id = failed_with_export(&f, "provider returned HTTP status 429");
+    let dir = f.dir(&id);
+    fs::write(dir.join("stderr.log"), format!("Limit resets at: {}\n", stamp(90))).unwrap();
     let observation = observe(&f, &id);
     assert_eq!(observation["state"], "failed", "{observation}");
     assert_eq!(observation["rate_limited"], json!(true), "{observation}");
@@ -40,20 +44,33 @@ fn rate_limited_is_set_from_a_429_export_with_a_bounded_retry_hint() {
     assert_eq!(observe(&f, &id)["retry_after_seconds"], json!(1));
 }
 
+/// A punctuated stamp line still yields its hint, and the newest hint in the tail wins.
+#[test]
+fn rate_limit_hint_parses_punctuated_stamps_and_prefers_the_newest_line() {
+    let f = Fixture::new();
+    let id = failed_with_export(&f, "provider returned HTTP status 429");
+    let dir = f.dir(&id);
+    fs::write(dir.join("stderr.log"), format!("Limit resets at: {}. (in 90s)\n", stamp(90))).unwrap();
+    let hint = observe(&f, &id)["retry_after_seconds"].as_u64().expect("punctuated stamp parses");
+    assert!((60..=120).contains(&hint), "hint {hint} should track the 90s reset window");
+
+    // An older stamp first and the newest last: the newest line is the one that counts.
+    fs::write(dir.join("stderr.log"), format!("Limit resets at: {}\nLimit resets at: {}\n", stamp(600), stamp(45)))
+        .unwrap();
+    let hint = observe(&f, &id)["retry_after_seconds"].as_u64().expect("hint");
+    assert!((30..=60).contains(&hint), "hint {hint} should track the newest 45s window");
+
+    // Same for an explicit retry-after header.
+    fs::write(dir.join("stderr.log"), "retry-after: 240\nretry-after: 20\n").unwrap();
+    assert_eq!(observe(&f, &id)["retry_after_seconds"], json!(20));
+}
+
 #[test]
 fn a_bare_429_in_ordinary_artifact_text_is_not_a_rate_limit() {
     let f = Fixture::new();
-    let id = f.launch("vibe");
+    let id = failed_with_export(&f, "worker exited with code 429 after 4290ms on pid 429");
     let dir = f.dir(&id);
-    fs::create_dir_all(dir.join("out")).unwrap();
-    fs::write(
-        dir.join("out/export.json"),
-        json!({"outcome": "error", "error": {"message": "worker exited with code 429 after 4290ms on pid 429"}})
-            .to_string(),
-    )
-    .unwrap();
     fs::write(dir.join("stderr.log"), "token 429 revoked; pid 1429; elapsed 429s\n").unwrap();
-    f.status("exited", "FAILED");
     let observation = observe(&f, &id);
     assert_eq!(observation["state"], "failed", "{observation}");
     assert!(observation.get("rate_limited").is_none(), "bare 429 must not classify: {observation}");
@@ -63,15 +80,59 @@ fn a_bare_429_in_ordinary_artifact_text_is_not_a_rate_limit() {
     assert!(!String::from_utf8_lossy(&text.stdout).contains("rate_limited"));
 }
 
+/// `HTTP 429` is explicit evidence; `HTTP status 4290` is a different number.
+#[test]
+fn http_429_matches_exactly_and_a_longer_status_number_does_not() {
+    let f = Fixture::new();
+    let matched = failed_with_export(&f, "provider returned HTTP 429");
+    assert_eq!(observe(&f, &matched)["rate_limited"], json!(true));
+
+    let longer = failed_with_export(&f, "upstream answered HTTP status 4290 and gave up");
+    let observation = observe(&f, &longer);
+    assert!(observation.get("rate_limited").is_none(), "4290 must not classify: {observation}");
+
+    // The same boundary applies to the `status code` phrase.
+    let code = failed_with_export(&f, "upstream answered status code 4291");
+    assert!(observe(&f, &code).get("rate_limited").is_none(), "status code 4291 must not classify");
+}
+
+/// A launch that failed with a 429 message is rate-limited too, not only a launched worker.
+#[test]
+fn launch_failed_429_evidence_is_classified() {
+    let f = Fixture::new();
+    fs::write(f.skills.join("trust"), "").unwrap();
+    let failed = f.dispatch("claude", &["--profile", "/tmp/profile"], 1);
+    let id = failed["data"]["run_id"].as_str().unwrap().to_owned();
+    let dir = f.dir(&id);
+    assert_eq!(f.record(&id)["launch"]["state"], "failed");
+    fs::create_dir_all(dir.join("out")).unwrap();
+    fs::write(
+        dir.join("out/export.json"),
+        json!({"outcome": "error", "error": {"message": "provider returned HTTP status 429"}}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("stderr.log"), "retry-after: 30\n").unwrap();
+    // Observation never queries a failed launch, so the evidence comes from its own artifacts.
+    let observation = observe(&f, &id);
+    assert_eq!(observation["state"], "failed", "{observation}");
+    assert_eq!(observation["rate_limited"], json!(true), "{observation}");
+    assert_eq!(observation["retry_after_seconds"], json!(30), "{observation}");
+}
+
 #[test]
 fn rate_limit_evidence_is_read_from_the_current_attempt_artifacts() {
     let f = Fixture::new();
     let id = f.launch("vibe");
     let dir = f.dir(&id);
     fs::create_dir_all(dir.join("out")).unwrap();
-    fs::write(dir.join("out/export.json"), json!({"outcome": "finished"}).to_string()).unwrap();
-    f.status("exited", "COMPLETED");
-    assert_eq!(observe(&f, &id)["state"], "finished");
+    fs::write(
+        dir.join("out/export.json"),
+        json!({"outcome": "error", "error": {"message": "Rate limit exceeded"}}).to_string(),
+    )
+    .unwrap();
+    f.status("exited", "FAILED");
+    // Attempt 1 is positively rate-limited, so a clean attempt 2 has evidence to lose.
+    assert_eq!(observe(&f, &id)["rate_limited"], json!(true));
 
     // A resumed attempt reports its own suffixed artifacts, not attempt 1's.
     f.call(&["resume", &id, "--brief", f.root.join("brief.md").to_str().unwrap()], 0);
@@ -89,10 +150,13 @@ fn rate_limit_evidence_is_read_from_the_current_attempt_artifacts() {
     assert_eq!(observation["rate_limited"], json!(true), "{observation}");
     assert_eq!(observation["retry_after_seconds"], json!(45), "{observation}");
 
-    // Attempt 1's clean artifacts never leak into a rate-limited attempt 2 report.
+    // Attempt 1's rate-limit evidence never leaks into a clean attempt 2 report.
     fs::write(dir.join("stderr2.log"), "no limit here\n").unwrap();
     fs::remove_file(dir.join("out2/export.json")).unwrap();
-    assert!(observe(&f, &id).get("rate_limited").is_none(), "evidence must come from this attempt");
+    let clean = observe(&f, &id);
+    assert_eq!(clean["state"], "failed", "{clean}");
+    assert!(clean.get("rate_limited").is_none(), "attempt 1 evidence must not carry: {clean}");
+    assert!(clean.get("retry_after_seconds").is_none(), "{clean}");
 }
 
 #[test]
@@ -130,4 +194,21 @@ fn rate_limit_evidence_is_read_from_the_tail_of_large_stderr() {
     let observation = observe(&f, &id);
     assert_eq!(observation["rate_limited"], json!(true), "{observation}");
     assert_eq!(observation["retry_after_seconds"], json!(30), "{observation}");
+}
+
+/// Evidence outside the 64 KiB tail is not read; only what sits inside the window counts.
+#[test]
+fn rate_limit_evidence_outside_the_read_window_is_ignored() {
+    let f = Fixture::new();
+    let id = f.launch("vibe");
+    let dir = f.dir(&id);
+    fs::write(
+        dir.join("stderr.log"),
+        format!("provider returned HTTP status 429\n{}", "warning: noisy worker line\n".repeat(4_000)),
+    )
+    .unwrap();
+    f.status("exited", "FAILED");
+    let observation = observe(&f, &id);
+    assert_eq!(observation["state"], "failed", "{observation}");
+    assert!(observation.get("rate_limited").is_none(), "a marker outside the window is not read: {observation}");
 }

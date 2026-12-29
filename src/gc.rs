@@ -1,14 +1,16 @@
 //! `herder gc`: reclaim disk space from settled runs and orphan session stores.
 //!
-//! Compaction removes only artifacts nothing reads back: session checkpoints whose export or
-//! settled usage supersedes them, stderr logs, a script copy of the brief when `input.md` holds
+//! Compaction removes only artifacts nothing reads back: session checkpoints whose attempt has
+//! settled usage, stderr logs of finished runs, a script copy of the brief when `input.md` holds
 //! the same bytes, and unreferenced Vibe session stores. Everything else in a run directory
-//! stays, so `status`, `resume --request-id` and usage accounting keep working.
+//! stays, so `status`, `resume --request-id` and usage accounting keep working, and a retained
+//! run's `vibe-sessions/unified/<session-id>` store is never deleted from under it.
 
 use crate::{
     claude,
-    domain::{Executor, Launch, Native, Run, ScriptNative, State},
+    domain::{AttemptUsage, Executor, Launch, Native, Run, ScriptNative, State},
     store::{RunId, Store},
+    usage,
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -16,15 +18,17 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::ErrorKind,
+    io::{BufRead, BufReader, ErrorKind},
     num::NonZeroU32,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// Launch gate window: a session store younger than this may belong to a worker whose
-/// `session-id` is not recorded yet.
+/// Age floor: a session store or vanished receipt younger than this may belong to a launch
+/// whose recorded identity is not written yet.
 const MIN_ORPHAN_AGE: Duration = Duration::from_secs(300);
+/// Bound on one candidate's passive observation.
+const OBSERVE_BUDGET: Duration = Duration::from_secs(2);
 
 pub(crate) struct Options {
     pub older_than: Duration,
@@ -35,18 +39,18 @@ pub(crate) struct Options {
 }
 
 #[derive(Serialize)]
-struct Report {
-    dry_run: bool,
-    prune_runs: bool,
-    runs_compacted: usize,
-    runs_pruned: usize,
-    sessions_pruned: usize,
-    requests_pruned: usize,
-    skipped_live: usize,
-    skipped_worktree: usize,
-    skipped_referenced: usize,
-    bytes_reclaimed: u64,
-    errors: Vec<String>,
+pub(crate) struct Report {
+    pub dry_run: bool,
+    pub prune_runs: bool,
+    pub runs_compacted: usize,
+    pub runs_pruned: usize,
+    pub sessions_pruned: usize,
+    pub requests_pruned: usize,
+    pub skipped_live: usize,
+    pub skipped_worktree: usize,
+    pub skipped_referenced: usize,
+    pub bytes_reclaimed: u64,
+    pub errors: Vec<String>,
 }
 
 /// One planned removal. `session` marks a `vibe-sessions/unified/<id>` store, which the
@@ -83,60 +87,12 @@ pub(crate) fn parse_duration(text: &str) -> Result<Duration, String> {
     number.parse::<u64>().ok().and_then(|value| value.checked_mul(scale)).map(Duration::from_secs).ok_or_else(invalid)
 }
 
-/// Run one pass, print the stable `{ok, data, error}` envelope and exit with its code.
-pub(crate) fn handle(store: &Store, options: Options, json_output: bool) -> ! {
-    let (report, error) = match run(store, &options) {
-        Ok(report) => (Some(report), None),
-        Err(error) => (None, Some(format!("{error:#}"))),
-    };
-    let failed = error.is_some() || report.as_ref().is_some_and(|report| !report.errors.is_empty());
-    let code = i32::from(failed);
-    if json_output {
-        println!("{}", serde_json::json!({"ok": !failed, "data": report, "error": error}));
-    } else if let Some(report) = &report {
-        print_human(report);
-        for failure in &report.errors {
-            eprintln!("gc: {failure}");
-        }
-    } else if let Some(error) = &error {
-        eprintln!("{error}");
-    }
-    std::process::exit(code)
-}
-
-fn print_human(report: &Report) {
-    if report.dry_run {
-        println!("dry run: nothing deleted");
-    }
-    println!("runs compacted: {}", report.runs_compacted);
-    println!("runs pruned: {}", report.runs_pruned);
-    println!("sessions pruned: {}", report.sessions_pruned);
-    println!("requests pruned: {}", report.requests_pruned);
-    println!("bytes reclaimed: {}", report.bytes_reclaimed);
-    println!(
-        "skipped: {} live, {} worktree, {} referenced",
-        report.skipped_live, report.skipped_worktree, report.skipped_referenced
-    );
-}
-
-struct Gc<'a> {
-    store: &'a Store,
-    options: &'a Options,
-    /// Run ids a protected writer slot or a goal link still names.
-    referenced: BTreeSet<String>,
-    /// Session ids each stored run names, from its `session-id` file and `run.json`.
-    owners: BTreeMap<String, BTreeSet<String>>,
-    /// Run ids this pass prunes, or would prune on a dry run.
-    pruned: BTreeSet<String>,
-    report: Report,
-}
-
-fn run(store: &Store, options: &Options) -> Result<Report> {
+/// Run one pass. The caller renders the report and exits non-zero when it carries errors.
+pub(crate) fn run(store: &Store, options: &Options) -> Result<Report> {
     let mut gc = Gc {
         store,
         options,
         referenced: referenced_runs(store)?,
-        owners: session_owners(store)?,
         pruned: BTreeSet::new(),
         report: Report {
             dry_run: options.dry_run,
@@ -162,6 +118,16 @@ fn run(store: &Store, options: &Options) -> Result<Report> {
         gc.prune_receipts()?;
     }
     Ok(gc.report)
+}
+
+struct Gc<'a> {
+    store: &'a Store,
+    options: &'a Options,
+    /// Run ids a protected writer slot or a goal link named when the pass started.
+    referenced: BTreeSet<String>,
+    /// Run ids this pass prunes, or would prune on a dry run.
+    pruned: BTreeSet<String>,
+    report: Report,
 }
 
 impl Gc<'_> {
@@ -196,20 +162,26 @@ impl Gc<'_> {
     fn process(&mut self, id: &RunId) -> Result<()> {
         let dir = self.store.dir(id);
         let dry = self.options.dry_run;
+        let loaded = self.store.load(id)?;
         // Lifecycle lock first, then run.lock; declaration order makes run.lock drop first.
-        let _lifecycle = match self.store.load(id)?.launch.target().executor() == Executor::Claude && !dry {
+        let _lifecycle = match loaded.launch.target().executor() == Executor::Claude {
+            true if dry => {
+                if lock_held(&dir, "claude-worker.lock") {
+                    return self.gate(Gate::Live);
+                }
+                None
+            }
             true => match claude::try_lock_lifecycle(&dir)? {
                 Some(lock) => Some(lock),
                 None => return self.gate(Gate::Live),
             },
             false => None,
         };
-        if dry && lock_held(&dir, "claude-worker.lock") {
-            return self.gate(Gate::Live);
-        }
-        let locked = if dry && lock_held(&dir, "run.lock") {
-            return self.gate(Gate::Live);
-        } else if dry {
+        // A dry run probes the lock files a real pass would hold, without creating any.
+        let locked = if dry {
+            if lock_held(&dir, "run.lock") {
+                return self.gate(Gate::Live);
+            }
             None
         } else {
             match self.store.try_lock(id)? {
@@ -219,33 +191,30 @@ impl Gc<'_> {
         };
         let mut run = match &locked {
             Some(locked) => locked.load()?,
-            None => self.store.load(id)?,
+            None => loaded,
         };
-        let state = match &locked {
-            Some(locked) => crate::runs::observe(&mut run, Some(locked)).state(),
-            // A dry run never writes `run.json`, so it observes a read-only snapshot.
-            None => {
-                let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                crate::runs::observe_snapshot(&mut run, &dir, deadline).state()
-            }
-        };
-        if matches!(state, State::Running | State::Blocked) {
+        // One passive, recorded-path observation for both paths: it writes nothing, so a preview
+        // cannot classify a run differently from the pass that follows it.
+        let state = crate::runs::observe_snapshot(&mut run, &dir, Instant::now() + OBSERVE_BUDGET).state();
+        if matches!(state, State::Starting | State::Running | State::Blocked) {
             return self.gate(Gate::Live);
         }
+        // An unsettled or unknown run, an active managed worktree, a pending Claude trust entry and
+        // a run still referenced by a writer slot or goal link are never reclaimed, forced or not.
         let settled = matches!(state, State::Finished | State::Failed | State::Stopped)
             && matches!(run.launch, Launch::Launched { .. } | Launch::Failed { .. });
-        if !settled && !self.options.force {
+        if !settled {
             return self.gate(Gate::Live);
         }
         let worktree =
             run.worktree.as_ref().is_some_and(|worktree| worktree.active || worktree.claude_trust_file.is_some());
-        if worktree && !self.options.force {
+        if worktree {
             return self.gate(Gate::Worktree);
         }
-        if self.referenced.contains(&run.id) && !self.options.force {
+        if self.referenced.contains(&run.id) {
             return self.gate(Gate::Referenced);
         }
-        if self.options.prune_runs { self.prune(&dir, &run) } else { self.compact(&dir, &run) }
+        if self.options.prune_runs { self.prune(&dir, &run) } else { self.compact(&dir, &run, state) }
     }
 
     /// Count a skipped candidate.
@@ -259,36 +228,59 @@ impl Gc<'_> {
     }
 
     fn prune(&mut self, dir: &Path, run: &Run) -> Result<()> {
-        let removal = Removal { path: dir.to_owned(), dir: true, session: false };
-        self.reclaim(removal)?;
+        // A `work link` or writer slot claim can land after candidate selection; while run.lock
+        // is held, re-read the references so a run that just became referenced is never deleted.
+        if referenced_runs(self.store)?.contains(&run.id) {
+            return self.gate(Gate::Referenced);
+        }
+        // Rename first so the run disappears from Store::runs(), ls and status in one step.
+        let path = if self.options.dry_run {
+            dir.to_owned()
+        } else {
+            let hidden = dir.with_file_name(format!(".{}.gc.{}", run.id, std::process::id()));
+            fs::rename(dir, &hidden).with_context(|| format!("hide {}", dir.display()))?;
+            hidden
+        };
+        self.reclaim(Removal { path, dir: true, session: false })?;
         self.report.runs_pruned += 1;
         self.pruned.insert(run.id.clone());
         Ok(())
     }
 
-    fn compact(&mut self, dir: &Path, run: &Run) -> Result<()> {
-        // A run whose current attempt has no usage entry still owes extraction its evidence.
-        if run.attempt_usage(run.launch_attempt()).is_none() {
+    fn compact(&mut self, dir: &Path, run: &Run, state: State) -> Result<()> {
+        // Only a settled attempt's usage supersedes its evidence; an attempt whose usage is still
+        // unknown keeps every artifact, so `usage` keeps reading the same record either way.
+        let Some(previewed) = usage::preview(run, dir, state) else {
             return Ok(());
-        }
-        let file = |path: PathBuf| Removal { path, dir: false, session: false };
+        };
+        let attempt = run.launch_attempt();
+        let settled = |number: NonZeroU32| -> bool {
+            let entry: Option<&AttemptUsage> =
+                if number == attempt { Some(&previewed) } else { run.attempt_usage(number) };
+            entry.is_some_and(|usage| usage.unknown_reason.is_none())
+        };
         let mut removals = Vec::new();
         for entry in entries(dir)? {
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
-            if let Some(attempt) = out_attempt(&name) {
-                if session_unneeded(run, &path, attempt) {
-                    removals.push(Removal { path: path.join("session"), dir: true, session: false });
+            if let Some(number) = out_attempt(&name) {
+                // Only a real directory is descended into; a symlinked `out*` is never followed.
+                let session = path.join("session");
+                if entry.file_type()?.is_dir()
+                    && (settled(number) || usage::export_readable(dir, number))
+                    && fs::symlink_metadata(&session).is_ok_and(|meta| meta.is_dir())
+                {
+                    removals.push(Removal { path: session, dir: true, session: false });
                 }
-            } else if entry.file_type()?.is_file() && is_stderr_log(&name) {
-                removals.push(file(path));
+            } else if state == State::Finished && entry.file_type()?.is_file() && is_stderr_log(&name) {
+                removals.push(Removal { path, dir: false, session: false });
             }
         }
-        let regular = |name: &str| fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file());
-        if regular("brief.md") && regular("input.md") {
-            removals.push(file(dir.join("brief.md")));
+        let brief = dir.join("brief.md");
+        let input = dir.join("input.md");
+        if run.brief != brief && regular(&brief) && regular(&input) && same_contents(&brief, &input) {
+            removals.push(Removal { path: brief, dir: false, session: false });
         }
-        removals.extend(self.owned_session(run, dir).map(|path| Removal { path, dir: true, session: true }));
         if removals.is_empty() {
             return Ok(());
         }
@@ -313,61 +305,71 @@ impl Gc<'_> {
         Ok(())
     }
 
-    /// The run's `vibe-sessions/unified/<session-id>` when no retained run still owns it.
-    fn owned_session(&self, run: &Run, dir: &Path) -> Option<PathBuf> {
-        let sessions = self.store.root().join("vibe-sessions");
-        let saved = fs::read_to_string(dir.join("vibe-session-save-dir")).ok()?;
-        if Path::new(saved.trim()).canonicalize().ok()? != sessions.canonicalize().ok()? {
-            return None;
+    /// Session ids the retained runs name. Vibe is the only executor with a session store here, so
+    /// another executor's identity never enters the owner set. Owners are read after the candidate
+    /// loop: a run published or resumed during the pass, and a Vibe run whose `session-id` file is
+    /// not written yet but whose event stream already names the session, still protects its store.
+    fn session_owners(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for id in self.store.runs()?.into_iter().flatten() {
+            if self.pruned.contains(&id.to_string()) {
+                continue;
+            }
+            let dir = self.store.dir(&id);
+            let sessions = match self.store.load(&id) {
+                Ok(run) => run_sessions(&dir, &run),
+                Err(_) => session_file(&dir).into_iter().collect(),
+            };
+            for session in sessions {
+                owners.entry(session).or_default().insert(id.to_string());
+            }
         }
-        run_sessions(dir, run).into_iter().find_map(|session| {
-            let shared = self
-                .owners
-                .get(&session)
-                .is_some_and(|owners| owners.iter().any(|owner| owner != &run.id && !self.pruned.contains(owner)));
-            self.session_store(&sessions, &session, shared)
-        })
+        Ok(owners)
     }
 
-    /// A session store that is a real, unlocked directory; never a dotfile or symlink.
-    fn session_store(&self, sessions: &Path, session: &str, shared: bool) -> Option<PathBuf> {
-        if shared || !clean_component(session) {
-            return None;
-        }
-        let path = sessions.join("unified").join(session);
-        let real = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
-        (real && !session_locked(sessions, session)).then_some(path)
-    }
-
-    /// Session stores no retained run records, older than the launch gate floor.
+    /// Session stores no retained run records, older than the age floor.
     fn sweep_sessions(&mut self) -> Result<()> {
         let sessions = self.store.root().join("vibe-sessions");
+        let unified = sessions.join("unified");
+        // A symlinked or non-directory parent is never descended into.
+        if !fs::symlink_metadata(&unified).is_ok_and(|meta| meta.is_dir()) {
+            return Ok(());
+        }
+        let owners = self.session_owners()?;
         let floor =
             if self.options.force { self.options.older_than } else { self.options.older_than.max(MIN_ORPHAN_AGE) };
-        for entry in entries(&sessions.join("unified"))? {
+        let now = SystemTime::now();
+        for entry in entries(&unified)? {
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
             let Ok(name) = entry.file_name().into_string() else { continue };
-            let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
-            let settled = meta
-                .modified()
+            if !clean_component(&name) || session_locked(&sessions, &name) {
+                continue;
+            }
+            let settled = fs::symlink_metadata(entry.path())
+                .and_then(|meta| meta.modified())
                 .ok()
-                .and_then(|at| SystemTime::now().duration_since(at).ok())
+                .and_then(|at| now.duration_since(at).ok())
                 .is_some_and(|age| age >= floor);
-            if !meta.is_dir() || !clean_component(&name) || !settled {
+            if !settled {
                 continue;
             }
-            let referenced =
-                self.owners.get(&name).is_some_and(|owners| owners.iter().any(|owner| !self.pruned.contains(owner)));
-            if referenced {
+            let retained = owners.get(&name).is_some_and(|ids| ids.iter().any(|id| !self.pruned.contains(id)));
+            if retained {
                 continue;
             }
-            let Some(path) = self.session_store(&sessions, &name, false) else { continue };
-            self.reclaim(Removal { path, dir: true, session: true })?;
+            self.reclaim(Removal { path: entry.path(), dir: true, session: true })?;
         }
         Ok(())
     }
 
     /// Dispatch receipts of pruned or vanished runs; retained runs keep theirs.
     fn prune_receipts(&mut self) -> Result<()> {
+        let runs = self.store.root().join("runs");
+        let floor =
+            if self.options.force { self.options.older_than } else { self.options.older_than.max(MIN_ORPHAN_AGE) };
+        let now = SystemTime::now();
         for entry in entries(&self.store.root().join("requests"))? {
             let path = entry.path();
             if path.extension().is_none_or(|extension| extension != "json") {
@@ -379,8 +381,20 @@ impl Gc<'_> {
                 self.report.errors.push(format!("{}: unreadable request receipt", path.display()));
                 continue;
             };
-            if !self.pruned.contains(&record) && self.store.root().join("runs").join(&record).is_dir() {
-                continue;
+            if !self.pruned.contains(&record) {
+                // A reservation still staging or published is not a vanished run.
+                if present(&runs.join(format!(".{record}.pending")))? || present(&runs.join(&record))? {
+                    continue;
+                }
+                // A vanished run's receipt waits out the orphan floor like every other orphan.
+                let settled = fs::symlink_metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|at| now.duration_since(at).ok())
+                    .is_some_and(|age| age >= floor);
+                if !settled {
+                    continue;
+                }
             }
             self.reclaim(Removal { path, dir: false, session: false })?;
             self.report.requests_pruned += 1;
@@ -391,18 +405,22 @@ impl Gc<'_> {
 
 /// True when another process holds the lock file at `dir/name`; creates nothing.
 fn lock_held(dir: &Path, name: &str) -> bool {
-    let Ok(file) = fs::File::open(dir.join(name)) else { return false };
-    file.try_lock_shared().is_err()
+    let path = dir.join(name);
+    let Ok(file) = fs::File::open(&path) else {
+        return !matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == ErrorKind::NotFound);
+    };
+    // An exclusive probe conflicts with the shared holders readers take as well as writers.
+    file.try_lock().is_err()
 }
 
-/// Run ids named by protected writer slots or goal links; those runs are still in use.
+/// Run ids named by protected writer slots or goal links; those runs are still in use. A record
+/// that cannot be read or parsed fails the check instead of silently dropping its reference.
 fn referenced_runs(store: &Store) -> Result<BTreeSet<String>> {
     let mut referenced = BTreeSet::new();
     for entry in entries(&store.root().join("writers"))? {
         let path = entry.path();
-        if path.extension().is_some_and(|extension| extension == "owner")
-            && let Ok(owner) = fs::read_to_string(&path)
-        {
+        if path.extension().is_some_and(|extension| extension == "owner") {
+            let owner = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
             referenced.insert(owner.trim().to_owned());
         }
     }
@@ -411,50 +429,41 @@ fn referenced_runs(store: &Store) -> Result<BTreeSet<String>> {
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        let link = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|record| record.pointer("/assignment/link/run_id").and_then(Value::as_str).map(str::to_owned));
-        referenced.extend(link);
+        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let record: Value = serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+        if let Some(run_id) = record.pointer("/assignment/link/run_id").and_then(Value::as_str) {
+            referenced.insert(run_id.to_owned());
+        }
     }
     Ok(referenced)
 }
 
-/// Session ids each stored run names, from its `session-id` file and `run.json`.
-fn session_owners(store: &Store) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for id in store.runs()?.into_iter().flatten() {
-        let dir = store.dir(&id);
-        let run = store.load(&id).ok();
-        let sessions = match &run {
-            Some(run) => run_sessions(&dir, run),
-            None => session_file(&dir).into_iter().collect(),
-        };
-        for session in sessions {
-            owners.entry(session).or_default().insert(id.to_string());
-        }
+/// Session ids one run directory names for Vibe session-store ownership.
+fn run_sessions(dir: &Path, run: &Run) -> Vec<String> {
+    if run.launch.target().executor() != Executor::Vibe {
+        return Vec::new();
     }
-    Ok(owners)
+    let recorded = match &run.launch {
+        Launch::Launched { native: Native::Script(ScriptNative::Vibe { session_id, .. }), .. } => {
+            Some(session_id.clone())
+        }
+        Launch::PendingResume { previous: Native::Script(ScriptNative::Vibe { session_id, .. }), .. } => {
+            Some(session_id.clone())
+        }
+        _ => None,
+    };
+    // An unconfirmed Vibe launch has not written `session-id` yet; its opening event names the session.
+    let opening = recorded.is_none().then(|| opening_session(dir, run)).flatten();
+    recorded.into_iter().chain(session_file(dir)).chain(opening).filter(|session| clean_component(session)).collect()
 }
 
-/// The session ids one run directory names.
-fn run_sessions(dir: &Path, run: &Run) -> Vec<String> {
-    let natives = match &run.launch {
-        Launch::Launched { native, .. } => [Some(native)],
-        Launch::PendingResume { previous, .. } => [Some(previous)],
-        _ => [None],
-    };
-    let native = natives
-        .into_iter()
-        .flatten()
-        .map(|native| match native {
-            Native::Claude(native) => native.session_id.clone(),
-            Native::Script(ScriptNative::Vibe { session_id, .. }) => session_id.clone(),
-            Native::Script(ScriptNative::Codex { thread_id, .. }) => thread_id.clone(),
-            Native::Script(ScriptNative::Agy { conversation_id, .. }) => conversation_id.clone(),
-        })
-        .filter(|session| clean_component(session));
-    native.chain(session_file(dir)).collect()
+/// The `sessionId` on the first line of the current attempt's event stream.
+fn opening_session(dir: &Path, run: &Run) -> Option<String> {
+    let file = fs::File::open(dir.join(run.launch_events_name())).ok()?;
+    let mut line = String::new();
+    BufReader::new(file).read_line(&mut line).ok()?;
+    let event: Value = serde_json::from_str(line.trim()).ok()?;
+    event.get("sessionId")?.as_str().map(str::to_owned)
 }
 
 fn session_file(dir: &Path) -> Option<String> {
@@ -470,15 +479,6 @@ fn session_locked(sessions: &Path, session: &str) -> bool {
         return !matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == ErrorKind::NotFound);
     };
     file.try_lock_shared().is_err()
-}
-
-/// `out*/session` is only a fallback for missing export evidence, never the sole record.
-fn session_unneeded(run: &Run, out: &Path, attempt: NonZeroU32) -> bool {
-    let dir = |path: PathBuf| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
-    let file = |path: PathBuf| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
-    dir(out.join("session"))
-        && (file(out.join("export.json"))
-            || run.attempt_usage(attempt).is_some_and(|usage| usage.unknown_reason.is_none()))
 }
 
 /// Attempt number of an `out<suffix>` directory; plain `out` is attempt 1.
@@ -497,6 +497,28 @@ fn is_stderr_log(name: &str) -> bool {
 /// Session and run ids are ASCII alphanumeric with dashes: never `.vibe-meta-*.lock`.
 fn clean_component(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// True for a regular file that is not a symlink.
+fn regular(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+/// True when both files are readable and hold identical bytes.
+fn same_contents(left: &Path, right: &Path) -> bool {
+    match (fs::read(left), fs::read(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// True when `path` is present; a metadata error other than absence is an error, not absence.
+fn present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    }
 }
 
 fn entries(dir: &Path) -> Result<Vec<fs::DirEntry>> {
