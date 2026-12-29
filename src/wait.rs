@@ -444,6 +444,7 @@ pub(crate) fn wait(
                     progress,
                     rate_limited: observation.rate_limited(),
                     retry_after_seconds: observation.retry_after_seconds(),
+                    failure: observation.failure().cloned(),
                 }
             })
             .collect();

@@ -84,7 +84,9 @@ fn data(output: &Output) -> Value {
             }
             if let RunDetail::Status { tail: Some(tail), .. } = detail {
                 data["tail"] = match tail {
-                    Tail::Lines(path, lines) => json!({"path":path,"lines":lines,"message":null}),
+                    Tail::Lines { path, lines, events, hooks_hidden } => json!({
+                        "path": path, "lines": lines, "events": events, "hooks_hidden": hooks_hidden, "message": null
+                    }),
                     Tail::Unavailable(path, message) => json!({"path":path,"lines":[],"message":message}),
                     Tail::NoStream(message) => json!({"path":null,"lines":[],"message":message}),
                 };
@@ -293,7 +295,7 @@ fn human(output: &Output) {
                 }
                 match tail {
                     Some(Tail::Unavailable(_, message) | Tail::NoStream(message)) => println!("{message}"),
-                    Some(Tail::Lines(path, lines)) => {
+                    Some(Tail::Lines { path, lines, .. }) => {
                         println!("tail: {path}");
                         for line in lines {
                             println!("  {line}");

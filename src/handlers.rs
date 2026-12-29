@@ -89,28 +89,12 @@ fn read_event_tail(store: &Store, id: &RunId, run: &Run, count: u16) -> Tail {
         return Tail::NoStream("tail: none (Claude runs have no herder-recorded event stream)".into());
     }
     let path = store.run_file(id, &run.launch_events_name());
-    match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            let mut lines: Vec<_> = content
-                .lines()
-                .rev()
-                .take(usize::from(count))
-                .map(|line| match line.char_indices().nth(500) {
-                    Some((cut, _)) => format!("{} ...[+{} bytes]", &line[..cut], line.len() - cut),
-                    None => line.to_owned(),
-                })
-                .collect();
-            lines.reverse();
-            Tail::Lines(path, lines)
+    let executor = run.launch.target().executor();
+    match crate::tail::read(Path::new(&path), usize::from(count), executor) {
+        Ok(view) => {
+            Tail::Lines { path: view.path, lines: view.lines, events: view.events, hooks_hidden: view.hooks_hidden }
         }
-        Err(error) => {
-            let message = if error.kind() == std::io::ErrorKind::NotFound {
-                format!("tail: stream does not exist yet: {path}")
-            } else {
-                format!("tail: cannot read {path}: {error}")
-            };
-            Tail::Unavailable(path, message)
-        }
+        Err(message) => Tail::Unavailable(path, message),
     }
 }
 

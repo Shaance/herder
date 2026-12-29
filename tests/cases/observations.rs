@@ -279,3 +279,156 @@ fn claude_job_control_survives_a_deleted_checkout() {
     assert!(cwds.contains("agents /\n") && cwds.contains("stop /\n"), "{cwds}");
     assert!(cwds.lines().all(|line| line == "agents /" || line == "stop /"), "{cwds}");
 }
+
+#[test]
+fn status_tail_emits_structured_vibe_events_parsed_before_line_truncation() {
+    let f = Fixture::new();
+    let id = f.launch("vibe");
+    let path = f.dir(&id).join("events.jsonl");
+    let long_command = format!("cargo test {}", "arg-long-".repeat(200));
+    let todo = json!({
+        "type": "effect", "createdAt": 1798563804545_i64, "updatedAt": 1798563804744_i64,
+        "detail": {
+            "toolName": "vibe.todo", "kind": "todo",
+            "display": {"summary": "Writing 2 todos", "settledMessage": "2 todos"},
+            "input": {"action": "write", "todos": [
+                {"id": "1", "content": "Read the contract", "status": "completed"},
+                {"id": "2", "content": "Write the code", "status": "in_progress"},
+            ]},
+        },
+        "state": {"status": "completed", "outputText": ""},
+    });
+    let shell = json!({
+        "type": "effect", "createdAt": 1798563826846_i64, "updatedAt": 1798563827318_i64,
+        "detail": {"toolName": "file_system.bash", "kind": "shell", "display": {"summary": long_command.clone(), "settledMessage": long_command.clone()}, "input": {"command": long_command}},
+        "state": {"status": "completed", "outputText": "test result line"},
+    });
+    let reasoning = json!({"type": "reasoning", "text": "Checking the diff\nsecond line", "summary": []});
+    let hook =
+        json!({"type": "checkpoint", "kind": "hook_run", "message": "Hook builtin:session_start_context continued"});
+    let notice =
+        json!({"type": "notice", "level": "info", "message": "Running hooks", "detail": {"kind": "hook_run_started"}});
+    let lines =
+        [hook, notice, todo, shell, reasoning].iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+    fs::write(&path, lines).unwrap();
+
+    let status = f.call(&["status", &id, "--tail", "10"], 0);
+    let tail = &status["data"]["tail"];
+    // Raw lines stay truncated at 500 chars as before.
+    assert!(tail["lines"].as_array().unwrap().iter().any(|line| line.as_str().unwrap().contains("...[+")));
+    // Structured events parse the full JSONL line before the 400/500-byte line truncation.
+    let events = tail["events"].as_array().unwrap();
+    assert_eq!(events.len(), 3, "{tail}");
+    assert_eq!(events[0]["kind"], "todo");
+    assert_eq!(events[0]["name"], "todo");
+    assert_eq!(events[0]["summary"], "2 todos");
+    assert!(events[0]["detail"].as_str().unwrap().contains("[x] Read the contract"), "{events:?}");
+    assert!(events[0]["detail"].as_str().unwrap().contains("[~] Write the code"), "{events:?}");
+    assert_eq!(events[0]["status"], "ok");
+    assert_eq!(events[0]["duration_ms"], 199);
+    assert!(events[0]["ts"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(events[1]["kind"], "tool");
+    assert_eq!(events[1]["name"], "bash");
+    // The summary is single-line and capped at 240 chars even though the raw JSONL line exceeds 1 KB.
+    let summary = events[1]["summary"].as_str().unwrap();
+    assert_eq!(summary.chars().count(), 240, "{summary}");
+    assert!(summary.starts_with("cargo test arg-long-"), "{summary}");
+    assert!(summary.ends_with('…'), "{summary}");
+    assert!(events[1]["detail"].as_str().unwrap().contains("test result line"));
+    assert_eq!(events[2]["kind"], "think");
+    assert_eq!(events[2]["name"], "thinking");
+    assert_eq!(events[2]["summary"], "Checking the diff");
+    // Hook checkpoints and notices are counted separately, never crowding out real work.
+    assert_eq!(tail["hooks_hidden"], 2, "{tail}");
+}
+
+#[test]
+fn status_tail_hides_hook_spam_so_real_tool_calls_survive_the_budget() {
+    let f = Fixture::new();
+    let id = f.launch("vibe");
+    let path = f.dir(&id).join("events.jsonl");
+    let mut lines: Vec<String> = (0..200)
+        .map(|index| json!({"type": "checkpoint", "kind": "hook_run", "message": format!("hook {index}")}).to_string())
+        .collect();
+    for index in 0..3 {
+        lines.push(
+            json!({
+                "type": "effect", "detail": {"kind": "shell", "display": {"settledMessage": format!("git status #{index}")}},
+                "state": {"status": "completed"},
+            })
+            .to_string(),
+        );
+    }
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let status = f.call(&["status", &id, "--tail", "2"], 0);
+    let tail = &status["data"]["tail"];
+    // Only the newest two meaningful events stay in the budget; hooks never displace them.
+    let events = tail["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2, "{tail}");
+    assert_eq!(events[0]["summary"], "git status #1");
+    assert_eq!(events[1]["summary"], "git status #2");
+    assert_eq!(tail["hooks_hidden"], 200, "{tail}");
+}
+
+#[test]
+fn status_tail_parses_codex_item_completed_commands() {
+    let f = Fixture::new();
+    let id = f.launch("codex");
+    let path = f.dir(&id).join("events.jsonl");
+    let body = [
+        json!({"type": "thread.started", "thread_id": "t-1"}),
+        json!({"type": "item.started", "item": {"id": "item_1", "type": "command_execution", "command": "cargo build", "status": "in_progress"}}),
+        json!({"type": "item.completed", "item": {"id": "item_1", "type": "command_execution", "command": "cargo build", "aggregated_output": "compiling", "exit_code": 0, "status": "completed"}}),
+        json!({"type": "item.completed", "item": {"id": "item_2", "type": "command_execution", "command": "false", "aggregated_output": "", "exit_code": 1}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    fs::write(&path, body).unwrap();
+    let status = f.call(&["status", &id, "--tail", "10"], 0);
+    let events = status["data"]["tail"]["events"].as_array().unwrap();
+    let completed = events.iter().find(|event| event["summary"] == "cargo build" && event["status"] == "ok").unwrap();
+    assert_eq!(completed["kind"], "tool");
+    assert_eq!(completed["name"], "command");
+    assert!(completed["detail"].as_str().unwrap().contains("compiling"));
+    let failed = events.iter().find(|event| event["summary"] == "false").unwrap();
+    assert_eq!(failed["status"], "error");
+    // Unknown or non-JSON lines never break the tail.
+    assert!(events.iter().any(|event| event["kind"] == "lifecycle" && event["name"] == "thread_started"));
+}
+
+#[test]
+fn status_progress_skips_vibe_hook_checkpoints_and_names_real_work() {
+    let f = Fixture::new();
+    let id = f.launch("vibe");
+    let path = f.dir(&id).join("events.jsonl");
+    let lines = [
+        json!({"type": "effect", "detail": {"kind": "shell", "display": {"summary": "ls"}}, "state": {"status": "completed"}}),
+        json!({"type": "checkpoint", "kind": "hook_run", "message": "Hook builtin:session_start_context continued"}),
+        json!({"type": "notice", "level": "info", "message": "Running hooks"}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    fs::write(&path, lines).unwrap();
+    let status = f.call(&["status", &id], 0);
+    // The latest meaningful kind is the real tool, not the trailing hook checkpoint.
+    assert_eq!(status["data"]["progress"]["kind"], "bash", "{status}");
+    // Reasoning reports "thinking".
+    fs::write(&path, json!({"type": "reasoning", "text": "thinking about it", "summary": []}).to_string() + "\n")
+        .unwrap();
+    let status = f.call(&["status", &id], 0);
+    assert_eq!(status["data"]["progress"]["kind"], "thinking", "{status}");
+    // An unrecognized/unmapped effect kind falls back to "tool".
+    fs::write(
+        &path,
+        json!({"type": "effect", "detail": {"kind": "surprise"}, "state": {"status": "completed"}}).to_string() + "\n",
+    )
+    .unwrap();
+    let status = f.call(&["status", &id], 0);
+    assert_eq!(status["data"]["progress"]["kind"], "tool", "{status}");
+}

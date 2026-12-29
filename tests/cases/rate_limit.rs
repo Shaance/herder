@@ -212,3 +212,144 @@ fn rate_limit_evidence_outside_the_read_window_is_ignored() {
     assert_eq!(observation["state"], "failed", "{observation}");
     assert!(observation.get("rate_limited").is_none(), "a marker outside the window is not read: {observation}");
 }
+
+#[test]
+fn failure_detail_classifies_rate_limited_and_retryable_provider_errors() {
+    let f = Fixture::new();
+    // HTTP 429: rate_limited with a retryable detail and the matching http_status.
+    let limited = failed_with_export(&f, "provider returned HTTP status 429");
+    let observation = observe(&f, &limited);
+    assert_eq!(observation["failure"]["class"], "rate_limited", "{observation}");
+    assert_eq!(observation["failure"]["retryable"], json!(true), "{observation}");
+    assert_eq!(observation["failure"]["http_status"], json!(429), "{observation}");
+    assert_eq!(observation["failure"]["summary"], "provider returned HTTP status 429");
+    assert_eq!(observation["rate_limited"], json!(true));
+
+    // HTTP 500: a retryable provider_error, never rate_limited.
+    let provider = failed_with_export(&f, "The model provider request failed with HTTP status 500: overloaded");
+    let observation = observe(&f, &provider);
+    assert_eq!(observation["failure"]["class"], "provider_error", "{observation}");
+    assert_eq!(observation["failure"]["retryable"], json!(true), "{observation}");
+    assert_eq!(observation["failure"]["http_status"], json!(500), "{observation}");
+    assert!(observation.get("rate_limited").is_none(), "{observation}");
+
+    // A retry_after hint is carried only for rate_limited failures.
+    fs::write(f.dir(&limited).join("stderr.log"), "retry-after: 45\n").unwrap();
+    let limited = observe(&f, &limited);
+    assert_eq!(limited["failure"]["retry_after_seconds"], json!(45));
+    assert_eq!(limited["retry_after_seconds"], json!(45));
+}
+
+#[test]
+fn failure_detail_never_marks_terminated_usage_or_timeout_retryable() {
+    let f = Fixture::new();
+    for (outcome, expected) in [("terminated", "terminated"), ("usage_error", "usage_error"), ("deadline", "timeout")] {
+        let id = f.launch("vibe");
+        let dir = f.dir(&id);
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(
+            dir.join("out/export.json"),
+            json!({"outcome": outcome, "stop_reason": "finished", "usage": null, "error": {"message": "stopped"}})
+                .to_string(),
+        )
+        .unwrap();
+        f.status("exited", "FAILED");
+        let observation = observe(&f, &id);
+        assert_eq!(observation["failure"]["class"], expected, "{outcome}: {observation}");
+        assert_eq!(observation["failure"]["retryable"], json!(false), "{outcome}: {observation}");
+        assert!(observation.get("rate_limited").is_none(), "{outcome}: {observation}");
+    }
+    // A terminate signal recorded in evidence is Terminated, not a retryable provider error.
+    let stopped = f.launch("vibe");
+    fs::write(f.dir(&stopped).join("stderr.log"), "killed by herder stop\n").unwrap();
+    f.status("exited", "DIED");
+    let observation = observe(&f, &stopped);
+    assert_eq!(observation["failure"]["class"], "terminated", "{observation}");
+    assert_eq!(observation["failure"]["retryable"], json!(false), "{observation}");
+}
+
+#[test]
+fn launch_failed_classifies_five_hundred_as_provider_error_and_429_as_rate_limited() {
+    let f = Fixture::new();
+    fs::write(f.skills.join("trust"), "").unwrap();
+    for (message, class, retryable, http) in [
+        ("provider returned HTTP status 500", "provider_error", true, 500),
+        ("provider returned HTTP status 429", "rate_limited", true, 429),
+        ("provider returned HTTP status 400", "provider_error", false, 400),
+    ] {
+        let failed = f.dispatch("claude", &["--profile", "/tmp/profile"], 1);
+        let id = failed["data"]["run_id"].as_str().unwrap().to_owned();
+        let dir = f.dir(&id);
+        assert_eq!(f.record(&id)["launch"]["state"], "failed");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join("out/export.json"), json!({"outcome": "error", "error": {"message": message}}).to_string())
+            .unwrap();
+        let observation = observe(&f, &id);
+        assert_eq!(observation["failure"]["class"], class, "{message}: {observation}");
+        assert_eq!(observation["failure"]["retryable"], json!(retryable), "{message}: {observation}");
+        assert_eq!(observation["failure"]["http_status"], json!(http), "{message}: {observation}");
+    }
+}
+
+#[test]
+fn failed_stderr_summary_skips_keychain_boilerplate_and_caps_length() {
+    let f = Fixture::new();
+    let id = failed_with_export(&f, "");
+    let dir = f.dir(&id);
+    fs::write(
+        dir.join("stderr.log"),
+        "noise\nReading API keys from the macOS Keychain (set them as environment variables to skip this)\nfatal: connection reset by peer\n",
+    )
+    .unwrap();
+    let observation = observe(&f, &id);
+    assert_eq!(observation["failure"]["summary"], "fatal: connection reset by peer", "{observation}");
+
+    // A single noisy line is collapsed to one line and capped at 200 characters.
+    let long = format!("{}end", "BeeF ".repeat(80));
+    fs::write(dir.join("stderr.log"), format!("{long}\n")).unwrap();
+    let summary = observe(&f, &id)["failure"]["summary"].as_str().unwrap().to_owned();
+    assert_eq!(summary.chars().count(), 200, "{summary}");
+    assert!(!summary.contains('\n'));
+}
+
+#[test]
+fn finished_runs_stay_byte_identical_with_no_failure_field() {
+    let f = Fixture::new();
+    let id = f.launch("vibe");
+    let dir = f.dir(&id);
+    fs::create_dir_all(dir.join("out")).unwrap();
+    fs::write(
+        dir.join("out/export.json"),
+        json!({
+            "outcome": "finished",
+            "usage": {"input_tokens": 10, "output_tokens": 5, "cached_input_tokens": 3},
+            "cost_usd": 0.0,
+            "config": {"active_model": "alias-1", "models": {}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    f.status("exited", "COMPLETED");
+    let status = f.call(&["status", &id], 0);
+    let observation = &status["data"]["observation"];
+    assert_eq!(observation["state"], "finished");
+    assert!(observation.get("failure").is_none(), "{observation}");
+    assert!(observation.get("rate_limited").is_none(), "{observation}");
+    assert!(observation.get("retry_after_seconds").is_none(), "{observation}");
+    let text = f.cmd().args(["--json", "status", &id]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&text.stdout).contains("failure"));
+}
+
+#[test]
+fn wait_entries_carry_the_same_structured_failure_detail() {
+    let f = Fixture::new();
+    let id = failed_with_export(&f, "provider returned HTTP status 500");
+    let waited = f.call(&["wait", &id, "--timeout", "1"], 1);
+    let entry = &waited["data"]["runs"][0];
+    assert_eq!(entry["failure"]["class"], "provider_error", "{entry}");
+    assert_eq!(entry["failure"]["http_status"], json!(500), "{entry}");
+    assert_eq!(entry["failure"]["retryable"], json!(true), "{entry}");
+    // ls carries the same failure detail on the observation.
+    let listed = f.call(&["ls"], 0);
+    assert_eq!(listed["data"]["runs"][0]["observation"]["failure"], entry["failure"]);
+}

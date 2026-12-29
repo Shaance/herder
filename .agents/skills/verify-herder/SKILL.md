@@ -57,7 +57,7 @@ mirrors in a `src/<file>.rs:<line>` comment. Compare the diff against those:
 | `Dispatch` | `dispatch.rs:351-387`: slot lock, `require_available`, publish, `assign`, launch under the run lock |
 | `CheckoutAvailable` | `guard.rs:117-146` (`require_available`) |
 | `Completed` | `guard.rs:269-283` (`protected_completion`) |
-| `VerifyStarts`, `VerifyEnds` | `handlers.rs:131-133`, `guard.rs:222-265` (`verify`) |
+| `VerifyStarts`, `VerifyEnds` | `handlers.rs:115-117`, `guard.rs:222-265` (`verify`) |
 | `Resume` | `runs.rs:439-442` (protected resume refusal), `runs.rs:424-553` |
 | `LaunchAttempt`, `WorkerConfirmed` | `domain.rs:660-675` (`launch_attempt`, `confirm_identity`) |
 | Protected = direct Codex, no worktree | `dispatch/args.rs:108-114` |

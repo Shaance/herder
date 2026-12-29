@@ -89,7 +89,7 @@ fn extract(run: &Run, attempt: NonZeroU32, dir: &Path) -> AttemptUsage {
         created_at: &run.created_at,
     };
     match executor {
-        Executor::Vibe => vibe(&ctx),
+        Executor::Vibe => vibe(&ctx, native),
         Executor::Codex => {
             let home =
                 std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| process::home().join(".codex"));
@@ -268,33 +268,70 @@ fn enforce_invariant(usage: &mut AttemptUsage) -> Option<&'static str> {
     None
 }
 
-fn vibe(ctx: &Ctx) -> AttemptUsage {
+fn vibe(ctx: &Ctx, native: Option<&Native>) -> AttemptUsage {
     let export = ctx.dir.join(format!("out{}/export.json", ctx.suffix));
+    let session_id = match native {
+        Some(Native::Script(ScriptNative::Vibe { session_id, .. })) => valid_session_id(session_id),
+        _ => None,
+    };
     if let Some(json) = read_json(&export) {
         let mut usage = ctx.base("vibe_export");
+        let usage_null = json.get("usage").is_none_or(Value::is_null);
         if let Some(reported) = json.get("usage").filter(|usage| !usage.is_null()) {
             usage.input_tokens = reported.get("input_tokens").and_then(Value::as_u64);
             usage.output_tokens = reported.get("output_tokens").and_then(Value::as_u64);
             usage.cache_read_tokens = reported.get("cached_input_tokens").and_then(Value::as_u64);
         }
         usage.cost_usd = clean_cost(json.get("cost_usd").and_then(Value::as_f64));
-        // The canonical upstream model id, falling back to the Vibe alias; never run.model.
-        usage.effective_model = json.get("config").filter(|config| !config.is_null()).and_then(|config| {
-            let active = config.get("active_model").and_then(Value::as_str);
-            active
-                .and_then(|alias| config.get("models")?.get(alias)?.get("name")?.as_str())
-                .or(active)
-                .map(str::to_owned)
-        });
+        usage.effective_model = export_model(&json);
+        let subagents = json.get("subagents").and_then(Value::as_array).is_some_and(|entries| !entries.is_empty());
+        // A stopped/terminated export writes `"usage": null`; recover the attempt's tokens from the
+        // Vibe unified session store.
+        if usage_null && let Some(store) = session_id.and_then(|id| unified_store(ctx, id)) {
+            let model = usage.effective_model.take().or_else(|| store.model());
+            let clean_stop = json.get("outcome").and_then(Value::as_str) == Some("terminated");
+            return match unified_totals(ctx, &store) {
+                UnifiedOutcome::Tokens { totals, source } => {
+                    unified_usage(ctx, totals, source, model, subagents || store.has_children(), clean_stop)
+                }
+                UnifiedOutcome::Missing => {
+                    usage.unknown_reason = Some("export_usage_null".into());
+                    usage
+                }
+                UnifiedOutcome::Broken { source, reason } => {
+                    let mut broken = ctx.base(source);
+                    broken.effective_model = model;
+                    broken.unknown_reason = Some(reason.into());
+                    broken
+                }
+            };
+        }
         if let Some(reason) = enforce_invariant(&mut usage) {
             usage.unknown_reason = Some(reason.into());
         } else if usage.input_tokens.is_none() || usage.output_tokens.is_none() {
             usage.unknown_reason = Some("export_usage_null".into());
-        } else if json.get("subagents").and_then(Value::as_array).is_some_and(|entries| !entries.is_empty()) {
+        } else if subagents {
             // Subagent usage is reported per child over its whole life; root counters exclude it.
             usage.unknown_reason = Some("excludes_subagent_usage".into());
         }
         return usage;
+    }
+    // Export missing (hard kill before Vibe flushed it): recover from the unified session store,
+    // then from the legacy session checkpoint.
+    if let Some(store) = session_id.and_then(|id| unified_store(ctx, id)) {
+        let model = store.model();
+        match unified_totals(ctx, &store) {
+            UnifiedOutcome::Tokens { totals, source } => {
+                return unified_usage(ctx, totals, source, model, store.has_children(), false);
+            }
+            UnifiedOutcome::Broken { source, reason } => {
+                let mut usage = ctx.base(source);
+                usage.effective_model = model;
+                usage.unknown_reason = Some(reason.into());
+                return usage;
+            }
+            UnifiedOutcome::Missing => {}
+        }
     }
     // Hard kill before export: recover partial tokens from the session checkpoint.
     if let Some(committed) = vibe_checkpoint(ctx) {
@@ -309,6 +346,201 @@ fn vibe(ctx: &Ctx) -> AttemptUsage {
         return usage;
     }
     ctx.unavailable("missing_export_json")
+}
+
+/// The canonical upstream model id from `export.json`, falling back to the Vibe alias; never run.model.
+fn export_model(json: &Value) -> Option<String> {
+    let config = json.get("config").filter(|config| !config.is_null())?;
+    let active = config.get("active_model").and_then(Value::as_str);
+    active.and_then(|alias| config.get("models")?.get(alias)?.get("name")?.as_str()).or(active).map(str::to_owned)
+}
+
+/// Vibe unified sessions are addressed by session id as a single path-segment file name; reject
+/// separators and `..` outright instead of joining them into a path.
+fn valid_session_id(session_id: &str) -> Option<&str> {
+    (!session_id.is_empty()
+        && session_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+    .then_some(session_id)
+}
+
+/// The Vibe unified session store for one session: its `meta.json` and its `target/session.events.*.jsonl`
+/// files. None when the run predates the unified layout (no meta and no event files), so the legacy
+/// `out{suffix}/session/` checkpoint still answers.
+struct UnifiedStore {
+    events: Vec<PathBuf>,
+    meta: Option<Value>,
+}
+
+impl UnifiedStore {
+    fn model(&self) -> Option<String> {
+        let config = self.meta.as_ref()?.get("config")?;
+        config
+            .get("model_name")
+            .and_then(Value::as_str)
+            .or_else(|| config.get("active_model").and_then(Value::as_str))
+            .map(str::to_owned)
+    }
+
+    fn has_children(&self) -> bool {
+        self.meta
+            .as_ref()
+            .and_then(|meta| meta.get("child_sessions"))
+            .and_then(Value::as_array)
+            .is_some_and(|children| !children.is_empty())
+    }
+}
+
+fn unified_store(ctx: &Ctx, session_id: &str) -> Option<UnifiedStore> {
+    let save_dir = fs::read_to_string(ctx.dir.join("vibe-session-save-dir")).ok()?;
+    let save_dir = save_dir.trim();
+    if save_dir.is_empty() {
+        return None;
+    }
+    let dir = Path::new(save_dir).join("unified").join(session_id);
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut events: Vec<PathBuf> = fs::read_dir(dir.join("target"))
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("session.events.") && name.ends_with(".jsonl"))
+        })
+        .collect();
+    events.sort();
+    let meta = read_json(&dir.join("meta.json"));
+    if meta.is_none() && events.is_empty() {
+        return None;
+    }
+    Some(UnifiedStore { events, meta })
+}
+
+enum UnifiedOutcome {
+    Tokens {
+        totals: Totals,
+        source: &'static str,
+    },
+    /// Neither a matching turn event nor a meta `token_usage` is available.
+    Missing,
+    /// Deterministic malformed, inconsistent or baseline-free evidence: fail closed, naming the
+    /// source tier that was being read.
+    Broken {
+        source: &'static str,
+        reason: &'static str,
+    },
+}
+
+/// The attempt's per-turn usage from the unified store: the last `session_usage_updated` event whose
+/// `payload.turn.id` matches the attempt's own `turnId`, else `meta.json`'s session-cumulative
+/// `token_usage` passed through `ctx.delta`.
+fn unified_totals(ctx: &Ctx, store: &UnifiedStore) -> UnifiedOutcome {
+    const EVENTS: &str = "vibe_session_events";
+    const META: &str = "vibe_session_meta";
+    if let Some(turn_id) = attempt_turn_id(ctx)
+        && let Some(found) = turn_usage(&store.events, &turn_id)
+    {
+        let (input, output, cache_read) = match found {
+            Ok(counts) => counts,
+            Err(reason) => return UnifiedOutcome::Broken { source: EVENTS, reason },
+        };
+        let totals = Totals { input, output, cache_read, cache_write: 0 };
+        return if totals.invariant_ok() {
+            UnifiedOutcome::Tokens { totals, source: EVENTS }
+        } else {
+            UnifiedOutcome::Broken { source: EVENTS, reason: "inconsistent_usage_totals" }
+        };
+    }
+    // `meta.json` is session-cumulative across resumes, so attempt > 1 must subtract prior
+    // attempts' recorded totals and fails closed without a clean baseline.
+    let Some(meta_usage) =
+        store.meta.as_ref().and_then(|meta| meta.get("token_usage")).filter(|usage| !usage.is_null())
+    else {
+        return UnifiedOutcome::Missing;
+    };
+    let Some(input) = req_u64(meta_usage, "input_tokens") else {
+        return UnifiedOutcome::Broken { source: META, reason: "malformed_usage_stream" };
+    };
+    let Some(output) = req_u64(meta_usage, "output_tokens") else {
+        return UnifiedOutcome::Broken { source: META, reason: "malformed_usage_stream" };
+    };
+    let Some(cache_read) = opt_u64(meta_usage, "cached_input_tokens") else {
+        return UnifiedOutcome::Broken { source: META, reason: "malformed_usage_stream" };
+    };
+    let totals = Totals { input, output, cache_read, cache_write: 0 };
+    if !totals.invariant_ok() {
+        return UnifiedOutcome::Broken { source: META, reason: "inconsistent_usage_totals" };
+    }
+    match ctx.delta(totals) {
+        Ok(delta) => UnifiedOutcome::Tokens { totals: delta, source: META },
+        Err(reason) => UnifiedOutcome::Broken { source: META, reason },
+    }
+}
+
+/// The attempt's turn id from its own streaming `events{suffix}.jsonl` (the last one seen).
+fn attempt_turn_id(ctx: &Ctx) -> Option<String> {
+    let path = ctx.dir.join(format!("events{}.jsonl", ctx.suffix));
+    let mut turn_id = None;
+    for_each_jsonl(&path, |event| {
+        if let Some(id) = text(&event, "/turnId").filter(|id| !id.is_empty()) {
+            turn_id = Some(id.to_owned());
+        }
+    });
+    turn_id
+}
+
+/// The last `session_usage_updated` event for `turn_id` across the unified session event files, as
+/// `(inputTokens, outputTokens, cachedInputTokens)`.
+fn turn_usage(events: &[PathBuf], turn_id: &str) -> Option<Result<(u64, u64, u64), &'static str>> {
+    let mut found: Option<Value> = None;
+    for path in events {
+        for_each_jsonl(path, |event| {
+            if text(&event, "/payload/type") == Some("session_usage_updated")
+                && text(&event, "/payload/turn/id") == Some(turn_id)
+                && let Some(usage) = event.pointer("/payload/turn/usage")
+            {
+                found = Some(usage.clone());
+            }
+        });
+    }
+    let usage = found?;
+    let parsed = (|| {
+        let input = req_u64(&usage, "inputTokens").ok_or("malformed_usage_stream")?;
+        let output = req_u64(&usage, "outputTokens").ok_or("malformed_usage_stream")?;
+        let cache_read = opt_u64(&usage, "cachedInputTokens").ok_or("malformed_usage_stream")?;
+        Ok((input, output, cache_read))
+    })();
+    Some(parsed)
+}
+
+/// Build the recovered attempt entry. `cost_usd` stays None (never estimate USD). A clean
+/// terminated stop leaves `unknown_reason` unset so downstream totals include the recovered
+/// tokens, while `cost_usd: None` keeps `--max-usd` fail-closed; an absent export is a hard kill
+/// whose recovered tokens are partial.
+fn unified_usage(
+    ctx: &Ctx,
+    totals: Totals,
+    source: &'static str,
+    model: Option<String>,
+    subagents: bool,
+    clean_stop: bool,
+) -> AttemptUsage {
+    let mut usage = ctx.base(source);
+    // Vibe reports no cache-write counter; recording 0 keeps the entry an exact prior baseline for a
+    // later attempt's cumulative `meta.json` delta.
+    totals.apply(&mut usage);
+    usage.effective_model = model;
+    usage.cost_usd = None;
+    if let Some(reason) = enforce_invariant(&mut usage) {
+        usage.unknown_reason = Some(reason.into());
+    } else if subagents {
+        usage.unknown_reason = Some("excludes_subagent_usage".into());
+    } else if !clean_stop {
+        usage.unknown_reason = Some("partial_session_meta".into());
+    }
+    usage
 }
 
 fn vibe_checkpoint(ctx: &Ctx) -> Option<Value> {
@@ -1622,6 +1854,131 @@ mod tests {
         assert_eq!(resumed.input_tokens, Some(50));
         assert_eq!(resumed.output_tokens, Some(5));
         assert_eq!(resumed.unknown_reason.as_deref(), Some("incomplete_codex_stream"));
+    }
+
+    fn write_unified(save_dir: &Path, session_id: &str, meta: Option<Value>, events: &[Value]) {
+        let dir = save_dir.join("unified").join(session_id);
+        fs::create_dir_all(dir.join("target")).unwrap();
+        if let Some(meta) = meta {
+            fs::write(dir.join("meta.json"), meta.to_string()).unwrap();
+        }
+        if !events.is_empty() {
+            write_jsonl(&dir.join("target/session.events.0.jsonl"), events);
+        }
+    }
+
+    fn session_usage_updated(turn_id: &str, input: u64, output: u64, cached: u64) -> Value {
+        json!({
+            "payload": {"type": "session_usage_updated", "turn": {"id": turn_id,
+                "usage": {"inputTokens": input, "outputTokens": output, "cachedInputTokens": cached}}},
+        })
+    }
+
+    fn terminated_export() -> Value {
+        json!({"outcome": "terminated", "stop_reason": "interrupted", "error": null, "usage": null, "cost_usd": null, "config": null})
+    }
+
+    #[test]
+    fn vibe_stopped_usage_reads_the_attempt_turn_event_from_the_unified_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("sessions");
+        write_unified(
+            &save_dir,
+            "s-1",
+            Some(json!({"child_sessions": [], "config": {"model_name": "provider/observed"},
+                "token_usage": {"input_tokens": 999, "output_tokens": 999, "cached_input_tokens": 0}})),
+            &[session_usage_updated("turn-1", 100, 10, 60), session_usage_updated("turn-2", 250, 25, 200)],
+        );
+        let dir = temp.path().join("run");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join("vibe-session-save-dir"), save_dir.display().to_string()).unwrap();
+        fs::write(dir.join("events.jsonl"), json!({"turnId": "turn-2"}).to_string() + "\n").unwrap();
+        write_vibe_export(&dir, "", terminated_export());
+        let usage = extract(&make_run(vibe_launched(), 1, CREATED), ONE, &dir);
+        assert_eq!(usage.source, "vibe_session_events");
+        assert_eq!(usage.input_tokens, Some(250));
+        assert_eq!(usage.output_tokens, Some(25));
+        assert_eq!(usage.cache_read_tokens, Some(200));
+        assert_eq!(usage.effective_model.as_deref(), Some("provider/observed"));
+        assert_eq!(usage.cost_usd, None);
+        assert_eq!(usage.unknown_reason, None);
+    }
+
+    #[test]
+    fn vibe_stopped_usage_meta_fallback_deltas_cumulative_totals_and_fails_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("sessions");
+        write_unified(
+            &save_dir,
+            "s-1",
+            Some(
+                json!({"child_sessions": [], "token_usage": {"input_tokens": 250, "output_tokens": 25, "cached_input_tokens": 200}}),
+            ),
+            &[],
+        );
+        let dir = temp.path().join("run");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join("vibe-session-save-dir"), save_dir.display().to_string()).unwrap();
+        write_vibe_export(&dir, "", terminated_export());
+        // Attempt 1 keeps the cumulative meta total.
+        let first = extract(&make_run(vibe_launched(), 1, CREATED), ONE, &dir);
+        assert_eq!(first.source, "vibe_session_meta");
+        assert_eq!(first.input_tokens, Some(250));
+        assert_eq!(first.unknown_reason, None);
+        // Attempt 2 reads its own suffixed export and subtracts the clean prior baseline.
+        write_vibe_export(&dir, "2", terminated_export());
+        fs::write(dir.join("events2.jsonl"), json!({"type": "message"}).to_string() + "\n").unwrap();
+        // With no prior entry recorded, attempt 2 fails closed instead of charging cumulative totals.
+        let second = extract(&make_run(vibe_launched(), 2, CREATED), NonZeroU32::new(2).unwrap(), &dir);
+        assert_eq!(second.source, "vibe_session_meta");
+        assert_eq!(second.unknown_reason.as_deref(), Some("missing_prior_attempt_baseline"));
+        let mut run = make_run(vibe_launched(), 2, CREATED);
+        run.upsert_attempt_usage(prior_entry(1, 100, 10, 60, 0, None));
+        let second = extract(&run, NonZeroU32::new(2).unwrap(), &dir);
+        assert_eq!(second.source, "vibe_session_meta");
+        assert_eq!(second.input_tokens, Some(150));
+        assert_eq!(second.output_tokens, Some(15));
+        assert_eq!(second.cache_read_tokens, Some(140));
+        assert_eq!(second.unknown_reason, None);
+    }
+
+    #[test]
+    fn vibe_unified_usage_marks_child_sessions_and_missing_export_partial() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("sessions");
+        write_unified(
+            &save_dir,
+            "s-1",
+            Some(
+                json!({"child_sessions": ["sub-1"], "token_usage": {"input_tokens": 250, "output_tokens": 25, "cached_input_tokens": 200}}),
+            ),
+            &[],
+        );
+        let dir = temp.path().join("run");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("vibe-session-save-dir"), save_dir.display().to_string()).unwrap();
+        // Missing export (hard kill): partial_session_meta wins unless children are present.
+        let killed = extract(&make_run(vibe_launched(), 1, CREATED), ONE, &dir);
+        assert_eq!(killed.source, "vibe_session_meta");
+        assert_eq!(killed.unknown_reason.as_deref(), Some("excludes_subagent_usage"));
+        // A clean terminated export still marks excludes_subagent_usage; without children it stays clean.
+        let mut meta = json!({"child_sessions": [], "token_usage": {"input_tokens": 250, "output_tokens": 25, "cached_input_tokens": 200}});
+        fs::write(save_dir.join("unified/s-1/meta.json"), meta.to_string()).unwrap();
+        write_vibe_export(&dir, "", terminated_export());
+        let clean = extract(&make_run(vibe_launched(), 1, CREATED), ONE, &dir);
+        assert_eq!(clean.unknown_reason, None);
+        meta["child_sessions"] = json!(["sub-1"]);
+        fs::write(save_dir.join("unified/s-1/meta.json"), meta.to_string()).unwrap();
+        let with_children = extract(&make_run(vibe_launched(), 1, CREATED), ONE, &dir);
+        assert_eq!(with_children.unknown_reason.as_deref(), Some("excludes_subagent_usage"));
+    }
+
+    #[test]
+    fn vibe_invalid_session_id_is_never_joined_into_a_path() {
+        assert_eq!(valid_session_id("abc-123_XYZ"), Some("abc-123_XYZ"));
+        for bad in ["", "../escape", "a/b", "a\\b", ".."] {
+            assert_eq!(valid_session_id(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

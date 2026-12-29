@@ -1,4 +1,5 @@
-use crate::domain::{FreshVerification, Observation, ObservedVerification, Run, State, Verification};
+use crate::domain::{FailureDetail, FreshVerification, Observation, ObservedVerification, Run, State, Verification};
+use crate::tail::TailEvent;
 use serde::Serialize;
 use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf};
 
@@ -73,7 +74,7 @@ pub struct VerifySummary {
 }
 
 pub enum Tail {
-    Lines(String, Vec<String>),
+    Lines { path: String, lines: Vec<String>, events: Vec<TailEvent>, hooks_hidden: usize },
     Unavailable(String, String),
     NoStream(String),
 }
@@ -99,4 +100,6 @@ pub struct WaitEntry {
     pub rate_limited: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<FailureDetail>,
 }

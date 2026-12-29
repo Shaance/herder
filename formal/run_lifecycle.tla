@@ -129,7 +129,7 @@ Resume(r) ==
     /\ worker' = [worker EXCEPT ![r] = "resuming"]
     /\ UNCHANGED <<owner, attempt, receipt, verifier, accepted>>
 
-\* handle_verify takes the slot lock, then the run lock (src/handlers.rs:131-133);
+\* handle_verify takes the slot lock, then the run lock (src/handlers.rs:115-117);
 \* guard::verify returns a saved receipt, rejects a superseded run, then releases
 \* the slot and keeps the run lock (src/guard.rs:222-230).  The branches that
 \* return without a change are not actions.

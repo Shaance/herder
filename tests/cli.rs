@@ -1006,7 +1006,11 @@ fn status_tail_reads_current_attempt_without_changing_status() {
         assert!(plain["data"].get("tail").is_none());
         let tailed = f.call(&["status", &id, "--tail", "2"], 0);
         assert_eq!(tailed["data"]["observation"], plain["data"]["observation"]);
-        assert_eq!(tailed["data"]["tail"], json!({"path":path,"lines":["second","third"],"message":null}));
+        assert_eq!(tailed["data"]["tail"]["lines"], json!(["second", "third"]));
+        assert_eq!(tailed["data"]["tail"]["path"], json!(path));
+        assert_eq!(tailed["data"]["tail"]["message"], Value::Null);
+        assert_eq!(tailed["data"]["tail"]["events"], json!([]));
+        assert_eq!(tailed["data"]["tail"]["hooks_hidden"], 0);
         let plain = f.cmd().args(["status", &id]).output().unwrap();
         let human = f.cmd().args(["status", &id, "--tail", "2"]).output().unwrap();
         assert_eq!(
@@ -1022,7 +1026,9 @@ fn status_tail_reads_current_attempt_without_changing_status() {
         let path = f.dir(&id).join("events2.jsonl");
         fs::write(&path, "attempt two\n").unwrap();
         let resumed = f.call(&["status", &id, "--tail", "1000"], 0);
-        assert_eq!(resumed["data"]["tail"], json!({"path":path,"lines":["attempt two"],"message":null}));
+        assert_eq!(resumed["data"]["tail"]["path"], json!(path));
+        assert_eq!(resumed["data"]["tail"]["lines"], json!(["attempt two"]));
+        assert_eq!(resumed["data"]["tail"]["message"], Value::Null);
         let mut record = f.record(&id);
         record["launch"] =
             json!({"state":"pending_resume", "previous":record["launch"]["native"], "attempt":3,"error":null});
@@ -1031,7 +1037,9 @@ fn status_tail_reads_current_attempt_without_changing_status() {
         fs::write(&path, "pending three").unwrap();
         let pending = f.call(&["status", &id, "--tail", "1"], 0);
         assert_eq!(pending["data"]["observation"]["cause"], "unconfirmed");
-        assert_eq!(pending["data"]["tail"], json!({"path":path,"lines":["pending three"],"message":null}));
+        assert_eq!(pending["data"]["tail"]["path"], json!(path));
+        assert_eq!(pending["data"]["tail"]["lines"], json!(["pending three"]));
+        assert_eq!(pending["data"]["tail"]["message"], Value::Null);
     }
 }
 
@@ -1052,7 +1060,9 @@ fn status_uses_moved_state_directory_for_tail_and_display_paths() {
     assert!(out.status.success());
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["data"]["run"]["brief"], brief);
-    assert_eq!(result["data"]["tail"], json!({"path":dir.join("events.jsonl"),"lines":["last"],"message":null}));
+    assert_eq!(result["data"]["tail"]["path"], json!(dir.join("events.jsonl")));
+    assert_eq!(result["data"]["tail"]["lines"], json!(["last"]));
+    assert_eq!(result["data"]["tail"]["message"], Value::Null);
     assert!(human.status.success());
     let human = String::from_utf8(human.stdout).unwrap();
     assert!(human.contains(&format!("run dir: {}\nreport path: {}\n", dir.display(), dir.join("final.md").display())));
