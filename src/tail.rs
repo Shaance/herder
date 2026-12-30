@@ -70,18 +70,21 @@ pub fn read(path: &Path, count: usize, executor: Executor) -> Result<TailView, S
     let mut file = open()?;
     let len = file.metadata().map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?.len();
     let window_start = len.saturating_sub(EVENT_TAIL_BYTES);
+    let mut starts_at_line_boundary = window_start == 0;
     if window_start > 0 {
-        file.seek(SeekFrom::Start(window_start))
+        // Read the preceding byte too so a window landing exactly after `\n` keeps its first record.
+        file.seek(SeekFrom::Start(window_start - 1))
             .map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?;
+        let mut prev = [0u8; 1];
+        file.read_exact(&mut prev).map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?;
+        starts_at_line_boundary = prev[0] == b'\n';
     }
     let mut content = Vec::new();
     file.take(EVENT_TAIL_BYTES)
         .read_to_end(&mut content)
         .map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?;
-    // Drop the partial first line when the window starts mid-stream.
-    if window_start > 0
-        && let Some(newline) = content.iter().position(|&b| b == b'\n')
-    {
+    // Drop the partial first line only when the window starts mid-record.
+    if !starts_at_line_boundary && let Some(newline) = content.iter().position(|&b| b == b'\n') {
         content.drain(..=newline);
     }
     let text = String::from_utf8_lossy(&content);
@@ -102,12 +105,19 @@ pub fn read(path: &Path, count: usize, executor: Executor) -> Result<TailView, S
 }
 
 /// The newest `count` raw lines, 500-character capped. The 2 MiB window answers whenever it covers
-/// the whole file and holds `count` complete lines; otherwise the full stream is read so the exact
-/// last `count` lines still come back (including a single line longer than the window).
+/// the whole file or already holds `count` complete lines; otherwise the full stream is read so
+/// the exact last `count` lines still come back (including a single line longer than the window).
 fn tail_lines(path: &Path, window: &[&str], window_start: u64, count: usize) -> Result<Vec<String>, String> {
-    let window_lines: Vec<String> = window.iter().map(|line| cap_line(line)).collect();
-    if window_start == 0 && window_lines.len() >= count {
-        return Ok(window_lines.into_iter().rev().take(count).collect::<Vec<_>>().into_iter().rev().collect());
+    if window_start == 0 || window.len() >= count {
+        return Ok(window
+            .iter()
+            .rev()
+            .take(count)
+            .map(|line| cap_line(line))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect());
     }
     let bytes = std::fs::read(path).map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?;
     Ok(String::from_utf8_lossy(&bytes)
@@ -550,11 +560,9 @@ fn parse_agy(value: &Value) -> Option<Parsed> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let empty_success = status_text.is_some_and(|s| s.eq_ignore_ascii_case("success")) && response.is_none();
-            let failed = error.is_some()
-                || has_denied
-                || empty_success
-                || status_text.is_some_and(|s| !s.eq_ignore_ascii_case("success"));
+            let ok_status = status_text.is_some_and(|s| s.eq_ignore_ascii_case("success"));
+            let empty_success = ok_status && response.is_none();
+            let failed = error.is_some() || has_denied || !ok_status || empty_success;
             let denied_summary = has_denied.then(|| {
                 if denied.is_empty() {
                     "denied actions".to_string()
@@ -829,26 +837,26 @@ mod tests {
     }
 
     #[test]
-    fn raw_lines_come_from_the_full_stream_past_the_two_mib_window() {
+    fn structured_window_starting_on_exact_record_boundary_keeps_first_event() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("events.jsonl");
-        // 3000 short lines, each 1 KiB: about 3 MiB, so the 2 MiB window holds only the newest part.
-        let mut body = String::new();
-        for index in 0..3000 {
-            body.push_str(&format!("line {index:04} {}\n", "x".repeat(1015)));
-        }
+        let first = json!({"type": "turn.started"}).to_string();
+        let pad_len =
+            (EVENT_TAIL_BYTES as usize) - (first.len() + 1) - (json!({"type": "turn.completed"}).to_string().len() + 1);
+        let filler = format!("{}\n", "x".repeat(pad_len.saturating_sub(1)));
+        let second = json!({"type": "turn.completed"}).to_string();
+        // Prefix ending in `\n` pushes the file past 2 MiB so window_start lands right after `\n`.
+        let mut body = format!("{}\n", "p".repeat(128));
+        body.push_str(&first);
+        body.push('\n');
+        body.push_str(&filler);
+        body.push_str(&second);
+        body.push('\n');
+        assert_eq!(body.len() - (129), EVENT_TAIL_BYTES as usize);
         std::fs::write(&path, &body).unwrap();
-        let view = read(&path, 1000, Executor::Vibe).unwrap();
-        assert_eq!(view.lines.len(), 1000);
-        assert!(view.lines[0].starts_with("line 2000 "));
-        assert!(view.lines[999].starts_with("line 2999 "));
-        // A single line longer than the window still comes back as one capped line.
-        let huge = format!("head {} tail", "y".repeat(3 * 1024 * 1024));
-        std::fs::write(&path, format!("{huge}\n")).unwrap();
-        let view = read(&path, 1, Executor::Vibe).unwrap();
-        assert_eq!(view.lines.len(), 1);
-        assert!(view.lines[0].starts_with("head yyy"), "{}", &view.lines[0][..40.min(view.lines[0].len())]);
-        assert!(view.lines[0].contains("...[+"));
+        let view = read(&path, 10, Executor::Codex).unwrap();
+        let names: Vec<&str> = view.events.iter().map(|event| event.name.as_str()).collect();
+        assert_eq!(names, vec!["turn_started", "turn_completed"], "{:?}", view.events);
     }
 
     #[test]

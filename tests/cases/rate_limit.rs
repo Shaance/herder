@@ -489,3 +489,24 @@ fn executor_reported_stop_classifies_terminated_even_without_herder_stop_or_expo
     assert_eq!(obs["failure"]["retryable"], json!(false), "{obs}");
     assert!(obs.get("rate_limited").is_none(), "{obs}");
 }
+
+#[test]
+fn adapter_reported_failed_verdict_is_not_misclassified_as_process_died() {
+    let f = Fixture::new();
+    // Missing executor result (verdict: DIED) with empty stderr classifies as process_died.
+    let died = f.launch("codex");
+    f.status("exited", "DIED");
+    let died_obs = observe(&f, &died);
+    assert_eq!(died_obs["state"], "failed", "{died_obs}");
+    assert_eq!(died_obs["failure"]["class"], "process_died", "{died_obs}");
+    assert_eq!(died_obs["failure"]["retryable"], json!(false), "{died_obs}");
+
+    // Explicitly reported failure (verdict: FAILED, e.g. Codex turn.failed) with empty stderr
+    // and no Vibe export classifies as unknown rather than process_died.
+    let failed = f.launch("codex");
+    f.status("exited", "FAILED");
+    let failed_obs = observe(&f, &failed);
+    assert_eq!(failed_obs["state"], "failed", "{failed_obs}");
+    assert_eq!(failed_obs["failure"]["class"], "unknown", "{failed_obs}");
+    assert_eq!(failed_obs["failure"]["retryable"], json!(false), "{failed_obs}");
+}

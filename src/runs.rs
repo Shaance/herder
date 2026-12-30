@@ -612,7 +612,7 @@ fn classify_failure(run: &Run, dir: &Path, mut observed: Observation) -> Observa
         1 => String::new(),
         attempt => attempt.to_string(),
     };
-    let detail = crate::failure::classify(&run.launch, dir, &suffix, observed.state());
+    let detail = crate::failure::classify(&run.launch, dir, &suffix, observed.state(), observed.evidence());
     observed.record_failure(detail);
     observed
 }

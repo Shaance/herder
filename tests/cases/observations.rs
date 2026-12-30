@@ -413,6 +413,7 @@ fn status_tail_parses_agy_nested_result_events() {
         json!({"event": "result", "result": {"status": "SUCCESS", "response": ""}}),
         json!({"event": "result", "result": {"status": "ERROR", "error": "interrupted", "response": null}}),
         json!({"event": "result", "result": {"error": "statusless failure"}}),
+        json!({"event": "result", "result": {"response": "statusless reply"}}),
     ]
     .iter()
     .map(Value::to_string)
@@ -451,6 +452,9 @@ fn status_tail_parses_agy_nested_result_events() {
     let statusless = events.iter().find(|event| event["summary"] == "statusless failure").expect("{status}");
     assert_eq!(statusless["kind"], "error");
     assert_eq!(statusless["status"], "error");
+    let statusless_reply = events.iter().find(|event| event["summary"] == "statusless reply").expect("{status}");
+    assert_eq!(statusless_reply["kind"], "error");
+    assert_eq!(statusless_reply["status"], "error");
     assert!(failure.get("detail").is_none(), "{failure}");
 }
 

@@ -131,8 +131,8 @@ fn wait_any_returns_first_settled_and_all_polls_until_every_run_settles() {
     for (index, id) in [&second, &first].iter().enumerate() {
         let mut expected = json!({"id":id,"name":id,"state":if index == 0 {"running"} else {"failed"},"attempt":1,"report_path":f.dir(id).join("final.md")});
         if index == 1 {
-            // A failed wait entry carries the additive structured failure detail.
-            expected["failure"] = json!({"class":"process_died","retryable":false,"summary":"process_died"});
+            // An explicitly reported FAILED verdict without export/stderr classifies as unknown, not process_died.
+            expected["failure"] = json!({"class":"unknown","retryable":false,"summary":"unknown"});
         }
         assert_eq!(any["data"]["runs"][index], expected);
     }

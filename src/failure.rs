@@ -27,7 +27,7 @@ const RATE_LIMIT_STATUS_PREFIXES: &[&str] = &["http 429", "http status 429", "st
 const KEYCHAIN_BOILERPLATE: &str = "Reading API keys from the macOS Keychain";
 
 /// Classify a terminal observation's failure from the current attempt's own artifacts.
-pub fn classify(run: &Launch, dir: &Path, suffix: &str, observed_state: State) -> FailureDetail {
+pub fn classify(run: &Launch, dir: &Path, suffix: &str, observed_state: State, evidence: &str) -> FailureDetail {
     let export = std::fs::read(dir.join(format!("out{suffix}/export.json")))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
@@ -55,6 +55,9 @@ pub fn classify(run: &Launch, dir: &Path, suffix: &str, observed_state: State) -
     let rate_limited = texts.iter().any(|text| mentions_rate_limit(text));
     let meaningful = error_message.is_some() || stderr.as_deref().and_then(stderr_summary).is_some();
     let terminated_intent = matches!(run, Launch::Launched { intent: Intent::Stopped | Intent::StopSent { .. }, .. });
+    let adapter_reported_failed = evidence
+        .lines()
+        .any(|line| line.strip_prefix("verdict: ").and_then(|v| v.split_whitespace().next()) == Some("FAILED"));
     let class = classify_class(Classify {
         outcome,
         stop_reason,
@@ -64,6 +67,7 @@ pub fn classify(run: &Launch, dir: &Path, suffix: &str, observed_state: State) -
         terminated_intent,
         observed_stopped: observed_state == State::Stopped,
         meaningful,
+        adapter_reported_failed,
         launch_failed: matches!(run, Launch::Failed { .. }),
     });
     let summary = failure_summary(error_message.as_deref(), stderr.as_deref(), outcome, &class);
@@ -95,6 +99,7 @@ pub fn classify_recorded(run: &Launch, fallback_evidence: &str) -> FailureDetail
                 terminated_intent: false,
                 observed_stopped: false,
                 meaningful: msg.is_some(),
+                adapter_reported_failed: false,
                 launch_failed: true,
             });
             let summary = msg
@@ -146,6 +151,9 @@ struct Classify<'a> {
     observed_stopped: bool,
     /// Any producer-side error evidence beyond Vibe's unconditional Keychain boilerplate.
     meaningful: bool,
+    /// The status adapter reported an explicit `verdict: FAILED` (e.g. Codex `turn.failed`)
+    /// rather than `verdict: DIED` (missing result / process death).
+    adapter_reported_failed: bool,
     launch_failed: bool,
 }
 
@@ -179,9 +187,10 @@ fn classify_class(signals: Classify) -> FailureClass {
     if signals.launch_failed {
         return FailureClass::LaunchFailed;
     }
-    // A launched worker that failed with no export outcome and no error evidence died without
-    // reporting; anything less clear-cut (an unrecognized outcome) stays `unknown`.
-    if signals.outcome.is_none() && !signals.meaningful {
+    // A launched worker that exited without an explicit FAILED verdict, export outcome, or
+    // error evidence died without reporting; an explicitly reported failure without finer
+    // cause (e.g. Codex turn.failed with empty stderr) stays `unknown`.
+    if signals.outcome.is_none() && !signals.meaningful && !signals.adapter_reported_failed {
         return FailureClass::ProcessDied;
     }
     FailureClass::Unknown
@@ -357,7 +366,7 @@ mod tests {
 
     #[test]
     fn classification_marks_only_rate_limited_and_five_xx_provider_errors_retryable() {
-        let class = |outcome, stop_reason, error_code, status, rate_limited, launch_failed| {
+        let class = |outcome, stop_reason, error_code, status, rate_limited, launch_failed, adapter_reported_failed| {
             classify_class(Classify {
                 outcome,
                 stop_reason,
@@ -367,25 +376,30 @@ mod tests {
                 terminated_intent: false,
                 observed_stopped: false,
                 meaningful: false,
+                adapter_reported_failed,
                 launch_failed,
             })
         };
-        assert_eq!(class(Some("error"), None, None, Some(429), true, false), FailureClass::RateLimited);
+        assert_eq!(class(Some("error"), None, None, Some(429), true, false, false), FailureClass::RateLimited);
         assert_eq!(
-            class(Some("infrastructure_failure"), None, None, Some(500), false, false),
+            class(Some("infrastructure_failure"), None, None, Some(500), false, false, false),
             FailureClass::ProviderError
         );
         assert_eq!(
-            class(Some("infrastructure_failure"), None, Some("backend_error"), None, false, false),
+            class(Some("infrastructure_failure"), None, Some("backend_error"), None, false, false, false),
             FailureClass::ProviderError
         );
-        assert_eq!(class(Some("terminated"), Some("interrupted"), None, None, false, false), FailureClass::Terminated);
-        assert_eq!(class(None, Some("interrupted"), None, None, false, false), FailureClass::Terminated);
-        assert_eq!(class(Some("usage_error"), None, None, None, false, false), FailureClass::UsageError);
-        assert_eq!(class(Some("deadline"), None, None, None, false, false), FailureClass::Timeout);
-        assert_eq!(class(None, None, None, None, false, true), FailureClass::LaunchFailed);
-        assert_eq!(class(None, None, None, None, false, false), FailureClass::ProcessDied);
-        assert_eq!(class(Some("weird_future_outcome"), None, None, None, false, false), FailureClass::Unknown);
+        assert_eq!(
+            class(Some("terminated"), Some("interrupted"), None, None, false, false, false),
+            FailureClass::Terminated
+        );
+        assert_eq!(class(None, Some("interrupted"), None, None, false, false, false), FailureClass::Terminated);
+        assert_eq!(class(Some("usage_error"), None, None, None, false, false, false), FailureClass::UsageError);
+        assert_eq!(class(Some("deadline"), None, None, None, false, false, false), FailureClass::Timeout);
+        assert_eq!(class(None, None, None, None, false, true, false), FailureClass::LaunchFailed);
+        assert_eq!(class(None, None, None, None, false, false, false), FailureClass::ProcessDied);
+        assert_eq!(class(None, None, None, None, false, false, true), FailureClass::Unknown);
+        assert_eq!(class(Some("weird_future_outcome"), None, None, None, false, false, false), FailureClass::Unknown);
     }
 
     #[test]
@@ -400,6 +414,7 @@ mod tests {
                 terminated_intent,
                 observed_stopped,
                 meaningful: false,
+                adapter_reported_failed: false,
                 launch_failed: false,
             })
         };
