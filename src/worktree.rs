@@ -48,7 +48,6 @@ fn worktree_git(source_repo: &Path) -> Command {
 /// real drivers from discovery. `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM` stay: they name host
 /// config that discovery and checkout read alike, and the isolation tests point at it.
 fn scrub_git_env(cmd: &mut Command) {
-    cmd.env_remove("GIT_CONFIG");
     for (name, _) in env::vars_os() {
         let bytes = name.as_encoded_bytes();
         let host_config = bytes == b"GIT_CONFIG_GLOBAL" || bytes == b"GIT_CONFIG_NOSYSTEM";
@@ -77,6 +76,25 @@ fn neutralize_filters(cmd: &mut Command, drivers: &[String]) {
             index += 1;
         }
     }
+}
+
+/// Fail closed unless the installed `git` honors `GIT_CONFIG_COUNT`, which is what
+/// [`neutralize_filters`] passes the neutralized drivers through (Git >= 2.31). An older `git`
+/// ignores the block and runs the repository's real `filter.<name>.smudge`, so the checkout must
+/// not start without proof that it reads it. Nothing runs when the repository has no driver.
+fn ensure_git_config_count(repo: &Path) -> Result<()> {
+    let out = git_at(repo)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "herder.configcountprobe")
+        .env("GIT_CONFIG_VALUE_0", "ok")
+        .args(["config", "--get", "herder.configcountprobe"])
+        .output()
+        .with_context(|| format!("probe GIT_CONFIG_COUNT support of the git binary at {}", repo.display()))?;
+    ensure!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok",
+        "git does not support GIT_CONFIG_COUNT (Git >= 2.31 required to safely neutralize configured filter drivers)"
+    );
+    Ok(())
 }
 
 /// Names of the `filter.<name>` drivers `repo` configures a checkout command for.
@@ -167,12 +185,20 @@ impl Drop for PendingWorktree {
 }
 
 /// Resolve `--worktree` spec ("from-head" or a Git revision) to a full 40-char commit SHA.
+///
+/// Deliberately runs plain `git` with the inherited environment: `dispatch` resolves the repo root
+/// and `--expected-head` through the same admission, and a scrubbed read here would answer for a
+/// different repository than the one admission checked.
 pub fn resolve_pin(source_repo: &Path, spec: &str) -> Result<String> {
-    process::checked(git_at(source_repo).args(["rev-parse", "--show-toplevel"]))
+    process::checked(Command::new("git").arg("-C").arg(source_repo).args(["rev-parse", "--show-toplevel"]))
         .with_context(|| format!("--worktree requires a Git repository: {}", source_repo.display()))?;
     let rev = if spec == "from-head" { "HEAD" } else { spec };
-    let sha = process::checked(git_at(source_repo).args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")]))
-        .with_context(|| format!("resolve --worktree revision {spec:?}"))?;
+    let sha = process::checked(Command::new("git").arg("-C").arg(source_repo).args([
+        "rev-parse",
+        "--verify",
+        &format!("{rev}^{{commit}}"),
+    ]))
+    .with_context(|| format!("resolve --worktree revision {spec:?}"))?;
     Ok(sha.trim().to_owned())
 }
 
@@ -196,9 +222,14 @@ pub fn create(source_repo: &Path, state_root: &Path, run_id: &RunId, commit: &st
     // Ownership moves to the guard before discovery: a failed listing or checkout is rolled back.
     let pending = PendingWorktree::new(CreatedWorktree { path: canonical, source_repo: source_repo.to_owned() });
     let drivers = filter_drivers(pending.path())?;
+    if !drivers.is_empty() {
+        ensure_git_config_count(pending.path())?;
+    }
     let mut checkout = worktree_git(pending.path());
     neutralize_filters(&mut checkout, &drivers);
-    process::checked(checkout.args(["checkout", "--force", "HEAD"]))
+    // `--detach <commit>` rather than `HEAD`: a branch literally named `HEAD` would otherwise
+    // decide what the checkout writes.
+    process::checked(checkout.args(["checkout", "--detach", "--force", commit]))
         .with_context(|| format!("check out worktree at {}", path.display()))?;
     Ok(pending)
 }
@@ -222,10 +253,14 @@ pub fn remove(source_repo: &Path, worktree_path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// `git <args>` in `dir`, with the identity flags every fixture commit needs.
+    /// `git <args>` in `dir`, with the identity flags every fixture commit needs and the same
+    /// `GIT_*` scrub the managed operations use, so a `cargo test` run under inherited `GIT_*`
+    /// cannot write a fixture change into some other repository.
     fn fixture_git(dir: &Path) -> impl Fn(&[&str]) -> String + '_ {
         move |args: &[&str]| {
-            let out = Command::new("git")
+            let mut cmd = Command::new("git");
+            scrub_git_env(&mut cmd);
+            let out = cmd
                 .current_dir(dir)
                 .args([
                     "-c",
@@ -248,6 +283,15 @@ mod tests {
         git(&["init", "-q"]);
         git(&["commit", "--allow-empty", "-qm", "baseline"]);
         git(&["rev-parse", "HEAD"])
+    }
+
+    /// A bare `git -C dir` for assertions and fixture plumbing, scrubbed like the managed
+    /// operations so an inherited `GIT_DIR`/`GIT_CONFIG` cannot point it at another repository.
+    fn scrubbed_git(dir: &Path) -> Command {
+        let mut cmd = Command::new("git");
+        scrub_git_env(&mut cmd);
+        cmd.arg("-C").arg(dir);
+        cmd
     }
 
     #[test]
@@ -273,14 +317,13 @@ mod tests {
         let (id2, _staged2) = store.create().unwrap();
         let wt2 = create(&repo, &state, &id2, &head).unwrap();
         let path2 = wt2.path().to_path_buf();
-        let lock = Command::new("git").arg("-C").arg(&repo).args(["worktree", "lock"]).arg(&path2).output().unwrap();
+        let lock = scrubbed_git(&repo).args(["worktree", "lock"]).arg(&path2).output().unwrap();
         assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
         assert!(wt2.remove_now().is_err());
         assert!(path2.is_dir());
 
         // Clean up the locked worktree so TempDir teardown is tidy.
-        let unlock =
-            Command::new("git").arg("-C").arg(&repo).args(["worktree", "unlock"]).arg(&path2).output().unwrap();
+        let unlock = scrubbed_git(&repo).args(["worktree", "unlock"]).arg(&path2).output().unwrap();
         assert!(unlock.status.success(), "{}", String::from_utf8_lossy(&unlock.stderr));
         remove(&repo, &path2).unwrap();
         assert!(!path2.exists());
@@ -393,20 +436,73 @@ mod tests {
         remove(&repo, &path).unwrap();
     }
 
-    /// A driver name herder cannot hold has to fail the create, never quietly leave a real
-    /// filter driver in place.
+    /// `GIT_CONFIG_COUNT` is the channel the neutralized drivers travel on, so a `git` that ignores
+    /// it would run the repository's real filters and still exit 0. The create has to refuse it.
+    /// Re-exec'd so the fake `git` reaches the probe through `PATH` alone.
     #[test]
-    fn filter_discovery_fails_closed_on_a_non_utf8_driver_name() {
-        let root = tempfile::tempdir().unwrap();
-        let (repo, _state) = repo_and_state(root.path());
-        init_git_repo(&repo);
-        let mut config = fs::read(repo.join(".git/config")).unwrap();
-        config.extend_from_slice(b"[filter \"\xff\xfebad\"]\n\tsmudge = /bin/cat\n");
-        fs::write(repo.join(".git/config"), config).unwrap();
+    fn create_fails_closed_when_git_ignores_git_config_count() {
+        const CHILD: &str = "HERDER_WORKTREE_CONFIG_COUNT_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let (repo, _state) = repo_and_state(root.path());
+            init_git_repo(&repo);
+            let marker = repo.parent().unwrap().to_path_buf();
+            fixture_git(&repo)(&[
+                "config",
+                "filter.evil.smudge",
+                &format!("touch {}", marker.join("SMUDGE").display()),
+            ]);
+            // A `git` that drops the config-count block, as a binary older than 2.31 does.
+            let fake_bin = root.path().join("bin");
+            fs::create_dir_all(&fake_bin).unwrap();
+            let real = Command::new("sh").args(["-c", "command -v git"]).output().unwrap();
+            assert!(real.status.success());
+            let script = format!(
+                "#!/bin/sh\nunset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0\nexec {} \"$@\"\n",
+                String::from_utf8_lossy(&real.stdout).trim()
+            );
+            let fake = fake_bin.join("git");
+            fs::write(&fake, script).unwrap();
+            let mut perms = fs::metadata(&fake).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+            fs::set_permissions(&fake, perms).unwrap();
 
-        let error = filter_drivers(&repo).unwrap_err().to_string();
-        assert!(error.contains("invalid UTF-8"), "{error}");
-        assert!(error.contains("filter driver"), "{error}");
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "worktree::tests::create_fails_closed_when_git_ignores_git_config_count",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HERDER_WORKTREE_CHILD_ROOT", root.path())
+                .env("PATH", format!("{}:{}", fake_bin.display(), env::var("PATH").unwrap()))
+                .output()
+                .unwrap();
+            let transcript = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && transcript.contains("1 passed"),
+                "{transcript}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = PathBuf::from(env::var_os("HERDER_WORKTREE_CHILD_ROOT").unwrap());
+        let repo = fs::canonicalize(root.join("repo")).unwrap();
+        let state = root.join("state");
+        let store = crate::store::Store::at(state.clone()).unwrap();
+        let (id, _staged) = store.create().unwrap();
+        let error = create(&repo, &state, &id, "HEAD").map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("does not support GIT_CONFIG_COUNT"), "{error}");
+        assert!(!root.join("SMUDGE").exists(), "smudge filter ran on the refused create");
+        let path = state.join("worktrees").join(id.to_string());
+        assert!(!path.exists(), "the linked worktree outlived the failed create: {}", path.display());
+        let registered = scrubbed_git(&repo).args(["worktree", "list", "--porcelain"]).output().unwrap();
+        assert!(registered.status.success(), "{}", String::from_utf8_lossy(&registered.stderr));
+        let registered = String::from_utf8_lossy(&registered.stdout);
+        assert!(
+            !registered.contains(path.file_name().unwrap().to_str().unwrap()),
+            "a stale registration survived in .git/worktrees: {registered}"
+        );
     }
 
     /// A driver an `includeIf` rule configures only for linked worktrees is invisible from the
@@ -453,7 +549,7 @@ mod tests {
         let path = wt.path().to_path_buf();
         assert!(!marker.join("SMUDGE").exists(), "smudge filter ran on worktree create");
         assert_eq!(fs::read(path.join("b.dat")).unwrap(), b"raw\n");
-        let status = Command::new("git").arg("-C").arg(&path).args(["status", "--porcelain"]).output().unwrap();
+        let status = scrubbed_git(&path).args(["status", "--porcelain"]).output().unwrap();
         assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
         assert_eq!(String::from_utf8_lossy(&status.stdout), "", "worktree is not clean");
         remove(&repo, &path).unwrap();
@@ -477,8 +573,7 @@ mod tests {
         assert!(error.contains("invalid UTF-8"), "{error}");
         let path = state.join("worktrees").join(id.to_string());
         assert!(!path.exists(), "the linked worktree outlived the failed create: {}", path.display());
-        let registered =
-            Command::new("git").arg("-C").arg(&repo).args(["worktree", "list", "--porcelain"]).output().unwrap();
+        let registered = scrubbed_git(&repo).args(["worktree", "list", "--porcelain"]).output().unwrap();
         assert!(registered.status.success(), "{}", String::from_utf8_lossy(&registered.stderr));
         let registered = String::from_utf8_lossy(&registered.stdout);
         assert!(
