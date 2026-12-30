@@ -55,9 +55,9 @@ pub fn classify(run: &Launch, dir: &Path, suffix: &str, observed_state: State, e
     let rate_limited = texts.iter().any(|text| mentions_rate_limit(text));
     let meaningful = error_message.is_some() || stderr.as_deref().and_then(stderr_summary).is_some();
     let terminated_intent = matches!(run, Launch::Launched { intent: Intent::Stopped | Intent::StopSent { .. }, .. });
-    let adapter_reported_failed = evidence
-        .lines()
-        .any(|line| line.strip_prefix("verdict: ").and_then(|v| v.split_whitespace().next()) == Some("FAILED"));
+    let process_died =
+        evidence.lines().find_map(|line| line.strip_prefix("verdict: ").and_then(|v| v.split_whitespace().next()))
+            == Some("DIED");
     let class = classify_class(Classify {
         outcome,
         stop_reason,
@@ -67,7 +67,7 @@ pub fn classify(run: &Launch, dir: &Path, suffix: &str, observed_state: State, e
         terminated_intent,
         observed_stopped: observed_state == State::Stopped,
         meaningful,
-        adapter_reported_failed,
+        process_died,
         launch_failed: matches!(run, Launch::Failed { .. }),
     });
     let summary = failure_summary(error_message.as_deref(), stderr.as_deref(), outcome, &class);
@@ -99,7 +99,7 @@ pub fn classify_recorded(run: &Launch, fallback_evidence: &str) -> FailureDetail
                 terminated_intent: false,
                 observed_stopped: false,
                 meaningful: msg.is_some(),
-                adapter_reported_failed: false,
+                process_died: false,
                 launch_failed: true,
             });
             let summary = msg
@@ -151,9 +151,9 @@ struct Classify<'a> {
     observed_stopped: bool,
     /// Any producer-side error evidence beyond Vibe's unconditional Keychain boilerplate.
     meaningful: bool,
-    /// The status adapter reported an explicit `verdict: FAILED` (e.g. Codex `turn.failed`)
-    /// rather than `verdict: DIED` (missing result / process death).
-    adapter_reported_failed: bool,
+    /// The status adapter explicitly reported `verdict: DIED` (missing result / process death),
+    /// rather than `verdict: FAILED` or Claude `state=failed`.
+    process_died: bool,
     launch_failed: bool,
 }
 
@@ -187,10 +187,10 @@ fn classify_class(signals: Classify) -> FailureClass {
     if signals.launch_failed {
         return FailureClass::LaunchFailed;
     }
-    // A launched worker that exited without an explicit FAILED verdict, export outcome, or
-    // error evidence died without reporting; an explicitly reported failure without finer
-    // cause (e.g. Codex turn.failed with empty stderr) stays `unknown`.
-    if signals.outcome.is_none() && !signals.meaningful && !signals.adapter_reported_failed {
+    // Only an explicit missing-result verdict (`verdict: DIED`) with no export outcome or
+    // error evidence classifies as `process_died`; explicitly reported failures without finer
+    // cause (Codex `verdict: FAILED`, Claude `state=failed`) stay `unknown`.
+    if signals.process_died && signals.outcome.is_none() && !signals.meaningful {
         return FailureClass::ProcessDied;
     }
     FailureClass::Unknown
@@ -366,7 +366,7 @@ mod tests {
 
     #[test]
     fn classification_marks_only_rate_limited_and_five_xx_provider_errors_retryable() {
-        let class = |outcome, stop_reason, error_code, status, rate_limited, launch_failed, adapter_reported_failed| {
+        let class = |outcome, stop_reason, error_code, status, rate_limited, launch_failed, process_died| {
             classify_class(Classify {
                 outcome,
                 stop_reason,
@@ -376,7 +376,7 @@ mod tests {
                 terminated_intent: false,
                 observed_stopped: false,
                 meaningful: false,
-                adapter_reported_failed,
+                process_died,
                 launch_failed,
             })
         };
@@ -397,8 +397,8 @@ mod tests {
         assert_eq!(class(Some("usage_error"), None, None, None, false, false, false), FailureClass::UsageError);
         assert_eq!(class(Some("deadline"), None, None, None, false, false, false), FailureClass::Timeout);
         assert_eq!(class(None, None, None, None, false, true, false), FailureClass::LaunchFailed);
-        assert_eq!(class(None, None, None, None, false, false, false), FailureClass::ProcessDied);
-        assert_eq!(class(None, None, None, None, false, false, true), FailureClass::Unknown);
+        assert_eq!(class(None, None, None, None, false, false, true), FailureClass::ProcessDied);
+        assert_eq!(class(None, None, None, None, false, false, false), FailureClass::Unknown);
         assert_eq!(class(Some("weird_future_outcome"), None, None, None, false, false, false), FailureClass::Unknown);
     }
 
@@ -414,7 +414,7 @@ mod tests {
                 terminated_intent,
                 observed_stopped,
                 meaningful: false,
-                adapter_reported_failed: false,
+                process_died: false,
                 launch_failed: false,
             })
         };

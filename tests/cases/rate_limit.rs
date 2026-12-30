@@ -509,4 +509,12 @@ fn adapter_reported_failed_verdict_is_not_misclassified_as_process_died() {
     assert_eq!(failed_obs["state"], "failed", "{failed_obs}");
     assert_eq!(failed_obs["failure"]["class"], "unknown", "{failed_obs}");
     assert_eq!(failed_obs["failure"]["retryable"], json!(false), "{failed_obs}");
+
+    // Claude `state=failed` (no script verdict, no export/stderr) also stays unknown, never process_died.
+    let claude = f.launch("claude");
+    f.agents("idle", "failed", "native-session");
+    let claude_obs = observe(&f, &claude);
+    assert_eq!(claude_obs["state"], "failed", "{claude_obs}");
+    assert_eq!(claude_obs["failure"]["class"], "unknown", "{claude_obs}");
+    assert_eq!(claude_obs["failure"]["retryable"], json!(false), "{claude_obs}");
 }

@@ -1063,9 +1063,9 @@ fn status_tail_returns_requested_raw_lines_past_the_two_mib_window() {
     assert_eq!(lines.len(), 1000, "{:?}", &lines[..2.min(lines.len())]);
     assert!(lines[0].as_str().unwrap().starts_with("line 0200"), "{}", lines[0]);
     assert!(lines[999].as_str().unwrap().starts_with("line 1199"), "{}", lines[999]);
-    // A single line longer than the window still returns as one capped line.
+    // A single line longer than the window — even without a trailing newline — still returns its real head.
     let huge = format!("head {} tail", "y".repeat(3 * 1024 * 1024));
-    fs::write(&path, format!("{huge}\n")).unwrap();
+    fs::write(&path, &huge).unwrap();
     let one = f.call(&["status", &id, "--tail", "1"], 0);
     let lines = one["data"]["tail"]["lines"].as_array().unwrap();
     assert_eq!(lines.len(), 1);

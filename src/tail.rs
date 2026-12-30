@@ -83,9 +83,14 @@ pub fn read(path: &Path, count: usize, executor: Executor) -> Result<TailView, S
     file.take(EVENT_TAIL_BYTES)
         .read_to_end(&mut content)
         .map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?;
-    // Drop the partial first line only when the window starts mid-record.
-    if !starts_at_line_boundary && let Some(newline) = content.iter().position(|&b| b == b'\n') {
-        content.drain(..=newline);
+    // Drop the partial first line only when the window starts mid-record; if the entire 2 MiB
+    // window falls inside one unterminated record, clear it so `tail_lines` reads the full line.
+    if !starts_at_line_boundary {
+        if let Some(newline) = content.iter().position(|&b| b == b'\n') {
+            content.drain(..=newline);
+        } else {
+            content.clear();
+        }
     }
     let text = String::from_utf8_lossy(&content);
     let raw: Vec<&str> = text.lines().collect();
