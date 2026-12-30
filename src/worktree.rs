@@ -37,21 +37,33 @@ fn worktree_git(source_repo: &Path) -> Command {
     cmd
 }
 
-/// Drop every inherited `GIT_*` variable so only the pins set here reach Git.
-///
-/// Git exports `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and `GIT_COMMON_DIR` into hooks, and an
-/// inherited one redirects a managed `worktree add`/`checkout` at that repository's index and
-/// working tree — clobbering uncommitted work there and leaving the new worktree empty. `GIT_CONFIG`
-/// and the `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*`/`GIT_CONFIG_PARAMETERS` pins
-/// reach Git as config, where a `filter.<name>.smudge` outranks the neutralized one, and
-/// `GIT_CONFIG` alone is read by `git config --list` but ignored by `checkout`, hiding the repo's
-/// real drivers from discovery. `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM` stay: they name host
-/// config that discovery and checkout read alike, and the isolation tests point at it.
+/// Inherited Git repository, worktree, index and config-override selectors that must not redirect
+/// a managed worktree command or inject filter drivers. Policy and transport variables such as
+/// `GIT_NO_LAZY_FETCH`, `GIT_ALLOW_PROTOCOL`, `GIT_NO_REPLACE_OBJECTS`, `GIT_CONFIG_GLOBAL`, and
+/// `GIT_CONFIG_NOSYSTEM` stay intact so host restrictions and pin resolution agree with checkout.
+const WORKTREE_GIT_ENV_OVERRIDES: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_SUPER_PREFIX",
+    "GIT_PREFIX",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+];
+
 fn scrub_git_env(cmd: &mut Command) {
+    for var in WORKTREE_GIT_ENV_OVERRIDES {
+        cmd.env_remove(var);
+    }
     for (name, _) in env::vars_os() {
         let bytes = name.as_encoded_bytes();
-        let host_config = bytes == b"GIT_CONFIG_GLOBAL" || bytes == b"GIT_CONFIG_NOSYSTEM";
-        if bytes.starts_with(b"GIT_") && !host_config {
+        if bytes.starts_with(b"GIT_CONFIG_KEY_") || bytes.starts_with(b"GIT_CONFIG_VALUE_") {
             cmd.env_remove(name);
         }
     }
@@ -135,11 +147,11 @@ fn filter_drivers(repo: &Path) -> Result<Vec<String>> {
         })?;
         let rest = &key["filter.".len()..];
         // A driver name may hold `.`, `=` or spaces: take everything between `filter.` and the
-        // LAST `.`, which is the key's own `smudge`/`process`/`clean` suffix. The name may also be
-        // empty — `[filter ""]` is `filter..smudge`, reachable from `*.ext filter=` — and skipping
-        // it would leave that driver running.
+        // LAST `.`, which is the key's own `smudge`/`process`/`clean`/`required` suffix. The name
+        // may also be empty — `[filter ""]` is `filter..smudge`, reachable from `*.ext filter=` —
+        // and skipping it would leave that driver running.
         let Some((name, suffix)) = rest.rsplit_once('.') else { continue };
-        if !matches!(suffix, "smudge" | "process" | "clean") {
+        if !matches!(suffix, "smudge" | "process" | "clean" | "required") {
             continue;
         }
         if !drivers.iter().any(|known| known == name) {
@@ -649,6 +661,8 @@ mod tests {
                 .env("GIT_CONFIG_COUNT", "1")
                 .env("GIT_CONFIG_KEY_0", "filter.envdrv.smudge")
                 .env("GIT_CONFIG_VALUE_0", "cat")
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_NO_REPLACE_OBJECTS", "1")
                 .output()
                 .unwrap();
             let transcript = String::from_utf8_lossy(&output.stdout);
@@ -677,6 +691,13 @@ mod tests {
         let drivers = filter_drivers(&repo).unwrap();
         assert!(drivers.iter().any(|d| d == "host"), "host config is read here: {drivers:?}");
         assert!(!drivers.iter().any(|d| d == "envdrv"), "an inherited config pin survived: {drivers:?}");
+        let probed = git_at(&repo);
+        for preserved in ["GIT_NO_LAZY_FETCH", "GIT_NO_REPLACE_OBJECTS"] {
+            assert!(
+                !probed.get_envs().any(|(k, v)| k == preserved && v.is_none()),
+                "scrub_git_env must preserve {preserved}"
+            );
+        }
 
         let state = root.join("state");
         let store = crate::store::Store::at(state.clone()).unwrap();
