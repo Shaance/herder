@@ -6,7 +6,7 @@ verified_paths:
   - src/writer_slot.rs
   - src/runs.rs
   - src/dispatch.rs
-sync_commit: f39d284
+sync_commit: 4e6af27
 ---
 
 # Verify Herder's protected work-order lifecycle
@@ -47,7 +47,7 @@ shortest path printed under each `## <Rule> breaks` heading, and the chart.
 
 ## Does a change touch the verified code?
 
-Run `git diff f39d284 -- src/guard.rs src/writer_slot.rs src/runs.rs src/dispatch.rs src/domain.rs src/handlers.rs`
+Run `git diff 4e6af27 -- src/guard.rs src/writer_slot.rs src/runs.rs src/dispatch.rs src/domain.rs src/handlers.rs`
 (replace the SHA with `sync_commit` above). Each model action names the code it
 mirrors in a `src/<file>.rs:<line>` comment. Compare the diff against those:
 
