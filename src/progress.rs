@@ -97,27 +97,35 @@ fn stream(path: &Path, executor: Executor) -> Option<(&'static str, Option<Syste
     let events = EventTail::read(path)?;
     let kind = events
         .records()
-        .map(|event| match (executor, event["type"].as_str(), event["item"]["type"].as_str()) {
-            (Executor::Codex, Some("thread.started"), _) => "session_opened",
-            (Executor::Codex, Some("turn.started"), _) => "turn_started",
-            (Executor::Codex, Some("turn.completed"), _) => "turn_completed",
-            (Executor::Codex, Some("turn.failed"), _) => "turn_failed",
-            (Executor::Codex, Some("item.started"), Some("command_execution")) => "command_started",
-            (Executor::Codex, Some("item.completed"), Some("command_execution")) => "command_completed",
-            (Executor::Codex, Some("item.started" | "item.updated" | "item.completed"), _) => "item_updated",
-            (Executor::Vibe, Some("message"), _) => "message",
-            (Executor::Vibe, Some("callback"), _) => "callback",
+        .filter_map(|event| match (executor, event["type"].as_str(), event["item"]["type"].as_str()) {
+            (Executor::Codex, Some("thread.started"), _) => Some("session_opened"),
+            (Executor::Codex, Some("turn.started"), _) => Some("turn_started"),
+            (Executor::Codex, Some("turn.completed"), _) => Some("turn_completed"),
+            (Executor::Codex, Some("turn.failed"), _) => Some("turn_failed"),
+            (Executor::Codex, Some("item.started"), Some("command_execution")) => Some("command_started"),
+            (Executor::Codex, Some("item.completed"), Some("command_execution")) => Some("command_completed"),
+            (Executor::Codex, Some("item.started" | "item.updated" | "item.completed"), _) => Some("item_updated"),
+            (Executor::Vibe, Some("message"), _) => Some("message"),
+            (Executor::Vibe, Some("callback"), _) => Some("callback"),
+            // Unified stream: reasoning and effects describe real work; hook checkpoints and their
+            // notices are plumbing and must not mask the latest meaningful kind.
+            (Executor::Vibe, Some("reasoning"), _) => Some("thinking"),
+            (Executor::Vibe, Some("effect"), _) => {
+                Some(crate::tail::tool_name(event["detail"]["kind"].as_str().unwrap_or("tool")))
+            }
+            (Executor::Vibe, Some("checkpoint"), _) if event["kind"].as_str() == Some("hook_run") => None,
+            (Executor::Vibe, Some("notice"), _) => None,
             (Executor::Vibe, None | Some("session_start" | "session_started"), _)
                 if event["sessionId"].as_str().is_some() =>
             {
-                "session_opened"
+                Some("session_opened")
             }
-            (Executor::Agy, _, _) => match event["event"].as_str() {
+            (Executor::Agy, _, _) => Some(match event["event"].as_str() {
                 Some("init") => "session_opened",
                 Some("step_update") => "item_updated",
                 _ => "event_stream_updated",
-            },
-            _ => "event_stream_updated",
+            }),
+            _ => Some("event_stream_updated"),
         })
         .last()
         .unwrap_or("event_stream_updated");

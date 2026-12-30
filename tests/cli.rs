@@ -995,6 +995,9 @@ fn status_tail_reads_current_attempt_without_changing_status() {
         let missing = f.call(&["status", &id, "--tail", "2"], 0);
         assert_eq!(missing["data"]["tail"]["path"], json!(path));
         assert_eq!(missing["data"]["tail"]["lines"], json!([]));
+        // Unavailable streams keep the same data.tail shape as a readable one.
+        assert_eq!(missing["data"]["tail"]["events"], json!([]));
+        assert_eq!(missing["data"]["tail"]["hooks_hidden"], 0);
         assert!(missing["data"]["tail"]["message"].as_str().unwrap().contains("stream does not exist yet"));
         let human = f.cmd().args(["status", &id, "--tail", "2"]).output().unwrap();
         assert!(
@@ -1006,7 +1009,11 @@ fn status_tail_reads_current_attempt_without_changing_status() {
         assert!(plain["data"].get("tail").is_none());
         let tailed = f.call(&["status", &id, "--tail", "2"], 0);
         assert_eq!(tailed["data"]["observation"], plain["data"]["observation"]);
-        assert_eq!(tailed["data"]["tail"], json!({"path":path,"lines":["second","third"],"message":null}));
+        assert_eq!(tailed["data"]["tail"]["lines"], json!(["second", "third"]));
+        assert_eq!(tailed["data"]["tail"]["path"], json!(path));
+        assert_eq!(tailed["data"]["tail"]["message"], Value::Null);
+        assert_eq!(tailed["data"]["tail"]["events"], json!([]));
+        assert_eq!(tailed["data"]["tail"]["hooks_hidden"], 0);
         let plain = f.cmd().args(["status", &id]).output().unwrap();
         let human = f.cmd().args(["status", &id, "--tail", "2"]).output().unwrap();
         assert_eq!(
@@ -1022,7 +1029,9 @@ fn status_tail_reads_current_attempt_without_changing_status() {
         let path = f.dir(&id).join("events2.jsonl");
         fs::write(&path, "attempt two\n").unwrap();
         let resumed = f.call(&["status", &id, "--tail", "1000"], 0);
-        assert_eq!(resumed["data"]["tail"], json!({"path":path,"lines":["attempt two"],"message":null}));
+        assert_eq!(resumed["data"]["tail"]["path"], json!(path));
+        assert_eq!(resumed["data"]["tail"]["lines"], json!(["attempt two"]));
+        assert_eq!(resumed["data"]["tail"]["message"], Value::Null);
         let mut record = f.record(&id);
         record["launch"] =
             json!({"state":"pending_resume", "previous":record["launch"]["native"], "attempt":3,"error":null});
@@ -1031,8 +1040,38 @@ fn status_tail_reads_current_attempt_without_changing_status() {
         fs::write(&path, "pending three").unwrap();
         let pending = f.call(&["status", &id, "--tail", "1"], 0);
         assert_eq!(pending["data"]["observation"]["cause"], "unconfirmed");
-        assert_eq!(pending["data"]["tail"], json!({"path":path,"lines":["pending three"],"message":null}));
+        assert_eq!(pending["data"]["tail"]["path"], json!(path));
+        assert_eq!(pending["data"]["tail"]["lines"], json!(["pending three"]));
+        assert_eq!(pending["data"]["tail"]["message"], Value::Null);
     }
+}
+
+/// The structured window is 2 MiB, but raw lines always come from the full stream.
+#[test]
+fn status_tail_returns_requested_raw_lines_past_the_two_mib_window() {
+    let f = Fixture::new();
+    let id = f.launch("codex");
+    let path = f.dir(&id).join("events.jsonl");
+    // 1200 lines at ~3 KiB each (~3.6 MiB): the last 1000 lines (~3 MiB) exceed the 2 MiB window.
+    let mut body = String::new();
+    for index in 0..1200 {
+        body.push_str(&format!("line {index:04} {}\n", "x".repeat(3060)));
+    }
+    fs::write(&path, &body).unwrap();
+    let long = f.call(&["status", &id, "--tail", "1000"], 0);
+    let lines = long["data"]["tail"]["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1000, "{:?}", &lines[..2.min(lines.len())]);
+    assert!(lines[0].as_str().unwrap().starts_with("line 0200"), "{}", lines[0]);
+    assert!(lines[999].as_str().unwrap().starts_with("line 1199"), "{}", lines[999]);
+    // A single line longer than the window — even without a trailing newline — still returns its real head.
+    let huge = format!("head {} tail", "y".repeat(3 * 1024 * 1024));
+    fs::write(&path, &huge).unwrap();
+    let one = f.call(&["status", &id, "--tail", "1"], 0);
+    let lines = one["data"]["tail"]["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1);
+    let line = lines[0].as_str().unwrap();
+    assert!(line.starts_with("head yyy"), "{}", &line[..20]);
+    assert!(line.contains("...[+"), "{}", &line[line.len() - 30..]);
 }
 
 #[test]
@@ -1052,7 +1091,9 @@ fn status_uses_moved_state_directory_for_tail_and_display_paths() {
     assert!(out.status.success());
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["data"]["run"]["brief"], brief);
-    assert_eq!(result["data"]["tail"], json!({"path":dir.join("events.jsonl"),"lines":["last"],"message":null}));
+    assert_eq!(result["data"]["tail"]["path"], json!(dir.join("events.jsonl")));
+    assert_eq!(result["data"]["tail"]["lines"], json!(["last"]));
+    assert_eq!(result["data"]["tail"]["message"], Value::Null);
     assert!(human.status.success());
     let human = String::from_utf8(human.stdout).unwrap();
     assert!(human.contains(&format!("run dir: {}\nreport path: {}\n", dir.display(), dir.join("final.md").display())));
@@ -1064,7 +1105,7 @@ fn status_tail_explains_claude_stream_absence() {
     let id = f.launch("claude");
     let message = "tail: none (Claude runs have no herder-recorded event stream)";
     let result = f.call(&["status", &id, "--tail", "1"], 0);
-    assert_eq!(result["data"]["tail"], json!({"path":null,"lines":[],"message":message}));
+    assert_eq!(result["data"]["tail"], json!({"path":null,"lines":[],"events":[],"hooks_hidden":0,"message":message}));
     let human = f.cmd().args(["status", &id, "--tail", "1"]).output().unwrap();
     assert!(String::from_utf8_lossy(&human.stdout).ends_with(&format!("{message}\n")));
 }

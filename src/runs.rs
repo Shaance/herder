@@ -159,16 +159,22 @@ fn observe_with_deadlines(
     source: ScriptSource,
 ) -> Observation {
     let Some(store) = store else {
-        let evidence = "run busy: another herder command holds the lock".into();
+        let evidence = "run busy: another herder command holds the lock".to_string();
         return match run.launch.state() {
             State::Unknown => Observation::unknown(UnknownCause::Unconfirmed, evidence),
+            state @ (State::Failed | State::Stopped) => {
+                let failure = crate::failure::classify_recorded(&run.launch, &evidence);
+                let mut observed = Observation::known(state, evidence);
+                observed.record_failure(failure);
+                observed
+            }
             state => Observation::known(state, evidence),
         };
     };
     if let Launch::Failed { error, .. } = &run.launch {
         let observed = Observation::known(State::Failed, format!("{}; {}", error.message, error.remediation));
         crate::usage::maybe_record(run, store.dir(), observed.state(), &store);
-        return classify_rate_limit(run, store.dir(), observed);
+        return classify_failure(run, store.dir(), observed);
     }
     let result = (|| -> Result<Observation> {
         let dir = store.dir();
@@ -287,7 +293,7 @@ fn observe_with_deadlines(
         )
     });
     crate::usage::maybe_record(run, store.dir(), observed.state(), &store);
-    classify_rate_limit(run, store.dir(), observed)
+    classify_failure(run, store.dir(), observed)
 }
 pub fn stop(run: &mut Run, store: &LockedRun) -> Result<Observation> {
     stop_with_source(run, store, ScriptSource::Configured)
@@ -595,21 +601,10 @@ pub fn pane(run: &Run, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Rate-limit phrases specific enough that a bare status number never matches them. The HTTP
-/// status phrases require a non-digit boundary after `429`, so `HTTP 429` matches and
-/// `HTTP status 4290` does not.
-const RATE_LIMIT_PHRASES: &[&str] = &["rate_limit_exceeded", "rate limit exceeded", "too many requests"];
-const RATE_LIMIT_STATUS_PREFIXES: &[&str] = &["http 429", "http status 429", "status code 429"];
-/// Bounded read: stderr logs grow without limit; rate-limit failures sit at the tail.
-const RATE_LIMIT_READ_BYTES: u64 = 64 * 1024;
-/// A parsed wait hint, never a zero delay and never a promise longer than five minutes.
-const WAIT_HINT_SECONDS: std::ops::RangeInclusive<u64> = 1..=300;
-const RESET_STAMP_LEAD: &str = "limit resets at:";
-const RETRY_AFTER_LEAD: &str = "retry-after:";
-
-/// Record rate-limit evidence from the current attempt's own artifacts on a terminal
-/// observation. Anything else leaves `rate_limited` unset, so output stays byte-identical.
-fn classify_rate_limit(run: &Run, dir: &Path, mut observed: Observation) -> Observation {
+/// Record structured failure evidence from the current attempt's own bounded artifacts on a
+/// terminal observation (`failed`/`stopped`). `rate_limited` and `retry_after_seconds` are derived
+/// from the same `FailureDetail`, so they can never disagree; every other state stays byte-identical.
+fn classify_failure(run: &Run, dir: &Path, mut observed: Observation) -> Observation {
     if !matches!(observed.state(), State::Failed | State::Stopped) {
         return observed;
     }
@@ -617,108 +612,7 @@ fn classify_rate_limit(run: &Run, dir: &Path, mut observed: Observation) -> Obse
         1 => String::new(),
         attempt => attempt.to_string(),
     };
-    let message = std::fs::read(dir.join(format!("out{suffix}/export.json")))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|json| json.pointer("/error/message")?.as_str().map(str::to_owned));
-    // The limit phrase and its wait hint can land in either artifact, so both are read.
-    let artifact = message.into_iter().chain(read_bounded(&dir.join(format!("stderr{suffix}.log"))));
-    let evidence: Vec<String> = artifact.collect();
-    if !evidence.iter().any(|text| mentions_rate_limit(text)) {
-        return observed;
-    }
-    let hint = evidence.iter().find_map(|text| retry_after_header(text)).or_else(|| reset_hint(&evidence));
-    observed.note_rate_limit(hint);
+    let detail = crate::failure::classify(&run.launch, dir, &suffix, observed.state(), observed.evidence());
+    observed.record_failure(detail);
     observed
-}
-
-fn mentions_rate_limit(text: &str) -> bool {
-    let lowered = text.to_ascii_lowercase();
-    if RATE_LIMIT_PHRASES.iter().any(|phrase| lowered.contains(phrase)) {
-        return true;
-    }
-    RATE_LIMIT_STATUS_PREFIXES.iter().any(|prefix| {
-        lowered
-            .match_indices(prefix)
-            .any(|(at, _)| lowered[at + prefix.len()..].chars().next().is_none_or(|next| !next.is_ascii_digit()))
-    })
-}
-
-/// An explicit `retry-after: <N>` header, the most precise wait hint available. The newest one in
-/// the tail wins, so a retry after a later attempt's reset is not shadowed by an older line.
-fn retry_after_header(text: &str) -> Option<u64> {
-    text.lines().rev().find_map(|line| {
-        let at = line.to_ascii_lowercase().find(RETRY_AFTER_LEAD)? + RETRY_AFTER_LEAD.len();
-        let digits: String = line[at..].trim_start().chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok().map(bounded_delay)
-    })
-}
-
-/// Wait hint from a `Limit resets at: YYYY-MM-DD HH:MM:SS UTC` line, clamped to bounds. The newest
-/// stamp in the tail wins.
-fn reset_hint(evidence: &[String]) -> Option<u64> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-    evidence.iter().rev().find_map(|text| {
-        text.lines().rev().find_map(|line| {
-            let at = line.to_ascii_lowercase().find(RESET_STAMP_LEAD)? + RESET_STAMP_LEAD.len();
-            let delay = parse_utc_stamp(&line[at..])?.max(0).unsigned_abs().saturating_sub(now);
-            Some(bounded_delay(delay))
-        })
-    })
-}
-
-fn bounded_delay(seconds: u64) -> u64 {
-    seconds.clamp(*WAIT_HINT_SECONDS.start(), *WAIT_HINT_SECONDS.end())
-}
-
-/// Parse a leading `yyyy-mm-dd hh:mm:ss` followed by whitespace and the zone `utc` (any case) as
-/// seconds since the epoch. Trailing punctuation or text such as `.`, `\"}` or `(in 45s)` is
-/// ignored, and `utc` must end at a word boundary so `utched` is not a zone.
-fn parse_utc_stamp(stamp: &str) -> Option<i64> {
-    let stamp = stamp.trim_start();
-    let bytes = stamp.as_bytes();
-    if bytes.len() < 19
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b' '
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
-        return None;
-    }
-    let digits: String = stamp.get(..19)?.to_owned();
-    let rest = stamp.get(19..)?.trim_start();
-    let zone = rest.get(..3)?;
-    if !zone.eq_ignore_ascii_case("utc") {
-        return None;
-    }
-    if rest.get(3..).and_then(|tail| tail.chars().next()).is_some_and(char::is_alphanumeric) {
-        return None;
-    }
-    let field = |range: std::ops::Range<usize>| digits.get(range)?.parse::<u32>().ok();
-    let date = time::Date::from_calendar_date(
-        i32::try_from(field(0..4)?).ok()?,
-        time::Month::try_from(u8::try_from(field(5..7)?).ok()?).ok()?,
-        u8::try_from(field(8..10)?).ok()?,
-    )
-    .ok()?;
-    let clock = time::Time::from_hms(
-        u8::try_from(field(11..13)?).ok()?,
-        u8::try_from(field(14..16)?).ok()?,
-        u8::try_from(field(17..19)?).ok()?,
-    )
-    .ok()?;
-    Some(date.with_time(clock).assume_utc().unix_timestamp())
-}
-
-fn read_bounded(path: &Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    if len > RATE_LIMIT_READ_BYTES {
-        file.seek(SeekFrom::Start(len - RATE_LIMIT_READ_BYTES)).ok()?;
-    }
-    let mut bytes = Vec::new();
-    file.take(RATE_LIMIT_READ_BYTES).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
 }

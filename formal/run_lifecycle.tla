@@ -96,7 +96,7 @@ Dispatch(r) ==
     /\ \E w \in {"starting", "working", "ended"} : worker' = [worker EXCEPT ![r] = w]
     /\ UNCHANGED <<attempt, receipt, verifier, accepted>>
 
-\* An observation confirms the Codex identity (src/runs.rs:264, src/domain.rs:666-675).
+\* An observation confirms the Codex identity (src/runs.rs:270, src/domain.rs:666-675).
 \* For a pending resume this is also when Run.attempt moves to the new attempt.
 WorkerConfirmed(r) ==
     /\ worker[r] \in {"starting", "resuming"}
@@ -105,7 +105,7 @@ WorkerConfirmed(r) ==
     /\ UNCHANGED <<owner, receipt, verifier, accepted>>
 
 \* The Codex worker exits: with turn.completed, or failed, or stopped by
-\* `herder stop` (src/runs.rs:296-359).
+\* `herder stop` (src/runs.rs:302-365).
 WorkerFinishes(r) ==
     /\ worker[r] = "working"
     /\ worker' = [worker EXCEPT ![r] = "finished"]
@@ -116,20 +116,20 @@ WorkerEnds(r) ==
     /\ worker' = [worker EXCEPT ![r] = "ended"]
     /\ UNCHANGED <<owner, attempt, receipt, verifier, accepted>>
 
-\* `herder resume` on a settled run (src/runs.rs:424-553): it records
+\* `herder resume` on a settled run (src/runs.rs:430-559): it records
 \* Launch::PendingResume with attempt + 1 and keeps Run.attempt until the new
 \* identity is confirmed.  Every run here is protected, and resume_with_source
 \* refuses a protected run unless it replays a recorded request id, which
-\* returns without launching (src/runs.rs:439-442), so this step never happens.
+\* returns without launching (src/runs.rs:445-448), so this step never happens.
 Resume(r) ==
-    /\ FALSE                                                \* runs.rs:439-442
+    /\ FALSE                                                \* runs.rs:445-448
     /\ worker[r] \in Settled
     /\ verifier # r
     /\ attempt[r] < MaxAttempt
     /\ worker' = [worker EXCEPT ![r] = "resuming"]
     /\ UNCHANGED <<owner, attempt, receipt, verifier, accepted>>
 
-\* handle_verify takes the slot lock, then the run lock (src/handlers.rs:131-133);
+\* handle_verify takes the slot lock, then the run lock (src/handlers.rs:113-115);
 \* guard::verify returns a saved receipt, rejects a superseded run, then releases
 \* the slot and keeps the run lock (src/guard.rs:222-230).  The branches that
 \* return without a change are not actions.

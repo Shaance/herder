@@ -762,27 +762,79 @@ impl std::fmt::Display for UnknownError {
 }
 impl std::error::Error for UnknownError {}
 
+/// Closed failure taxonomy for a terminal `failed`/`stopped` observation. `RateLimited` and a
+/// retryable `ProviderError` are the only classes any caller should retry with backoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    RateLimited,
+    ProviderError,
+    Timeout,
+    Terminated,
+    UsageError,
+    ProcessDied,
+    LaunchFailed,
+    Unknown,
+}
+impl FailureClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimited => "rate_limited",
+            Self::ProviderError => "provider_error",
+            Self::Timeout => "timeout",
+            Self::Terminated => "terminated",
+            Self::UsageError => "usage_error",
+            Self::ProcessDied => "process_died",
+            Self::LaunchFailed => "launch_failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Typed failure evidence read from the current attempt's own artifacts (bounded reads only).
+/// `summary` is a single-line, ANSI/control-free, whitespace-collapsed synopsis capped at 200 chars.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureDetail {
+    pub class: FailureClass,
+    pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+    pub summary: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Observation {
     state: State,
     evidence: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     cause: Option<UnknownCause>,
-    /// `Some(true)` only when the attempt's own artifacts report a provider rate limit; omitted
-    /// otherwise, so output for every other run stays byte-identical.
+    /// Derived from `failure`: `Some(true)` only for `FailureClass::RateLimited`. Omitted otherwise
+    /// so non-failed output stays byte-identical and the two fields can never disagree.
     #[serde(skip_serializing_if = "Option::is_none")]
     rate_limited: Option<bool>,
-    /// Bounded wait hint in seconds parsed from the rate-limit evidence, when it carries one.
+    /// Derived from `failure`: the bounded wait hint parsed from rate-limit evidence, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_after_seconds: Option<u64>,
+    /// Populated only for terminal `failed`/`stopped` observations, never for other states.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<FailureDetail>,
 }
 impl Observation {
     pub fn known(state: State, evidence: String) -> Self {
         assert_ne!(state, State::Unknown);
-        Self { state, evidence, cause: None, rate_limited: None, retry_after_seconds: None }
+        Self { state, evidence, cause: None, rate_limited: None, retry_after_seconds: None, failure: None }
     }
     pub fn unknown(cause: UnknownCause, evidence: String) -> Self {
-        Self { state: State::Unknown, evidence, cause: Some(cause), rate_limited: None, retry_after_seconds: None }
+        Self {
+            state: State::Unknown,
+            evidence,
+            cause: Some(cause),
+            rate_limited: None,
+            retry_after_seconds: None,
+            failure: None,
+        }
     }
     pub fn rate_limited(&self) -> Option<bool> {
         self.rate_limited
@@ -790,10 +842,17 @@ impl Observation {
     pub fn retry_after_seconds(&self) -> Option<u64> {
         self.retry_after_seconds
     }
-    /// Record rate-limit evidence found in the attempt's artifacts.
-    pub fn note_rate_limit(&mut self, retry_after_seconds: Option<u64>) {
-        self.rate_limited = Some(true);
-        self.retry_after_seconds = retry_after_seconds;
+    pub fn failure(&self) -> Option<&FailureDetail> {
+        self.failure.as_ref()
+    }
+    /// Record classified failure evidence and derive the compatibility rate-limit fields from it.
+    /// Only terminal `failed`/`stopped` observations may carry a failure.
+    pub fn record_failure(&mut self, detail: FailureDetail) {
+        assert!(matches!(self.state, State::Failed | State::Stopped), "failure requires a failed or stopped state");
+        self.rate_limited = (detail.class == FailureClass::RateLimited).then_some(true);
+        self.retry_after_seconds =
+            (detail.class == FailureClass::RateLimited).then_some(detail.retry_after_seconds).flatten();
+        self.failure = Some(detail);
     }
     pub fn evidence(&self) -> &str {
         &self.evidence
