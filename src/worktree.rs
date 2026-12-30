@@ -39,9 +39,12 @@ fn worktree_git(source_repo: &Path) -> Command {
 
 /// Drop inherited `GIT_CONFIG_*` overrides so only the pins set here reach Git.
 ///
-/// `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM` stay, so a repo's own global/system config
-/// (and the isolation tests that point at it) still reads the same.
+/// `GIT_CONFIG` goes with them: `git config --list` honors it while `git worktree add`/`checkout`
+/// ignore it, so an inherited one would hide a repo's real filter drivers from discovery while the
+/// checkout still ran them. `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM` stay, so a repo's own
+/// global/system config (and the isolation tests that point at it) still reads the same.
 fn scrub_git_config_env(cmd: &mut Command) {
+    cmd.env_remove("GIT_CONFIG");
     for (name, _) in env::vars_os() {
         let bytes = name.as_encoded_bytes();
         let inherited_override = (bytes == b"GIT_CONFIG_COUNT" || bytes == b"GIT_CONFIG_PARAMETERS")
@@ -74,20 +77,22 @@ fn neutralize_filters(cmd: &mut Command, drivers: &[String]) {
     }
 }
 
-/// Names of the `filter.<name>` drivers `source_repo` configures a checkout command for.
+/// Names of the `filter.<name>` drivers `repo` configures a checkout command for.
 ///
+/// Queried from the checkout that is about to run, so `includeIf` rules that only apply to that
+/// checkout — one scoped to `.git/worktrees/` or to the worktree path — are expanded too.
 /// Lists NUL-delimited key names only: a filter value may span lines, and a continuation line
 /// that looks like `filter.decoy.smudge` is value text, never a configured driver. `--list` rather
 /// than `--get-regexp` because the latter silently drops a key name that is not valid UTF-8.
-fn filter_drivers(source_repo: &Path) -> Result<Vec<String>> {
-    let out = git_at(source_repo)
+fn filter_drivers(repo: &Path) -> Result<Vec<String>> {
+    let out = git_at(repo)
         .args(["config", "--list", "--name-only", "-z"])
         .output()
-        .with_context(|| format!("list git checkout filters of {}", source_repo.display()))?;
+        .with_context(|| format!("list git checkout filters of {}", repo.display()))?;
     ensure!(
         out.status.success(),
         "git config --list failed for {}: {}",
-        source_repo.display(),
+        repo.display(),
         String::from_utf8_lossy(&out.stderr).trim()
     );
     let mut drivers: Vec<String> = Vec::new();
@@ -103,7 +108,7 @@ fn filter_drivers(source_repo: &Path) -> Result<Vec<String>> {
             anyhow::anyhow!(
                 "herder cannot represent the Git filter driver {:?} configured in {}: invalid UTF-8",
                 String::from_utf8_lossy(key),
-                source_repo.display()
+                repo.display()
             )
         })?;
         let rest = &key["filter.".len()..];
@@ -172,19 +177,30 @@ pub fn resolve_pin(source_repo: &Path, spec: &str) -> Result<String> {
 }
 
 /// Create a detached worktree at `<state_root>/worktrees/<run_id>` pinned to `commit`.
+///
+/// Two steps, because the drivers that must be neutralized are only knowable from the linked
+/// worktree: an `includeIf` rule scoped to `.git/worktrees/` (or to the destination path) adds
+/// filters that `source_repo` never reports. `--no-checkout` writes no working-tree file and runs
+/// no filter or hook, so the worktree exists — and is owned by [`PendingWorktree`] — before any
+/// driver runs, and the checkout that follows is the one that materializes it.
 pub fn create(source_repo: &Path, state_root: &Path, run_id: &RunId, commit: &str) -> Result<PendingWorktree> {
     crate::store::require_external_state(source_repo, state_root)?;
     let worktrees_dir = state_root.join("worktrees");
     fs::create_dir_all(&worktrees_dir).with_context(|| format!("create {}", worktrees_dir.display()))?;
     let path = worktrees_dir.join(run_id.to_string());
     ensure!(!path.exists(), "worktree path already exists: {}", path.display());
-    let mut git = worktree_git(source_repo);
-    let drivers = filter_drivers(source_repo)?;
-    neutralize_filters(&mut git, &drivers);
-    process::checked(git.args(["worktree", "add", "--detach"]).arg(&path).arg(commit))
+    let mut add = worktree_git(source_repo);
+    process::checked(add.args(["worktree", "add", "--detach", "--no-checkout"]).arg(&path).arg(commit))
         .with_context(|| format!("create detached worktree at {}", path.display()))?;
     let canonical = fs::canonicalize(&path).with_context(|| format!("canonicalize {}", path.display()))?;
-    Ok(PendingWorktree::new(CreatedWorktree { path: canonical, source_repo: source_repo.to_owned() }))
+    // Ownership moves to the guard before discovery: a failed listing or checkout is rolled back.
+    let pending = PendingWorktree::new(CreatedWorktree { path: canonical, source_repo: source_repo.to_owned() });
+    let drivers = filter_drivers(pending.path())?;
+    let mut checkout = worktree_git(pending.path());
+    neutralize_filters(&mut checkout, &drivers);
+    process::checked(checkout.args(["checkout", "--force", "HEAD"]))
+        .with_context(|| format!("check out worktree at {}", path.display()))?;
+    Ok(pending)
 }
 
 /// Remove a managed worktree cleanly via `git worktree remove --force`.
@@ -206,8 +222,9 @@ pub fn remove(source_repo: &Path, worktree_path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn init_git_repo(dir: &Path) -> String {
-        let git = |args: &[&str]| {
+    /// `git <args>` in `dir`, with the identity flags every fixture commit needs.
+    fn fixture_git(dir: &Path) -> impl Fn(&[&str]) -> String + '_ {
+        move |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(dir)
                 .args([
@@ -223,7 +240,11 @@ mod tests {
                 .unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8(out.stdout).unwrap().trim().to_owned()
-        };
+        }
+    }
+
+    fn init_git_repo(dir: &Path) -> String {
+        let git = fixture_git(dir);
         git(&["init", "-q"]);
         git(&["commit", "--allow-empty", "-qm", "baseline"]);
         git(&["rev-parse", "HEAD"])
@@ -315,19 +336,10 @@ mod tests {
         let (repo, state) = repo_and_state(root.path());
         init_git_repo(&repo);
         let marker = repo.parent().unwrap().to_path_buf();
-        fs::write(repo.join(".gitattributes"), "*.txt filter=evil\n*.dat filter=a=b -text\n").unwrap();
+        fs::write(repo.join(".gitattributes"), "*.txt filter=evil -text\n*.dat filter=a=b -text\n").unwrap();
         fs::write(repo.join("a.txt"), "hi\n").unwrap();
         fs::write(repo.join("b.dat"), "raw\n").unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .current_dir(&repo)
-                .args(["-c", "user.name=Herder test", "-c", "user.email=herder@example.invalid"])
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        };
+        let git = fixture_git(&repo);
         git(&["add", "-A"]);
         git(&["commit", "-qm", "filtered"]);
         // Configured only after the fixture commit, so `git add` above runs no driver.
@@ -348,12 +360,15 @@ mod tests {
         ]);
         git(&["config", "filter.multi.line.required", "true"]);
 
-        let mut drivers = filter_drivers(&repo).unwrap();
-        drivers.sort();
-        assert_eq!(
-            drivers,
-            ["a=b", "evil", "multi.line"],
-            "only configured key names name a driver: a value's continuation line must not"
+        let drivers = filter_drivers(&repo).unwrap();
+        // Membership, not an exact set: `--list` also reads the host's global `filter.*` config,
+        // which is not this fixture's business and must not decide whether the test passes.
+        for expected in ["a=b", "evil", "multi.line"] {
+            assert!(drivers.iter().any(|d| d == expected), "missing driver {expected}: {drivers:?}");
+        }
+        assert!(
+            !drivers.iter().any(|d| d == "decoy"),
+            "only configured key names name a driver: a value's continuation line must not: {drivers:?}"
         );
 
         let store = crate::store::Store::at(state.clone()).unwrap();
@@ -383,6 +398,83 @@ mod tests {
         let error = filter_drivers(&repo).unwrap_err().to_string();
         assert!(error.contains("invalid UTF-8"), "{error}");
         assert!(error.contains("filter driver"), "{error}");
+    }
+
+    /// A driver an `includeIf` rule configures only for linked worktrees is invisible from the
+    /// source repo, so it has to be discovered from the destination checkout and neutralized there.
+    #[test]
+    fn create_neutralizes_a_filter_only_an_include_if_rule_configures_for_worktrees() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, state) = repo_and_state(root.path());
+        init_git_repo(&repo);
+        let marker = repo.parent().unwrap().to_path_buf();
+        fs::write(repo.join(".gitattributes"), "*.dat filter=wt -text\n").unwrap();
+        fs::write(repo.join("b.dat"), "raw\n").unwrap();
+        let git = fixture_git(&repo);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "filtered"]);
+        // Both directions: an empty smudge would make the checkout write transformed bytes, and an
+        // empty clean would fail every later `git status` of the checked-out file. Written through
+        // `git config --file` so the `;` in each value is quoted as a command, not read as a comment.
+        let touch = |name: &str| format!("sh -c 'touch {}; cat'", marker.join(name).display());
+        let extra = root.path().join("worktree-filters.gitconfig");
+        let extra_file = extra.to_string_lossy().into_owned();
+        for (key, value) in [("smudge", touch("SMUDGE")), ("clean", touch("CLEAN")), ("required", "true".into())] {
+            git(&["config", "--file", &extra_file, &format!("filter.wt.{key}"), &value]);
+        }
+        git(&["config", "includeIf.gitdir:.git/worktrees/.path", &extra_file]);
+
+        // The premise: the source repo does not name this driver, a linked worktree does. Without
+        // it the test would also pass against a discovery that never left the source repo.
+        assert!(
+            !filter_drivers(&repo).unwrap().iter().any(|d| d == "wt"),
+            "the driver must be invisible from the source repo"
+        );
+        let probe = root.path().join("probe-worktree");
+        git(&["worktree", "add", "--detach", "--no-checkout", &probe.to_string_lossy(), "HEAD"]);
+        assert!(
+            filter_drivers(&probe).unwrap().iter().any(|d| d == "wt"),
+            "the driver must be visible from a linked worktree"
+        );
+        remove(&repo, &probe).unwrap();
+
+        let store = crate::store::Store::at(state.clone()).unwrap();
+        let (id, _staged) = store.create().unwrap();
+        let wt = create(&repo, &state, &id, "HEAD").unwrap();
+        let path = wt.path().to_path_buf();
+        assert!(!marker.join("SMUDGE").exists(), "smudge filter ran on worktree create");
+        assert_eq!(fs::read(path.join("b.dat")).unwrap(), b"raw\n");
+        let status = Command::new("git").arg("-C").arg(&path).args(["status", "--porcelain"]).output().unwrap();
+        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+        assert_eq!(String::from_utf8_lossy(&status.stdout), "", "worktree is not clean");
+        remove(&repo, &path).unwrap();
+    }
+
+    /// Once the linked worktree exists, ownership is the guard's: a discovery or checkout failure
+    /// after that point has to remove both the directory and its `.git/worktrees/` registration.
+    /// A non-UTF-8 driver the rule adds only for linked worktrees fails discovery, not pre-flight.
+    #[test]
+    fn failed_checkout_rolls_back_the_linked_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, state) = repo_and_state(root.path());
+        init_git_repo(&repo);
+        let extra = root.path().join("bad-filters.gitconfig");
+        fs::write(&extra, b"[filter \"\xff\xfebad\"]\n\tsmudge = /bin/cat\n").unwrap();
+        fixture_git(&repo)(&["config", "includeIf.gitdir:.git/worktrees/.path", &extra.to_string_lossy()]);
+
+        let store = crate::store::Store::at(state.clone()).unwrap();
+        let (id, _staged) = store.create().unwrap();
+        let error = create(&repo, &state, &id, "HEAD").map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("invalid UTF-8"), "{error}");
+        let path = state.join("worktrees").join(id.to_string());
+        assert!(!path.exists(), "the linked worktree outlived the failed create: {}", path.display());
+        let registered =
+            Command::new("git").arg("-C").arg(&repo).args(["worktree", "list", "--porcelain"]).output().unwrap();
+        let registered = String::from_utf8_lossy(&registered.stdout);
+        assert!(
+            !registered.contains(path.file_name().unwrap().to_str().unwrap()),
+            "a stale registration survived in .git/worktrees: {registered}"
+        );
     }
 
     /// A parent process can export `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT`, which Git applies to
@@ -419,7 +511,9 @@ mod tests {
                 Some((name, value.map(|value| value.to_str().unwrap_or_default().to_owned())))
             })
             .collect();
-        for dropped in ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"] {
+        for dropped in
+            ["GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"]
+        {
             assert!(
                 explicit.contains(&(dropped.to_owned(), None)),
                 "inherited {dropped} was not dropped: {explicit:?}"
@@ -446,5 +540,76 @@ mod tests {
         assert!(set.contains(&("GIT_CONFIG_VALUE_0".to_owned(), Some(String::new()))), "{set:?}");
         assert!(set.contains(&("GIT_CONFIG_KEY_3".to_owned(), Some("filter.envdrv.required".to_owned()))), "{set:?}");
         assert!(set.contains(&("GIT_CONFIG_VALUE_3".to_owned(), Some("false".to_owned()))), "{set:?}");
+    }
+
+    /// `git config --list` reads `GIT_CONFIG` while `git worktree add`/`checkout` ignore it, so an
+    /// inherited one would empty the driver list and leave the repo's real, required filters
+    /// running. Re-exec'd, like the other inherited-environment case here: `GIT_CONFIG` has to be
+    /// in the process environment before `create` runs.
+    #[test]
+    fn inherited_git_config_does_not_hide_repo_filters_from_create() {
+        const CHILD: &str = "HERDER_WORKTREE_GIT_CONFIG_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let (repo, _state) = repo_and_state(root.path());
+            init_git_repo(&repo);
+            let marker = repo.parent().unwrap().to_path_buf();
+            fs::write(repo.join(".gitattributes"), "*.txt filter=evil -text\n").unwrap();
+            fs::write(repo.join("a.txt"), "hi\n").unwrap();
+            let git = fixture_git(&repo);
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", "filtered"]);
+            let sh = |name: &str| format!("sh -c 'touch {}; cat'", marker.join(name).display());
+            git(&["config", "filter.evil.smudge", &sh("SMUDGE")]);
+            git(&["config", "filter.evil.clean", &sh("CLEAN")]);
+            git(&["config", "filter.evil.required", "true"]);
+
+            // The premise, checked in this process where `GIT_CONFIG` is not set: the repo really
+            // does have a required driver the child must still see.
+            let drivers = filter_drivers(&repo).unwrap();
+            assert!(drivers.iter().any(|d| d == "evil"), "premise: the repo configures the driver: {drivers:?}");
+
+            // A config whose only `filter.*` entry is a decoy for another name: with `GIT_CONFIG`
+            // read, discovery reports that and leaves the real driver running.
+            let shadow = root.path().join("shadow.gitconfig");
+            git(&["config", "--file", &shadow.to_string_lossy(), "filter.shadow.smudge", "cat"]);
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "worktree::tests::inherited_git_config_does_not_hide_repo_filters_from_create",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HERDER_WORKTREE_CHILD_ROOT", root.path())
+                .env("GIT_CONFIG", &shadow)
+                .output()
+                .unwrap();
+            let transcript = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && transcript.contains("1 passed"),
+                "{transcript}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!marker.join("SMUDGE").exists(), "smudge filter ran on worktree create");
+            return;
+        }
+        let root = PathBuf::from(env::var_os("HERDER_WORKTREE_CHILD_ROOT").unwrap());
+        let repo = fs::canonicalize(root.join("repo")).unwrap();
+        // The premise, read by a bare `git` that inherits this environment: `GIT_CONFIG` is what
+        // `git config` lists, while the repo's own required driver is invisible. Anything that
+        // reads config without scrubbing first sees only the decoy.
+        let bare = Command::new("git").arg("-C").arg(&repo).args(["config", "--list", "--name-only"]).output().unwrap();
+        let listed = String::from_utf8_lossy(&bare.stdout).into_owned();
+        assert!(listed.contains("filter.shadow.smudge"), "GIT_CONFIG is not read here: {listed}");
+        assert!(!listed.contains("filter.evil"), "GIT_CONFIG does not hide the repo driver here: {listed}");
+
+        let state = root.join("state");
+        let store = crate::store::Store::at(state.clone()).unwrap();
+        let (id, _staged) = store.create().unwrap();
+        let wt = create(&repo, &state, &id, "HEAD").unwrap();
+        let path = wt.path().to_path_buf();
+        assert!(!root.join("SMUDGE").exists(), "smudge filter ran on worktree create");
+        assert_eq!(fs::read(path.join("a.txt")).unwrap(), b"hi\n");
+        remove(&repo, &path).unwrap();
     }
 }
