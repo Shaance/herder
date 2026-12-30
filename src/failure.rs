@@ -5,7 +5,7 @@
 //! and `retry_after_seconds` are always derived from one place.
 
 use crate::{
-    domain::{FailureClass, FailureDetail, Intent, Launch},
+    domain::{FailureClass, FailureDetail, Intent, Launch, State},
     text::single_line,
 };
 use std::fs::File;
@@ -27,7 +27,7 @@ const RATE_LIMIT_STATUS_PREFIXES: &[&str] = &["http 429", "http status 429", "st
 const KEYCHAIN_BOILERPLATE: &str = "Reading API keys from the macOS Keychain";
 
 /// Classify a terminal observation's failure from the current attempt's own artifacts.
-pub fn classify(run: &Launch, dir: &Path, suffix: &str) -> FailureDetail {
+pub fn classify(run: &Launch, dir: &Path, suffix: &str, observed_state: State) -> FailureDetail {
     let export = std::fs::read(dir.join(format!("out{suffix}/export.json")))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
@@ -62,6 +62,7 @@ pub fn classify(run: &Launch, dir: &Path, suffix: &str) -> FailureDetail {
         rate_limited,
         status,
         terminated_intent,
+        observed_stopped: observed_state == State::Stopped,
         meaningful,
         launch_failed: matches!(run, Launch::Failed { .. }),
     });
@@ -92,6 +93,7 @@ pub fn classify_recorded(run: &Launch, fallback_evidence: &str) -> FailureDetail
                 rate_limited,
                 status,
                 terminated_intent: false,
+                observed_stopped: false,
                 meaningful: msg.is_some(),
                 launch_failed: true,
             });
@@ -140,6 +142,8 @@ struct Classify<'a> {
     status: Option<u16>,
     /// The recorded launch intent says herder stopped this worker (typed, never stderr text).
     terminated_intent: bool,
+    /// The executor status adapter explicitly observed a stopped state (e.g. Agy interrupted).
+    observed_stopped: bool,
     /// Any producer-side error evidence beyond Vibe's unconditional Keychain boilerplate.
     meaningful: bool,
     launch_failed: bool,
@@ -157,7 +161,7 @@ fn classify_class(signals: Classify) -> FailureClass {
         Some("usage_error" | "config_error") => return FailureClass::UsageError,
         _ => {}
     }
-    if signals.terminated_intent {
+    if signals.terminated_intent || signals.observed_stopped {
         return FailureClass::Terminated;
     }
     if signals.rate_limited {
@@ -361,6 +365,7 @@ mod tests {
                 rate_limited,
                 status,
                 terminated_intent: false,
+                observed_stopped: false,
                 meaningful: false,
                 launch_failed,
             })
@@ -385,7 +390,7 @@ mod tests {
 
     #[test]
     fn explicit_terminal_outcomes_beat_an_earlier_rate_limit_or_http_error() {
-        let class = |outcome, terminated_intent, rate_limited, status| {
+        let class = |outcome, terminated_intent, observed_stopped, rate_limited, status| {
             classify_class(Classify {
                 outcome,
                 stop_reason: None,
@@ -393,6 +398,7 @@ mod tests {
                 rate_limited,
                 status,
                 terminated_intent,
+                observed_stopped,
                 meaningful: false,
                 launch_failed: false,
             })
@@ -404,14 +410,16 @@ mod tests {
                 "deadline" | "time_limit" => FailureClass::Timeout,
                 _ => FailureClass::UsageError,
             };
-            assert_eq!(class(Some(outcome), false, true, Some(429)), expected, "{outcome}");
-            assert_eq!(class(Some(outcome), true, true, Some(500)), expected, "{outcome}");
+            assert_eq!(class(Some(outcome), false, false, true, Some(429)), expected, "{outcome}");
+            assert_eq!(class(Some(outcome), true, true, true, Some(500)), expected, "{outcome}");
         }
-        // A typed stop intent wins even when the export has no outcome at all.
-        assert_eq!(class(None, true, true, Some(429)), FailureClass::Terminated);
-        assert_eq!(class(None, true, false, Some(500)), FailureClass::Terminated);
-        // An explicit export outcome stays primary over the recorded stop intent.
-        assert_eq!(class(Some("deadline"), true, true, Some(429)), FailureClass::Timeout);
+        // A typed stop intent or executor-confirmed stop wins even when export has no outcome.
+        assert_eq!(class(None, true, false, true, Some(429)), FailureClass::Terminated);
+        assert_eq!(class(None, true, false, false, Some(500)), FailureClass::Terminated);
+        assert_eq!(class(None, false, true, true, Some(429)), FailureClass::Terminated);
+        assert_eq!(class(None, false, true, false, None), FailureClass::Terminated);
+        // An explicit export outcome stays primary over the recorded or observed stop.
+        assert_eq!(class(Some("deadline"), true, true, true, Some(429)), FailureClass::Timeout);
     }
 
     #[test]

@@ -95,7 +95,7 @@ Each guard the rules depend on sits on its own line in the model, tagged with
 the code it mirrors. Delete one in a scratch copy and the check must fail:
 
 ```sh
-tag='guard.rs:139-140'   # or runs.rs:439-442, guard.rs:222-224
+tag='guard.rs:139-140'   # or runs.rs:445-448, guard.rs:222-224
 scratch=$(mktemp -d)
 cp formal/run_lifecycle.cfg "$scratch/"
 grep -v -F "\\* $tag" formal/run_lifecycle.tla > "$scratch/run_lifecycle.tla"
@@ -105,7 +105,7 @@ grep -v -F "\\* $tag" formal/run_lifecycle.tla > "$scratch/run_lifecycle.tla"
 | Removed guard | Rule that breaks | Shortest path |
 | --- | --- | --- |
 | `guard.rs:139-140` (a finished, unverified owner keeps the slot) | `FinishedWorkKeepsCheckout` | dispatch A, A's turn completes, dispatch B |
-| `runs.rs:439-442` (protected resume refused) | `LiveWorkerOwnsCheckout`, `ReceiptCoversCurrentAttempt` | dispatch A (launch fails), dispatch B, resume A |
+| `runs.rs:445-448` (protected resume refused) | `LiveWorkerOwnsCheckout`, `ReceiptCoversCurrentAttempt` | dispatch A (launch fails), dispatch B, resume A |
 | `guard.rs:222-224` (verify returns the saved receipt) | `ReceiptImmutable` | dispatch A, verify A, turn completes, checks pass, verify A again, checks fail |
 
 Removing `guard.rs:225-229` (verify rejects a superseded run) or `guard.rs:135`

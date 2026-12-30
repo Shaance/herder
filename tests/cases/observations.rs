@@ -408,9 +408,11 @@ fn status_tail_parses_agy_nested_result_events() {
         json!({"event": "step_update", "step_update": {"step_index": 3, "state": "ERROR", "step_type": "tool", "tool_name": "run_command", "duration_seconds": 0.588, "tool_info": {"name": "run_command", "parameters": {"CommandLine": "touch probe.txt"}, "error": {"type": "TOOL_ERROR", "message": "user denied permission"}}}}),
         json!({"event": "result", "timestamp": "2026-12-29T10:00:00Z",
             "result": {"status": "SUCCESS", "response": "Report header\nmore detail", "error": null}}),
-        json!({"event": "result", "result": {"status": "SUCCESS", "response": "", "denied_actions": [{"action": "command", "display_name": "Bash"}]}}),
+        json!({"event": "result", "result": {"status": "SUCCESS", "response": "nonempty reply", "denied_actions": [{"action": "command", "display_name": "Bash"}]}}),
+        json!({"event": "result", "result": {"status": "SUCCESS", "response": "reply with unlabeled denial", "denied_actions": [{}]}}),
         json!({"event": "result", "result": {"status": "SUCCESS", "response": ""}}),
         json!({"event": "result", "result": {"status": "ERROR", "error": "interrupted", "response": null}}),
+        json!({"event": "result", "result": {"error": "statusless failure"}}),
     ]
     .iter()
     .map(Value::to_string)
@@ -437,12 +439,18 @@ fn status_tail_parses_agy_nested_result_events() {
     let denied_result = events.iter().find(|event| event["summary"] == "denied actions: Bash").expect("{status}");
     assert_eq!(denied_result["kind"], "error");
     assert_eq!(denied_result["status"], "error");
+    let unlabeled_denied = events.iter().find(|event| event["summary"] == "denied actions").expect("{status}");
+    assert_eq!(unlabeled_denied["kind"], "error");
+    assert_eq!(unlabeled_denied["status"], "error");
     let empty_result = events.iter().find(|event| event["summary"] == "empty response").expect("{status}");
     assert_eq!(empty_result["kind"], "error");
     assert_eq!(empty_result["status"], "error");
     let failure = events.iter().find(|event| event["summary"] == "interrupted").expect("{status}");
     assert_eq!(failure["kind"], "error");
     assert_eq!(failure["status"], "error");
+    let statusless = events.iter().find(|event| event["summary"] == "statusless failure").expect("{status}");
+    assert_eq!(statusless["kind"], "error");
+    assert_eq!(statusless["status"], "error");
     assert!(failure.get("detail").is_none(), "{failure}");
 }
 

@@ -535,9 +535,9 @@ fn parse_agy(value: &Value) -> Option<Parsed> {
                 .and_then(|result| result.get("response"))
                 .and_then(Value::as_str)
                 .filter(|text| !text.trim().is_empty());
-            let denied: Vec<&str> = result
-                .and_then(|result| result.get("denied_actions"))
-                .and_then(Value::as_array)
+            let denied_items = result.and_then(|result| result.get("denied_actions")).and_then(Value::as_array);
+            let has_denied = denied_items.is_some_and(|items| !items.is_empty());
+            let denied: Vec<&str> = denied_items
                 .map(|items| {
                     items
                         .iter()
@@ -552,10 +552,16 @@ fn parse_agy(value: &Value) -> Option<Parsed> {
                 .unwrap_or_default();
             let empty_success = status_text.is_some_and(|s| s.eq_ignore_ascii_case("success")) && response.is_none();
             let failed = error.is_some()
-                || !denied.is_empty()
+                || has_denied
                 || empty_success
                 || status_text.is_some_and(|s| !s.eq_ignore_ascii_case("success"));
-            let denied_summary = (!denied.is_empty()).then(|| format!("denied actions: {}", denied.join(", ")));
+            let denied_summary = has_denied.then(|| {
+                if denied.is_empty() {
+                    "denied actions".to_string()
+                } else {
+                    format!("denied actions: {}", denied.join(", "))
+                }
+            });
             let summary = error
                 .or(denied_summary.as_deref())
                 .or_else(|| empty_success.then_some("empty response"))
@@ -573,7 +579,7 @@ fn parse_agy(value: &Value) -> Option<Parsed> {
                 name: "result".into(),
                 summary: single_line(summary, SUMMARY_LIMIT),
                 detail: response.or(denied_summary.as_deref()).map(|text| bounded_detail(text, DETAIL_LIMIT)),
-                status: status_text.map(|_| if failed { "error".into() } else { "ok".into() }),
+                status: if failed { Some("error".into()) } else { status_text.map(|_| "ok".into()) },
                 duration_ms,
             }))
         }

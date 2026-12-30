@@ -467,3 +467,25 @@ fn busy_lock_observation_of_recorded_terminal_runs_still_emits_failure_detail() 
     assert_eq!(failed_obs["failure"]["retryable"], json!(false), "{failed_obs}");
     drop(fail_lock);
 }
+
+#[test]
+fn executor_reported_stop_classifies_terminated_even_without_herder_stop_or_export() {
+    let f = Fixture::new();
+    // Executor reports STOPPED with empty stderr and no export (never process_died).
+    let bare = f.launch("vibe");
+    f.status("exited", "STOPPED");
+    let bare_obs = observe(&f, &bare);
+    assert_eq!(bare_obs["state"], "stopped", "{bare_obs}");
+    assert_eq!(bare_obs["failure"]["class"], "terminated", "{bare_obs}");
+    assert_eq!(bare_obs["failure"]["retryable"], json!(false), "{bare_obs}");
+
+    // Executor reports STOPPED with an earlier 429 in stderr (never retryable rate_limited).
+    let prior_429 = f.launch("vibe");
+    fs::write(f.dir(&prior_429).join("stderr.log"), "HTTP status 429 Too Many Requests\nretry-after: 30\n").unwrap();
+    f.status("exited", "STOPPED");
+    let obs = observe(&f, &prior_429);
+    assert_eq!(obs["state"], "stopped", "{obs}");
+    assert_eq!(obs["failure"]["class"], "terminated", "{obs}");
+    assert_eq!(obs["failure"]["retryable"], json!(false), "{obs}");
+    assert!(obs.get("rate_limited").is_none(), "{obs}");
+}
