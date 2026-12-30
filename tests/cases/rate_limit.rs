@@ -417,3 +417,53 @@ fn wait_entries_carry_the_same_structured_failure_detail() {
     let listed = f.call(&["ls"], 0);
     assert_eq!(listed["data"]["runs"][0]["observation"]["failure"], entry["failure"]);
 }
+
+#[test]
+fn vibe_limit_stop_outcomes_are_never_reclassified_retryable_by_stderr_429_or_500() {
+    let f = Fixture::new();
+    for outcome in ["turn_limit", "token_limit", "price_limit", "length"] {
+        let id = f.launch("vibe");
+        let dir = f.dir(&id);
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join("out/export.json"), json!({"outcome": outcome}).to_string()).unwrap();
+        fs::write(dir.join("stderr.log"), "transient HTTP status 429\nretry-after: 30\nHTTP status 503\n").unwrap();
+        f.status("exited", "STOPPED");
+        let observation = observe(&f, &id);
+        assert_eq!(observation["state"], "stopped", "{outcome}: {observation}");
+        assert_eq!(observation["failure"]["class"], "terminated", "{outcome}: {observation}");
+        assert_eq!(observation["failure"]["retryable"], json!(false), "{outcome}: {observation}");
+        assert!(observation.get("rate_limited").is_none(), "{outcome}: {observation}");
+    }
+}
+
+#[test]
+fn busy_lock_observation_of_recorded_terminal_runs_still_emits_failure_detail() {
+    let f = Fixture::new();
+    // Stopped via herder stop (typed Intent::Stopped).
+    let stopped_id = f.launch("vibe");
+    let stopped_dir = f.dir(&stopped_id);
+    f.write("skills/ps", &format!("vibe {}\n", stopped_dir.join("out").display()));
+    f.call(&["stop", &stopped_id], 0);
+    // Hold run.lock exclusively so status takes the busy-lock read snapshot path.
+    let stop_lock = fs::OpenOptions::new().read(true).write(true).open(stopped_dir.join("run.lock")).unwrap();
+    stop_lock.try_lock().unwrap();
+    let stopped_obs = observe(&f, &stopped_id);
+    assert_eq!(stopped_obs["state"], "stopped", "{stopped_obs}");
+    assert_eq!(stopped_obs["failure"]["class"], "terminated", "{stopped_obs}");
+    assert_eq!(stopped_obs["failure"]["retryable"], json!(false), "{stopped_obs}");
+    drop(stop_lock);
+
+    // Launch::Failed run observed while run.lock is held.
+    fs::write(f.skills.join("trust"), "").unwrap();
+    let failed = f.dispatch("claude", &["--profile", "/tmp/profile"], 1);
+    let failed_id = failed["data"]["run_id"].as_str().unwrap().to_owned();
+    let failed_dir = f.dir(&failed_id);
+    assert_eq!(f.record(&failed_id)["launch"]["state"], "failed");
+    let fail_lock = fs::OpenOptions::new().read(true).write(true).open(failed_dir.join("run.lock")).unwrap();
+    fail_lock.try_lock().unwrap();
+    let failed_obs = observe(&f, &failed_id);
+    assert_eq!(failed_obs["state"], "failed", "{failed_obs}");
+    assert_eq!(failed_obs["failure"]["class"], "launch_failed", "{failed_obs}");
+    assert_eq!(failed_obs["failure"]["retryable"], json!(false), "{failed_obs}");
+    drop(fail_lock);
+}

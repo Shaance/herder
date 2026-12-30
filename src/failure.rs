@@ -75,6 +75,55 @@ pub fn classify(run: &Launch, dir: &Path, suffix: &str) -> FailureDetail {
     }
 }
 
+/// Classify a busy-lock terminal snapshot from the already-recorded `Launch` alone, without
+/// reading mutable attempt artifacts outside `run.lock`.
+pub fn classify_recorded(run: &Launch, fallback_evidence: &str) -> FailureDetail {
+    match run {
+        Launch::Failed { error, .. } => {
+            let msg = (!error.message.trim().is_empty()).then_some(error.message.as_str());
+            let texts: Vec<&str> = msg.into_iter().collect();
+            let status = texts.iter().find_map(|text| http_status(text));
+            let retry_after = texts.iter().find_map(|text| retry_after_header(text)).or_else(|| reset_hint(&texts));
+            let rate_limited = texts.iter().any(|text| mentions_rate_limit(text));
+            let class = classify_class(Classify {
+                outcome: None,
+                stop_reason: None,
+                error_code: None,
+                rate_limited,
+                status,
+                terminated_intent: false,
+                meaningful: msg.is_some(),
+                launch_failed: true,
+            });
+            let summary = msg
+                .map(|text| single_line(text, SUMMARY_LIMIT))
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| single_line(fallback_evidence, SUMMARY_LIMIT));
+            FailureDetail {
+                class,
+                retryable: retryable(class, status),
+                http_status: status,
+                retry_after_seconds: matches!(class, FailureClass::RateLimited).then_some(retry_after).flatten(),
+                summary,
+            }
+        }
+        Launch::Launched { intent: Intent::Stopped | Intent::StopSent { .. }, .. } => FailureDetail {
+            class: FailureClass::Terminated,
+            retryable: false,
+            http_status: None,
+            retry_after_seconds: None,
+            summary: single_line(fallback_evidence, SUMMARY_LIMIT),
+        },
+        _ => FailureDetail {
+            class: FailureClass::Unknown,
+            retryable: false,
+            http_status: None,
+            retry_after_seconds: None,
+            summary: single_line(fallback_evidence, SUMMARY_LIMIT),
+        },
+    }
+}
+
 /// Only a rate limit or a provider error carrying a retryable HTTP status (5xx) is retryable;
 /// an HTTP 429 is always a rate limit already, and terminated, usage, timeout and launch
 /// failures never are.
@@ -101,7 +150,9 @@ fn classify_class(signals: Classify) -> FailureClass {
     // line left earlier in the artifacts: an old 429/500 never reclassifies a stopped,
     // timed-out or usage-error run as retryable.
     match signals.outcome {
-        Some("terminated") => return FailureClass::Terminated,
+        Some("terminated" | "turn_limit" | "token_limit" | "price_limit" | "length") => {
+            return FailureClass::Terminated;
+        }
         Some("deadline" | "time_limit") => return FailureClass::Timeout,
         Some("usage_error" | "config_error") => return FailureClass::UsageError,
         _ => {}

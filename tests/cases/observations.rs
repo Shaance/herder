@@ -404,8 +404,12 @@ fn status_tail_parses_agy_nested_result_events() {
     let id = f.dispatch("agy", &["--model", "gemini-4-neon-high"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
     let path = f.dir(&id).join("events.jsonl");
     let lines = [
+        json!({"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "tool", "tool_name": "read_file", "duration_seconds": 0.034, "tool_info": {"name": "read_file", "parameters": {"Path": "/repo/src/a.py"}, "output": "5 lines"}}}),
+        json!({"event": "step_update", "step_update": {"step_index": 3, "state": "ERROR", "step_type": "tool", "tool_name": "run_command", "duration_seconds": 0.588, "tool_info": {"name": "run_command", "parameters": {"CommandLine": "touch probe.txt"}, "error": {"type": "TOOL_ERROR", "message": "user denied permission"}}}}),
         json!({"event": "result", "timestamp": "2026-12-29T10:00:00Z",
             "result": {"status": "SUCCESS", "response": "Report header\nmore detail", "error": null}}),
+        json!({"event": "result", "result": {"status": "SUCCESS", "response": "", "denied_actions": [{"action": "command", "display_name": "Bash"}]}}),
+        json!({"event": "result", "result": {"status": "SUCCESS", "response": ""}}),
         json!({"event": "result", "result": {"status": "ERROR", "error": "interrupted", "response": null}}),
     ]
     .iter()
@@ -416,12 +420,28 @@ fn status_tail_parses_agy_nested_result_events() {
     fs::write(&path, lines).unwrap();
     let status = f.call(&["status", &id, "--tail", "10"], 0);
     let events = status["data"]["tail"]["events"].as_array().unwrap();
+    let read_step = events.iter().find(|event| event["name"] == "read_file").expect("{status}");
+    assert_eq!(read_step["kind"], "tool");
+    assert_eq!(read_step["summary"], "/repo/src/a.py");
+    assert_eq!(read_step["status"], "ok");
+    assert_eq!(read_step["duration_ms"], json!(34));
+    let denied_step = events.iter().find(|event| event["name"] == "run_command").expect("{status}");
+    assert_eq!(denied_step["kind"], "error");
+    assert_eq!(denied_step["status"], "error");
+    assert_eq!(denied_step["summary"], "user denied permission");
     let success = events.iter().find(|event| event["summary"] == "Report header").expect("{status}");
     assert_eq!(success["kind"], "lifecycle");
     assert_eq!(success["name"], "result");
     assert_eq!(success["status"], "ok");
     assert_eq!(success["detail"], "Report header\nmore detail");
+    let denied_result = events.iter().find(|event| event["summary"] == "denied actions: Bash").expect("{status}");
+    assert_eq!(denied_result["kind"], "error");
+    assert_eq!(denied_result["status"], "error");
+    let empty_result = events.iter().find(|event| event["summary"] == "empty response").expect("{status}");
+    assert_eq!(empty_result["kind"], "error");
+    assert_eq!(empty_result["status"], "error");
     let failure = events.iter().find(|event| event["summary"] == "interrupted").expect("{status}");
+    assert_eq!(failure["kind"], "error");
     assert_eq!(failure["status"], "error");
     assert!(failure.get("detail").is_none(), "{failure}");
 }

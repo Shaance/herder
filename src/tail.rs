@@ -464,32 +464,67 @@ fn parse_agy(value: &Value) -> Option<Parsed> {
             duration_ms: None,
         })),
         "step_update" => {
-            let name = value
-                .get("step_type")
-                .or_else(|| value.get("step"))
+            // Captured Agy streams nest step metadata under `.step_update`.
+            let step = value.get("step_update").unwrap_or(value);
+            let step_type =
+                step.get("step_type").or_else(|| step.get("step")).and_then(Value::as_str).unwrap_or("step_update");
+            let tool_info = step.get("tool_info");
+            let tool =
+                step.get("tool_name").or_else(|| tool_info.and_then(|info| info.get("name"))).and_then(Value::as_str);
+            let state = step.get("state").and_then(Value::as_str);
+            let tool_error = tool_info
+                .and_then(|info| info.pointer("/error/message"))
                 .and_then(Value::as_str)
-                .unwrap_or("step_update")
-                .to_owned();
-            let summary = value
-                .get("title")
-                .or_else(|| value.get("message"))
-                .or_else(|| value.get("content"))
+                .filter(|text| !text.trim().is_empty());
+            let tool_param = tool_info.and_then(|info| info.get("parameters")).and_then(|params| {
+                params
+                    .get("CommandLine")
+                    .or_else(|| params.get("Path"))
+                    .or_else(|| params.get("path"))
+                    .or_else(|| params.get("query"))
+                    .and_then(Value::as_str)
+            });
+            let tool_output = tool_info
+                .and_then(|info| info.get("output"))
                 .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty());
+            let status = state.and_then(|s| match s {
+                "ACTIVE" | "RUNNING" => Some("running".to_owned()),
+                "DONE" | "COMPLETED" => Some("ok".to_owned()),
+                "ERROR" | "FAILED" => Some("error".to_owned()),
+                _ => None,
+            });
+            let duration_ms = step
+                .get("duration_seconds")
+                .and_then(Value::as_f64)
+                .filter(|secs| secs.is_finite() && *secs >= 0.0)
+                .map(|secs| (secs * 1000.0).round() as u64);
+            let (kind, name) = if tool_error.is_some() || status.as_deref() == Some("error") {
+                (TailEventKind::Error, tool.unwrap_or(step_type).to_owned())
+            } else if step_type == "tool" || tool.is_some() {
+                (TailEventKind::Tool, tool.unwrap_or(step_type).to_owned())
+            } else if step_type == "agent_response" {
+                (TailEventKind::Message, "assistant".to_owned())
+            } else {
+                (TailEventKind::Lifecycle, step_type.to_owned())
+            };
+            let summary = tool_error
+                .or(tool_param)
+                .or_else(|| {
+                    step.get("title")
+                        .or_else(|| step.get("message"))
+                        .or_else(|| step.get("content"))
+                        .and_then(Value::as_str)
+                })
                 .map(|text| single_line(text, SUMMARY_LIMIT))
+                .filter(|text| !text.is_empty())
                 .unwrap_or_else(|| single_line(&name, SUMMARY_LIMIT));
-            Some(Parsed::Event(TailEvent {
-                ts,
-                kind: TailEventKind::Tool,
-                name,
-                summary,
-                detail: None,
-                status: None,
-                duration_ms: None,
-            }))
+            let detail = tool_error.or(tool_output).map(|text| bounded_detail(text, DETAIL_LIMIT));
+            Some(Parsed::Event(TailEvent { ts, kind, name, summary, detail, status, duration_ms }))
         }
         "result" => {
-            // Agy nests the outcome: `.result.{status,error,response}`, matching
-            // `vendor/ai-skills/agy-review/scripts/status_agy.sh`.
+            // Agy nests the outcome under `.result.{status,error,response,denied_actions}`,
+            // matching `vendor/ai-skills/agy-review/scripts/status_agy.sh`.
             let result = value.get("result");
             let status_text = result.and_then(|result| result.get("status")).and_then(Value::as_str);
             let error = result
@@ -500,19 +535,46 @@ fn parse_agy(value: &Value) -> Option<Parsed> {
                 .and_then(|result| result.get("response"))
                 .and_then(Value::as_str)
                 .filter(|text| !text.trim().is_empty());
+            let denied: Vec<&str> = result
+                .and_then(|result| result.get("denied_actions"))
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            item.get("display_name")
+                                .or_else(|| item.get("action"))
+                                .and_then(Value::as_str)
+                                .or_else(|| item.as_str())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let empty_success = status_text.is_some_and(|s| s.eq_ignore_ascii_case("success")) && response.is_none();
+            let failed = error.is_some()
+                || !denied.is_empty()
+                || empty_success
+                || status_text.is_some_and(|s| !s.eq_ignore_ascii_case("success"));
+            let denied_summary = (!denied.is_empty()).then(|| format!("denied actions: {}", denied.join(", ")));
             let summary = error
+                .or(denied_summary.as_deref())
+                .or_else(|| empty_success.then_some("empty response"))
                 .or_else(|| response.and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty())))
                 .or(status_text)
                 .unwrap_or("result");
+            let duration_ms = result
+                .and_then(|result| result.get("duration_seconds"))
+                .and_then(Value::as_f64)
+                .filter(|secs| secs.is_finite() && *secs >= 0.0)
+                .map(|secs| (secs * 1000.0).round() as u64);
             Some(Parsed::Event(TailEvent {
                 ts,
-                kind: TailEventKind::Lifecycle,
+                kind: if failed { TailEventKind::Error } else { TailEventKind::Lifecycle },
                 name: "result".into(),
                 summary: single_line(summary, SUMMARY_LIMIT),
-                detail: response.map(|text| bounded_detail(text, DETAIL_LIMIT)),
-                status: status_text
-                    .map(|status| if status.eq_ignore_ascii_case("error") { "error".into() } else { "ok".into() }),
-                duration_ms: None,
+                detail: response.or(denied_summary.as_deref()).map(|text| bounded_detail(text, DETAIL_LIMIT)),
+                status: status_text.map(|_| if failed { "error".into() } else { "ok".into() }),
+                duration_ms,
             }))
         }
         _ => None,

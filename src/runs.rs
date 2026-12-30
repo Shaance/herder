@@ -159,9 +159,15 @@ fn observe_with_deadlines(
     source: ScriptSource,
 ) -> Observation {
     let Some(store) = store else {
-        let evidence = "run busy: another herder command holds the lock".into();
+        let evidence = "run busy: another herder command holds the lock".to_string();
         return match run.launch.state() {
             State::Unknown => Observation::unknown(UnknownCause::Unconfirmed, evidence),
+            state @ (State::Failed | State::Stopped) => {
+                let failure = crate::failure::classify_recorded(&run.launch, &evidence);
+                let mut observed = Observation::known(state, evidence);
+                observed.record_failure(failure);
+                observed
+            }
             state => Observation::known(state, evidence),
         };
     };
