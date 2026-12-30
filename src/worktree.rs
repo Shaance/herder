@@ -81,17 +81,19 @@ fn neutralize_filters(cmd: &mut Command, drivers: &[String]) {
 /// Fail closed unless the installed `git` honors `GIT_CONFIG_COUNT`, which is what
 /// [`neutralize_filters`] passes the neutralized drivers through (Git >= 2.31). An older `git`
 /// ignores the block and runs the repository's real `filter.<name>.smudge`, so the checkout must
-/// not start without proof that it reads it. Nothing runs when the repository has no driver.
+/// not start without proof that it reads it. `--show-scope` requires the value to come from
+/// `command` scope so a repository config setting `herder.configcountprobe = ok` cannot spoof it.
+/// Nothing runs when the repository has no driver.
 fn ensure_git_config_count(repo: &Path) -> Result<()> {
     let out = git_at(repo)
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "herder.configcountprobe")
         .env("GIT_CONFIG_VALUE_0", "ok")
-        .args(["config", "--get", "herder.configcountprobe"])
+        .args(["config", "--show-scope", "--get", "herder.configcountprobe"])
         .output()
         .with_context(|| format!("probe GIT_CONFIG_COUNT support of the git binary at {}", repo.display()))?;
     ensure!(
-        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok",
+        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "command\tok",
         "git does not support GIT_CONFIG_COUNT (Git >= 2.31 required to safely neutralize configured filter drivers)"
     );
     Ok(())
@@ -446,7 +448,14 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let (repo, _state) = repo_and_state(root.path());
             init_git_repo(&repo);
+            fs::write(repo.join(".gitattributes"), "*.dat filter=evil -text\n").unwrap();
+            fs::write(repo.join("x.dat"), "raw\n").unwrap();
+            fixture_git(&repo)(&["add", ".gitattributes", "x.dat"]);
+            fixture_git(&repo)(&["commit", "-m", "filtered"]);
             let marker = repo.parent().unwrap().to_path_buf();
+            // Even if the repo tries to spoof the probe key in local config,
+            // command scope is required.
+            fixture_git(&repo)(&["config", "herder.configcountprobe", "ok"]);
             fixture_git(&repo)(&[
                 "config",
                 "filter.evil.smudge",
