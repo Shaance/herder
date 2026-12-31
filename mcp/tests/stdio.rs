@@ -377,19 +377,48 @@ async fn work_status_rejects_a_nested_record_the_cli_changed() {
     let selector = json!({"goal": GOAL});
     fs::write(f.state.join("work.json"), json!({"ok": true, "data": view, "error": null}).to_string()).unwrap();
     assert_eq!(response(&client, "work_status", selector.clone()).await, view);
-    // One mistyped nested field, one unknown nested field and one dropped key: all fail closed.
-    let mut changed = view.clone();
+    // A complete assignment with a nested link is accepted as it stands, so the rejection below
+    // can only come from the one unknown field added inside the link record.
+    let mut linked = view.clone();
+    linked["assignment"] = json!({
+        "task": "Review the release", "owner": "coordinator", "assigned_at": "2026-01-02T03:04:05Z",
+        "link": {"run_id": "r", "attempt": 1, "linked_at": "2026-01-02T03:09:05Z"},
+        "link_status": "current", "ready_to_link_seconds": 300,
+    });
+    fs::write(f.state.join("work.json"), json!({"ok": true, "data": linked, "error": null}).to_string()).unwrap();
+    assert_eq!(response(&client, "work_status", selector.clone()).await, linked);
+    // One mistyped nested field, one unknown field inside a nested link record and one dropped key:
+    // all fail closed.
+    let mut changed = linked.clone();
     changed["next_action"]["kind"] = json!(7);
-    let mut changed_count = view.clone();
-    changed_count["runs"] = json!([{"id": "r", "extra": true}]);
-    let mut dropped = view.clone();
+    let mut changed_link = linked.clone();
+    changed_link["assignment"]["link"]["extra"] = json!(true);
+    let mut dropped = linked.clone();
     dropped["history"].as_object_mut().unwrap().remove("terminal");
-    for data in [changed, changed_count, dropped] {
+    for data in [changed, changed_link, dropped] {
         fs::write(f.state.join("work.json"), json!({"ok": true, "data": data, "error": null}).to_string()).unwrap();
         let result = call(&client, "work_status", selector.clone()).await;
         assert_eq!(result.is_error, Some(true));
         assert_eq!(result.structured_content.unwrap()["outcome"], "herder_unavailable");
     }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cli_rejection_message_maps_to_a_rejected_dispatch() {
+    let mut f = Fixture::new();
+    f.herder = f.repo.with_file_name("rejecting-herder");
+    fs::write(
+        &f.herder,
+        "#!/bin/sh\ncase \"$2\" in\n  ls) printf '%s\\n' '{\"ok\":true,\"data\":{\"runs\":[]},\"error\":null}' ;;\n  dispatch) printf '%s\\n' '{\"ok\":false,\"data\":{\"message\":\"cannot dispatch\"},\"error\":null}'; exit 2 ;;\n  *) exit 2 ;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&f.herder, fs::Permissions::from_mode(0o755)).unwrap();
+    let (client, _) = f.connect(&f.repo, "success").await;
+    let reply = response(&client, "delegate", parameters()).await;
+    assert_eq!(reply["outcome"], "rejected", "{reply}");
+    assert_eq!(reply["error"], "cannot dispatch", "{reply}");
+    assert!(reply["run_id"].is_null(), "{reply}");
     client.cancel().await.unwrap();
 }
 
@@ -948,6 +977,41 @@ async fn structured_failure_and_rate_limit_fields_survive_the_observation_bounda
 }
 
 #[tokio::test]
+async fn wait_keeps_the_structured_failure_fields_the_cli_reports() {
+    let mut f = Fixture::new();
+    f.herder = f.repo.with_file_name("rate-limited-herder");
+    fs::write(
+        &f.herder,
+        "#!/bin/sh\ncase \"$2\" in\n  wait) cat \"$HERDER_STATE_DIR/wait.json\"; exit 1 ;;\n  *) exit 2 ;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&f.herder, fs::Permissions::from_mode(0o755)).unwrap();
+    let failure = json!({
+        "class": "rate_limited",
+        "retryable": true,
+        "http_status": 429,
+        "retry_after_seconds": 45,
+        "summary": "provider returned HTTP 429",
+    });
+    let entry = json!({
+        "id": "limited-run", "name": NAME, "state": "failed", "attempt": 1, "report_path": "report.md",
+        "rate_limited": true, "retry_after_seconds": 45, "failure": failure,
+    });
+    fs::write(
+        f.state.join("wait.json"),
+        json!({"ok": false, "data": {"runs": [entry], "message": null, "timed_out": false}, "error": null}).to_string(),
+    )
+    .unwrap();
+    let (client, _) = f.connect(&f.repo, "success").await;
+    let reply = response(&client, "wait", json!({"run_id": "limited-run", "timeout_seconds": 5})).await;
+    assert_eq!(reply["outcome"], "settled", "{reply}");
+    assert_eq!(reply["rate_limited"], true, "{reply}");
+    assert_eq!(reply["retry_after_seconds"], 45, "{reply}");
+    assert_eq!(reply["failure"], failure, "{reply}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn malformed_observation_reports_a_protocol_error_not_an_older_cli() {
     let mut f = Fixture::new();
     f.herder = f.repo.with_file_name("malformed-herder");
@@ -1035,12 +1099,17 @@ async fn dispatch_returns_rejection_or_recorded_failure_and_partial_report() {
     let status = response(&client, "status", json!({"goal": GOAL, "name": NAME})).await;
     assert_eq!(status["run_id"], id);
     assert_eq!(status["observation"]["state"], "failed");
+    let waited = response(&client, "wait", json!({"run_id": id, "timeout_seconds": 30})).await;
+    let waiting_failure = waited["failure"].clone();
     assert_eq!(
-        response(&client, "wait", json!({"run_id": id, "timeout_seconds": 30})).await,
+        waited,
         json!({
             "outcome": "settled", "run_id": id, "attempt": 1, "state": "failed", "timed_out": false,
+            "failure": waiting_failure,
         })
     );
+    assert_eq!(waited["failure"]["class"], "launch_failed", "{waited}");
+    assert_eq!(waited["failure"]["retryable"], false, "{waited}");
     let raw = f.raw_dispatch(&f.repo, "raw-failure", "fail", &f.launches()[0].join("input.md"));
     assert_eq!(raw.0, 1, "{}", raw.1);
     cli_fixture("failed", &raw.1);

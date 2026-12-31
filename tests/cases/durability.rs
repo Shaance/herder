@@ -184,6 +184,39 @@ exit 1"#,
     assert_eq!(fs::read_to_string(f.state.join("resume-count")).unwrap(), "call\n");
 }
 
+/// A deferred Vibe resume whose opening record names another session must fail the `herder resume`
+/// command itself with the mismatch, exactly as Codex's thread mismatch does, instead of reporting
+/// an unknown observation and exiting 0.
+#[test]
+fn vibe_resume_rejects_a_different_session_immediately() {
+    let f = Fixture::new();
+    let id = f.launch("vibe");
+    f.status("exited", "COMPLETED");
+    f.script(
+        "vibe-implementer",
+        "resume_vibe",
+        &format!(
+            r#"echo 43211 > "$1/run.pid"
+echo 'state=alive pid=43211' > "$HERDER_SKILLS_DIR/status"
+printf '%s' '{WRONG_VIBE_STARTED}' > "$1/events$4.jsonl"
+echo 'PID=43211 SESSION_ID=native-1'
+exit 3"#
+        ),
+    );
+    let brief = f.root.join("brief.md");
+    let args = ["resume", &id, "--brief", brief.to_str().unwrap()];
+    let resumed = f.call(&args, 1);
+    let error = resumed["error"].as_str().unwrap();
+    for value in ["native-1", "wrong-session", "43211"] {
+        assert!(error.contains(value), "{error}");
+    }
+    assert_eq!(f.record(&id)["launch"]["state"], "pending_resume");
+    let status = f.call(&["status", &id], 0);
+    assert_eq!(status["data"]["observation"]["state"], "unknown");
+    assert_eq!(status["data"]["observation"]["cause"], "identity_mismatch");
+    assert_eq!(f.record(&id)["attempt"], 1);
+}
+
 #[test]
 fn codex_resume_rejects_a_different_thread_immediately_and_on_late_observation() {
     for (immediate, gate) in [(true, 0), (true, 3), (false, 0)] {

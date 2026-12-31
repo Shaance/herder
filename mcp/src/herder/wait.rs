@@ -1,4 +1,6 @@
-use super::{CLI_PROTOCOL_ERROR, CLI_START_ERROR, Companion, Envelope, HerderUnavailable, WorkerState, exact_args};
+use super::{
+    CLI_PROTOCOL_ERROR, CLI_START_ERROR, Companion, Envelope, FailureDetail, HerderUnavailable, WorkerState, exact_args,
+};
 use crate::WaitArgs;
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
@@ -12,11 +14,19 @@ struct WaitReply {
     timed_out: bool,
 }
 
+/// The CLI's wait entry. The three structured fields are additive: absent on a non-terminal or
+/// older reply, re-emitted when present so no evidence is dropped at this boundary.
 #[derive(Deserialize)]
 struct WaitRun {
     id: String,
     attempt: NonZeroU32,
     state: WorkerState,
+    #[serde(default)]
+    rate_limited: Option<bool>,
+    #[serde(default)]
+    retry_after_seconds: Option<u64>,
+    #[serde(default)]
+    failure: Option<FailureDetail>,
 }
 
 impl Companion {
@@ -64,9 +74,19 @@ impl Companion {
             WorkerState::Blocked | WorkerState::Finished | WorkerState::Failed | WorkerState::Stopped
         );
         ensure!(timed_out != settled && ok == matches!(run.state, WorkerState::Finished), CLI_PROTOCOL_ERROR);
-        Ok(json!({
+        let mut reply = json!({
             "outcome": if timed_out { "timed_out" } else { "settled" }, "run_id": run.id,
             "attempt": run.attempt, "state": run.state, "timed_out": timed_out,
-        }))
+        });
+        if let Some(rate_limited) = run.rate_limited {
+            reply["rate_limited"] = json!(rate_limited);
+        }
+        if let Some(retry_after_seconds) = run.retry_after_seconds {
+            reply["retry_after_seconds"] = json!(retry_after_seconds);
+        }
+        if let Some(failure) = run.failure {
+            reply["failure"] = json!(failure);
+        }
+        Ok(reply)
     }
 }

@@ -223,8 +223,12 @@ fn observe_with_deadlines(
                     store.save(run)?;
                     return Ok(observed);
                 }
+                // A resume whose identity lands after the gate must surface a corrupt stream
+                // instead of reporting "no identity yet" while it keeps the run pending.
                 let identity = match &run.launch {
-                    Launch::PendingResume { previous: Native::Script(ScriptNative::Codex { .. }), .. } => {
+                    Launch::PendingResume { previous: Native::Script(previous), .. }
+                        if scripts::resume_identity_recorded(previous) =>
+                    {
                         Some(identity?)
                     }
                     _ => identity.ok(),
@@ -397,20 +401,26 @@ fn validate_resume_overrides(run: &Run, executor: Executor, overrides: ResumeOve
     let effort = overrides.effort.take().filter(|_| capabilities.effort);
     let extra = match overrides.extra.take().filter(|_| capabilities.extra) {
         Some(mut extra) => {
-            if run.mode == Some(DispatchMode::Review) {
-                validate_codex_review_extra(&mut extra).map_err(anyhow::Error::msg)?;
-            }
-            if codex_config_assignments(&extra).any(|(key, _)| key == "model_reasoning_effort") {
-                ensure!(effort.is_none(), "{}", capabilities.message);
-                ensure!(
-                    run.requested_effort.is_none(),
-                    "--override-extra conflicts with recorded effort; pass --effort instead"
-                );
+            // Both rules read Codex's `-c key=value` extras, so an executor without them keeps
+            // its extra verbatim instead of gaining or losing a sandbox flag.
+            if executor == Executor::Codex {
+                if run.mode == Some(DispatchMode::Review) {
+                    validate_codex_review_extra(&mut extra).map_err(anyhow::Error::msg)?;
+                }
+                if codex_config_assignments(&extra).any(|(key, _)| key == "model_reasoning_effort") {
+                    ensure!(effort.is_none(), "{}", capabilities.message);
+                    ensure!(
+                        run.requested_effort.is_none(),
+                        "--override-extra conflicts with recorded effort; pass --effort instead"
+                    );
+                }
             }
             Some(extra)
         }
         None => {
-            if effort.is_some() && codex_config_assignments(&run.extra).any(|(key, _)| key == "model_reasoning_effort")
+            if executor == Executor::Codex
+                && effort.is_some()
+                && codex_config_assignments(&run.extra).any(|(key, _)| key == "model_reasoning_effort")
             {
                 bail!(
                     "--effort conflicts with native effort arguments in recorded extra; pass --override-extra to replace them"
@@ -554,7 +564,8 @@ pub fn resume_with_source(
     launch_with_source(run, LaunchPhase::Resume { previous: &native, delta: &delta }, store, source)?;
     let observed = observe_until(run, Some(store), None, source);
     // The stream can gain its opening event between the launch gate and observation.
-    if matches!(native, Native::Script(ScriptNative::Codex { .. }))
+    if let Native::Script(previous) = &native
+        && scripts::resume_identity_recorded(previous)
         && matches!(run.launch, Launch::PendingResume { .. })
         && matches!(observed.cause(), Some(UnknownCause::IdentityMismatch))
     {

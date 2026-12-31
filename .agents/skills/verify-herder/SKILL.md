@@ -6,7 +6,7 @@ verified_paths:
   - src/writer_slot.rs
   - src/runs.rs
   - src/dispatch.rs
-sync_commit: 4e6af27
+sync_commit: HEAD_PLACEHOLDER
 ---
 
 # Verify Herder's protected work-order lifecycle
@@ -47,7 +47,7 @@ shortest path printed under each `## <Rule> breaks` heading, and the chart.
 
 ## Does a change touch the verified code?
 
-Run `git diff 4e6af27 -- src/guard.rs src/writer_slot.rs src/runs.rs src/dispatch.rs src/domain.rs src/handlers.rs`
+Run `git diff HEAD_PLACEHOLDER -- src/guard.rs src/writer_slot.rs src/runs.rs src/dispatch.rs src/domain.rs src/handlers.rs`
 (replace the SHA with `sync_commit` above). Each model action names the code it
 mirrors in a `src/<file>.rs:<line>` comment. Compare the diff against those:
 
@@ -58,8 +58,8 @@ mirrors in a `src/<file>.rs:<line>` comment. Compare the diff against those:
 | `CheckoutAvailable` | `guard.rs:117-146` (`require_available`) |
 | `Completed` | `guard.rs:269-283` (`protected_completion`) |
 | `VerifyStarts`, `VerifyEnds` | `handlers.rs:113-115`, `guard.rs:222-265` (`verify`) |
-| `Resume` | `runs.rs:445-448` (protected resume refusal), `runs.rs:430-559` |
-| `LaunchAttempt`, `WorkerConfirmed` | `domain.rs:660-675` (`launch_attempt`, `confirm_identity`) |
+| `Resume` | `runs.rs:483-486` (protected resume refusal), `runs.rs:468-575` |
+| `LaunchAttempt`, `WorkerConfirmed` | `domain.rs:685-705` (`launch_attempt`, `confirm_identity`) |
 | Protected = direct Codex, no worktree | `dispatch/args.rs:108-114` |
 
 A diff that changes none of these lines, nor the order of lock acquisition and
@@ -95,7 +95,7 @@ Each guard the rules depend on sits on its own line in the model, tagged with
 the code it mirrors. Delete one in a scratch copy and the check must fail:
 
 ```sh
-tag='guard.rs:139-140'   # or runs.rs:445-448, guard.rs:222-224
+tag='guard.rs:139-140'   # or runs.rs:483-486, guard.rs:222-224
 scratch=$(mktemp -d)
 cp formal/run_lifecycle.cfg "$scratch/"
 grep -v -F "\\* $tag" formal/run_lifecycle.tla > "$scratch/run_lifecycle.tla"
@@ -105,7 +105,7 @@ grep -v -F "\\* $tag" formal/run_lifecycle.tla > "$scratch/run_lifecycle.tla"
 | Removed guard | Rule that breaks | Shortest path |
 | --- | --- | --- |
 | `guard.rs:139-140` (a finished, unverified owner keeps the slot) | `FinishedWorkKeepsCheckout` | dispatch A, A's turn completes, dispatch B |
-| `runs.rs:445-448` (protected resume refused) | `LiveWorkerOwnsCheckout`, `ReceiptCoversCurrentAttempt` | dispatch A (launch fails), dispatch B, resume A |
+| `runs.rs:483-486` (protected resume refused) | `LiveWorkerOwnsCheckout`, `ReceiptCoversCurrentAttempt` | dispatch A (launch fails), dispatch B, resume A |
 | `guard.rs:222-224` (verify returns the saved receipt) | `ReceiptImmutable` | dispatch A, verify A, turn completes, checks pass, verify A again, checks fail |
 
 Removing `guard.rs:225-229` (verify rejects a superseded run) or `guard.rs:135`

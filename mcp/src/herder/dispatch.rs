@@ -224,6 +224,10 @@ enum DispatchData {
         #[serde(default)]
         run: Option<PublishedRun>,
     },
+    /// A refusal the CLI reports as a bare message, with no outcome tag to classify.
+    Message {
+        message: String,
+    },
     Absent,
 }
 
@@ -283,6 +287,10 @@ impl Envelope {
                 outcome: RunOutcome::LaunchFailed,
                 error: Some(launch_error.unwrap_or_else(|| self.diagnostic().to_owned())),
             },
+            (false, DispatchData::Message { message }) => {
+                DispatchOutcome::Run { run_id: None, outcome: RunOutcome::Rejected, error: Some(message) }
+            }
+            (true, DispatchData::Message { .. }) => bail!(CLI_PROTOCOL_ERROR),
             (false, DispatchData::Absent) => DispatchOutcome::Run {
                 run_id: None,
                 outcome: RunOutcome::Rejected,

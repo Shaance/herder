@@ -238,9 +238,14 @@ struct Job {
     state: String,
     updated_at: String,
     in_flight: InFlight,
-    /// Absent from older job records and from jobs that never re-woke themselves.
-    #[serde(default)]
+    /// Absent from older job records and from jobs that never re-woke themselves; an explicit
+    /// null reads the same way, since a writer that clears the field leaves no value behind.
+    #[serde(default, deserialize_with = "present_bool")]
     self_wake: bool,
+}
+
+fn present_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
 }
 
 #[derive(Deserialize)]

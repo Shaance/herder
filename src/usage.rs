@@ -3,7 +3,7 @@
 //! empirically verified shapes and fail closed (`unknown_reason`) instead of guessing.
 
 use crate::{
-    domain::{AttemptUsage, Executor, Launch, Native, Run, ScriptNative, State},
+    domain::{AttemptUsage, Executor, Launch, Native, Run, ScriptNative, State, attempt_suffix},
     process,
     runs::ObservationStore,
 };
@@ -73,8 +73,7 @@ fn settle(run: &Run, state: State) -> Option<Route> {
 /// True when the attempt's `out<N>/export.json` parses as JSON, so extraction reads it instead of
 /// falling back to the session checkpoint. An empty or corrupt file is not export evidence.
 pub fn export_readable(dir: &Path, attempt: NonZeroU32) -> bool {
-    let suffix = if attempt.get() == 1 { String::new() } else { attempt.to_string() };
-    read_json(&dir.join(format!("out{suffix}/export.json"))).is_some()
+    read_json(&dir.join(format!("out{}/export.json", attempt_suffix(attempt)))).is_some()
 }
 
 fn extract(run: &Run, attempt: NonZeroU32, dir: &Path) -> AttemptUsage {
@@ -85,7 +84,7 @@ fn extract(run: &Run, attempt: NonZeroU32, dir: &Path) -> AttemptUsage {
     };
     let ctx = Ctx {
         attempt,
-        suffix: if attempt.get() == 1 { String::new() } else { attempt.to_string() },
+        suffix: attempt_suffix(attempt),
         dir,
         // `attempt_usage` is sorted by attempt, so this attempt's predecessors are its prefix.
         prior: &run.attempt_usage[..run.attempt_usage.partition_point(|usage| usage.attempt < attempt)],
@@ -1002,13 +1001,8 @@ mod tests {
     }
 
     fn ctx<'a>(dir: &'a Path, attempt: u32, prior: &'a [AttemptUsage], created_at: &'a str) -> Ctx<'a> {
-        Ctx {
-            attempt: NonZeroU32::new(attempt).unwrap(),
-            suffix: if attempt == 1 { String::new() } else { attempt.to_string() },
-            dir,
-            prior,
-            created_at,
-        }
+        let attempt = NonZeroU32::new(attempt).unwrap();
+        Ctx { attempt, suffix: attempt_suffix(attempt), dir, prior, created_at }
     }
 
     fn write_jsonl(path: &Path, lines: &[Value]) {

@@ -292,6 +292,13 @@ impl ScriptExecutor {
 /// Whether a resumed scripted worker has named its identity yet. Codex reports it in
 /// `thread.started`, Vibe in the stream's opening `sessionId`; until that record lands the attempt
 /// stays pending instead of confirming an unproven identity. Agy has no resume evidence to wait for.
+/// Whether a resumed worker names its session only in a record written after the launch gate.
+/// Such a resume stays pending until that record lands, and an error reading it must reach the
+/// caller instead of reading as "no identity yet".
+pub fn resume_identity_recorded(previous: &ScriptNative) -> bool {
+    !matches!(previous, ScriptNative::Agy { .. })
+}
+
 pub fn resume_identity_landed(run: &Run, dir: &Path, previous: &ScriptNative, pid: NonZeroU32) -> Result<bool> {
     match previous {
         ScriptNative::Codex { thread_id, .. } => codex_resume_started(run, dir, thread_id, pid),
