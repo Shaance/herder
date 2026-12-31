@@ -3,14 +3,7 @@ use crate::{
     store,
 };
 use serde::Serialize;
-use serde_json::Value;
-use std::{
-    fs::{self, File},
-    io::{Read, Seek, SeekFrom},
-    num::NonZeroU32,
-    path::Path,
-    time::SystemTime,
-};
+use std::{num::NonZeroU32, path::Path, time::SystemTime};
 
 #[derive(Serialize)]
 pub struct Progress {
@@ -50,9 +43,9 @@ pub fn last(run: &Run, observation: &Observation, dir: &Path, refreshed: bool) -
 }
 
 pub fn codex_turn_completed(path: &Path) -> bool {
-    EventTail::read(path).is_some_and(|events| {
+    event_tail(path).is_some_and(|events| {
         events
-            .records()
+            .json_records()
             .filter_map(|event| match event["type"].as_str() {
                 Some("turn.completed") => Some(true),
                 Some("turn.started" | "turn.failed") => Some(false),
@@ -63,40 +56,17 @@ pub fn codex_turn_completed(path: &Path) -> bool {
     })
 }
 
-struct EventTail {
-    bytes: Vec<u8>,
-    starts_midstream: bool,
-    modified: Option<SystemTime>,
-}
+/// The newest window of an attempt's event stream, read as whole records.
+const EVENT_TAIL_BYTES: u64 = 256 * 1024;
 
-impl EventTail {
-    fn read(path: &Path) -> Option<Self> {
-        const MAX_BYTES: u64 = 256 * 1024;
-        let meta = fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() == 0 {
-            return None;
-        }
-        let start = meta.len().saturating_sub(MAX_BYTES);
-        let mut file = File::open(path).ok()?;
-        file.seek(SeekFrom::Start(start)).ok()?;
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES).read_to_end(&mut bytes).ok()?;
-        Some(Self { bytes, starts_midstream: start != 0, modified: meta.modified().ok() })
-    }
-
-    fn records(&self) -> impl Iterator<Item = Value> + '_ {
-        self.bytes
-            .split_inclusive(|&byte| byte == b'\n')
-            .skip(usize::from(self.starts_midstream))
-            .filter(|line| line.ends_with(b"\n"))
-            .filter_map(|line| serde_json::from_slice(line).ok())
-    }
+fn event_tail(path: &Path) -> Option<crate::tail::BoundedTail> {
+    crate::tail::BoundedTail::read(path, EVENT_TAIL_BYTES).ok().flatten()
 }
 
 fn stream(path: &Path, executor: Executor) -> Option<(&'static str, Option<SystemTime>)> {
-    let events = EventTail::read(path)?;
+    let events = event_tail(path)?;
     let kind = events
-        .records()
+        .json_records()
         .filter_map(|event| match (executor, event["type"].as_str(), event["item"]["type"].as_str()) {
             (Executor::Codex, Some("thread.started"), _) => Some("session_opened"),
             (Executor::Codex, Some("turn.started"), _) => Some("turn_started"),
@@ -159,5 +129,36 @@ mod tests {
             serde_json::to_string_pretty(&with).unwrap(),
             "{\n  \"attempt\": 2,\n  \"kind\": \"turn_started\",\n  \"updated_at\": \"2026-01-02T03:04:05Z\",\n  \"age_seconds\": 7,\n  \"cause\": \"unconfirmed\"\n}"
         );
+    }
+
+    #[test]
+    fn window_starting_right_after_a_newline_keeps_its_first_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.jsonl");
+        let first = r#"{"type":"turn.started"}"#;
+        // One 256 KiB window starting on `first`, preceded by an 11-byte prefix whose last byte is
+        // a newline. Reverting the preceding-byte check drops `first` as a partial line.
+        let head = format!("{}\n", "x".repeat(10));
+        let window = EVENT_TAIL_BYTES as usize;
+        let pad_body = window - first.len() - 2 * "\n".len() - r#"{"type":"pad","p":""}"#.len();
+        let pad = format!(r#"{{"type":"pad","p":"{}"}}"#, "y".repeat(pad_body));
+        let suffix = format!("{first}\n{pad}\n");
+        assert_eq!(suffix.len(), window, "the window must be exactly one 256 KiB read");
+        std::fs::write(&path, format!("{head}{suffix}")).unwrap();
+        let tail = event_tail(&path).expect("window reads");
+        assert_eq!(tail.window_start, head.len() as u64, "the window starts right after the newline");
+        let types: Vec<String> =
+            tail.json_records().filter_map(|event| event["type"].as_str().map(str::to_owned)).collect();
+        assert_eq!(types, vec!["turn.started", "pad"], "a record at the window start must survive");
+        // Without the newline before it the same window opens mid-record, so that line drops.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[head.len() - 1] = b'x';
+        std::fs::write(&path, bytes).unwrap();
+        let types: Vec<String> = event_tail(&path)
+            .unwrap()
+            .json_records()
+            .filter_map(|event| event["type"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(types, vec!["pad"], "a window opening mid-record drops only its partial first line");
     }
 }

@@ -58,6 +58,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.89 --profile minimal
       - run: cargo +1.89 check --all-targets --locked
+      - run: cargo +1.89 check --manifest-path mcp/Cargo.toml --all-targets --locked
 
   macos-check:
     runs-on: macos-15
@@ -80,5 +81,6 @@ jobs:
               - 'packaging/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'clippy.toml'
       - if: ${{ github.event_name == 'push' || steps.macos.outputs.macos == 'true' }}
         run: cargo check --all-targets --locked

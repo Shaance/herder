@@ -9,7 +9,7 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::BufRead,
     num::NonZeroU32,
@@ -22,20 +22,9 @@ pub fn maybe_record(run: &mut Run, dir: &Path, state: State, store: &Observation
     if !matches!(store, ObservationStore::Write(_)) {
         return;
     }
-    if !matches!(state, State::Finished | State::Failed | State::Stopped) {
+    let Some(Route::Extract(attempt)) = settle(run, state) else {
         return;
-    }
-    if matches!(run.launch, Launch::Starting { .. } | Launch::Accepted { .. } | Launch::PendingResume { .. }) {
-        return;
-    }
-    let attempt = run.launch_attempt();
-    if let Some(existing) = run.attempt_usage(attempt)
-        && existing.unknown_reason.is_none()
-        && existing.source != "claude_transcript"
-    {
-        // Final already; only partial entries and the Claude transcript tier may upgrade in place.
-        return;
-    }
+    };
     let usage = extract(run, attempt, dir);
     if run.attempt_usage(attempt) == Some(&usage) {
         return;
@@ -51,6 +40,21 @@ pub fn maybe_record(run: &mut Run, dir: &Path, state: State, store: &Observation
 /// real pass. None when the attempt is unsettled, its entry is already final, or the run cannot
 /// yield usage at all.
 pub fn preview(run: &Run, dir: &Path, state: State) -> Option<AttemptUsage> {
+    match settle(run, state)? {
+        Route::Existing(existing) => Some(existing),
+        Route::Extract(attempt) => Some(extract(run, attempt, dir)),
+    }
+}
+
+/// What a settled observation may do with an attempt's usage entry.
+enum Route {
+    /// Recorded and final: nothing to write, and a preview repeats it as it stands.
+    Existing(AttemptUsage),
+    /// Absent, partial or the Claude transcript tier, which may upgrade in place.
+    Extract(NonZeroU32),
+}
+
+fn settle(run: &Run, state: State) -> Option<Route> {
     if !matches!(state, State::Finished | State::Failed | State::Stopped) {
         return None;
     }
@@ -58,13 +62,12 @@ pub fn preview(run: &Run, dir: &Path, state: State) -> Option<AttemptUsage> {
         return None;
     }
     let attempt = run.launch_attempt();
-    if let Some(existing) = run.attempt_usage(attempt)
-        && existing.unknown_reason.is_none()
-        && existing.source != "claude_transcript"
-    {
-        return Some(existing.clone());
+    match run.attempt_usage(attempt) {
+        Some(existing) if existing.unknown_reason.is_none() && existing.source != "claude_transcript" => {
+            Some(Route::Existing(existing.clone()))
+        }
+        _ => Some(Route::Extract(attempt)),
     }
-    Some(extract(run, attempt, dir))
 }
 
 /// True when the attempt's `out<N>/export.json` parses as JSON, so extraction reads it instead of
@@ -80,12 +83,12 @@ fn extract(run: &Run, attempt: NonZeroU32, dir: &Path) -> AttemptUsage {
         Launch::Failed { target, .. } => (target.executor(), None),
         _ => unreachable!("maybe_record skips unsettled launches"),
     };
-    let prior: Vec<AttemptUsage> = run.attempt_usage.iter().filter(|usage| usage.attempt < attempt).cloned().collect();
     let ctx = Ctx {
         attempt,
         suffix: if attempt.get() == 1 { String::new() } else { attempt.to_string() },
         dir,
-        prior: &prior,
+        // `attempt_usage` is sorted by attempt, so this attempt's predecessors are its prefix.
+        prior: &run.attempt_usage[..run.attempt_usage.partition_point(|usage| usage.attempt < attempt)],
         created_at: &run.created_at,
     };
     match executor {
@@ -225,19 +228,27 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-/// Call `f` for each well-formed JSON line; false when the file exists but reads corrupt.
-fn for_each_jsonl(path: &Path, mut f: impl FnMut(Value)) -> bool {
-    let Ok(file) = fs::File::open(path) else { return !path.exists() };
-    let mut clean = true;
+/// Call `f` for each well-formed JSON line. An absent file is fine; a corrupt line fails the
+/// whole stream closed, naming one reason for every caller. A corrupt line does not stop the
+/// scan: the well-formed records after it are still reported to `f`, so a stream with a bad line
+/// keeps whatever its clean records prove.
+fn for_each_jsonl(path: &Path, mut f: impl FnMut(Value)) -> Result<(), &'static str> {
+    const MALFORMED: &str = "malformed_usage_stream";
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(MALFORMED),
+    };
+    let mut corrupt = false;
     for line in std::io::BufReader::new(file).lines() {
-        let Ok(line) = line else { return false };
+        let Ok(line) = line else { return Err(MALFORMED) };
         match serde_json::from_str(line.trim()) {
             Ok(value) => f(value),
             Err(_) if line.trim().is_empty() => {}
-            Err(_) => clean = false,
+            Err(_) => corrupt = true,
         }
     }
-    clean
+    if corrupt { Err(MALFORMED) } else { Ok(()) }
 }
 
 fn clean_cost(cost: Option<f64>) -> Option<f64> {
@@ -302,21 +313,13 @@ fn vibe(ctx: &Ctx, native: Option<&Native>) -> AttemptUsage {
         {
             let model = usage.effective_model.clone().or_else(|| store.model());
             let clean_stop = json.get("outcome").and_then(Value::as_str) == Some("terminated");
-            return match unified_totals(ctx, &store) {
-                UnifiedOutcome::Tokens { totals, source } => {
-                    unified_usage(ctx, totals, source, model, subagents || store.has_children(), clean_stop)
-                }
-                UnifiedOutcome::Missing => {
+            let subagents = subagents || store.has_children();
+            return unified_entry(ctx, unified_totals(ctx, &store), model, subagents, clean_stop).unwrap_or_else(
+                || {
                     usage.unknown_reason = Some("export_usage_null".into());
                     usage
-                }
-                UnifiedOutcome::Broken { source, reason } => {
-                    let mut broken = ctx.base(source);
-                    broken.effective_model = model;
-                    broken.unknown_reason = Some(reason.into());
-                    broken
-                }
-            };
+                },
+            );
         }
         if let Some(reason) = enforce_invariant(&mut usage) {
             usage.unknown_reason = Some(reason.into());
@@ -332,17 +335,9 @@ fn vibe(ctx: &Ctx, native: Option<&Native>) -> AttemptUsage {
     // then from the legacy session checkpoint.
     if let Some(store) = session_id.and_then(|id| unified_store(ctx, id)) {
         let model = store.model();
-        match unified_totals(ctx, &store) {
-            UnifiedOutcome::Tokens { totals, source } => {
-                return unified_usage(ctx, totals, source, model, store.has_children(), false);
-            }
-            UnifiedOutcome::Broken { source, reason } => {
-                let mut usage = ctx.base(source);
-                usage.effective_model = model;
-                usage.unknown_reason = Some(reason.into());
-                return usage;
-            }
-            UnifiedOutcome::Missing => {}
+        let subagents = store.has_children();
+        if let Some(usage) = unified_entry(ctx, unified_totals(ctx, &store), model, subagents, false) {
+            return usage;
         }
     }
     // Hard kill before export: recover partial tokens from the session checkpoint.
@@ -532,14 +527,11 @@ fn unified_totals(ctx: &Ctx, store: &UnifiedStore) -> UnifiedOutcome {
 fn attempt_turn_id(ctx: &Ctx) -> Result<Option<String>, &'static str> {
     let path = ctx.dir.join(format!("events{}.jsonl", ctx.suffix));
     let mut turn_id = None;
-    let clean = for_each_jsonl(&path, |event| {
+    for_each_jsonl(&path, |event| {
         if let Some(id) = text(&event, "/turnId").filter(|id| !id.is_empty()) {
             turn_id = Some(id.to_owned());
         }
-    });
-    if !clean {
-        return Err("malformed_usage_stream");
-    }
+    })?;
     Ok(turn_id)
 }
 
@@ -549,7 +541,7 @@ fn attempt_turn_id(ctx: &Ctx) -> Result<Option<String>, &'static str> {
 fn turn_usage(events: &[PathBuf], turn_id: &str) -> Result<Option<(u64, u64, u64)>, &'static str> {
     let mut found: Option<Option<Value>> = None;
     for path in events {
-        let clean = for_each_jsonl(path, |event| {
+        for_each_jsonl(path, |event| {
             if text(&event, "/payload/type") == Some("session_usage_updated")
                 && text(&event, "/payload/turn/id") == Some(turn_id)
             {
@@ -557,10 +549,7 @@ fn turn_usage(events: &[PathBuf], turn_id: &str) -> Result<Option<(u64, u64, u64
                 // silent carry-over of the previous cumulative count.
                 found = Some(event.pointer("/payload/turn/usage").cloned());
             }
-        });
-        if !clean {
-            return Err("malformed_usage_stream");
-        }
+        })?;
     }
     let Some(usage) = found else { return Ok(None) };
     let Some(usage) = usage else { return Err("malformed_usage_stream") };
@@ -570,32 +559,37 @@ fn turn_usage(events: &[PathBuf], turn_id: &str) -> Result<Option<(u64, u64, u64
     Ok(Some((input, output, cache_read)))
 }
 
-/// Build the recovered attempt entry. `cost_usd` stays None (never estimate USD). A clean
-/// terminated stop leaves `unknown_reason` unset so downstream totals include the recovered
-/// tokens, while `cost_usd: None` keeps `--max-usd` fail-closed; an absent export is a hard kill
-/// whose recovered tokens are partial.
-fn unified_usage(
+/// The entry a unified-session read yields, or None when the store had nothing to say. A clean
+/// terminated stop leaves `unknown_reason` unset so downstream totals count the recovered tokens;
+/// `cost_usd: None` keeps `--max-usd` fail-closed and an absent export is a partial hard kill.
+fn unified_entry(
     ctx: &Ctx,
-    totals: Totals,
-    source: &'static str,
+    outcome: UnifiedOutcome,
     model: Option<String>,
     subagents: bool,
     clean_stop: bool,
-) -> AttemptUsage {
+) -> Option<AttemptUsage> {
+    let (totals, source) = match outcome {
+        UnifiedOutcome::Tokens { totals, source } => (totals, source),
+        UnifiedOutcome::Broken { source, reason } => {
+            let mut broken = ctx.base(source);
+            broken.effective_model = model;
+            broken.unknown_reason = Some(reason.into());
+            return Some(broken);
+        }
+        UnifiedOutcome::Missing => return None,
+    };
     let mut usage = ctx.base(source);
     // Vibe reports no cache-write counter; recording 0 keeps the entry an exact prior baseline for a
     // later attempt's cumulative `meta.json` delta.
     totals.apply(&mut usage);
     usage.effective_model = model;
-    usage.cost_usd = None;
-    if let Some(reason) = enforce_invariant(&mut usage) {
-        usage.unknown_reason = Some(reason.into());
-    } else if subagents {
+    if subagents {
         usage.unknown_reason = Some("excludes_subagent_usage".into());
     } else if !clean_stop {
         usage.unknown_reason = Some("partial_session_meta".into());
     }
-    usage
+    Some(usage)
 }
 
 fn vibe_checkpoint(ctx: &Ctx) -> Option<Value> {
@@ -613,52 +607,18 @@ fn codex(ctx: &Ctx, native: Option<&Native>, home: &Path) -> AttemptUsage {
         _ => None,
     };
     let rollout = thread_id.and_then(|id| codex_rollout(ctx, id, home));
-    let mut turns = Some(Totals::default());
-    let mut completed = 0u32;
-    let mut open = 0u32;
-    let mut unfinished = false;
-    let mut malformed = false;
-    let mut turn_inconsistent = false;
-    let events_clean =
-        for_each_jsonl(&ctx.dir.join(format!("events{}.jsonl", ctx.suffix)), |event| match text(&event, "/type") {
-            Some("turn.started") => open += 1,
-            Some("turn.failed") => unfinished = true,
-            Some("turn.completed") => {
-                open = open.saturating_sub(1);
-                // A turn.completed without a valid usage payload must not count as zero tokens.
-                if let Some(total) = event.get("usage").and_then(codex_total) {
-                    if !total.invariant_ok() {
-                        turn_inconsistent = true;
-                    } else {
-                        completed += 1;
-                        turns = turns.and_then(|sum| sum.checked_add(total));
-                    }
-                } else {
-                    malformed = true;
-                }
-            }
-            _ => {}
-        });
-    let consistent = !turn_inconsistent && turns.is_some_and(|turns| turns.invariant_ok());
-    let partial = if !consistent {
-        Some("inconsistent_usage_totals")
-    } else if malformed || !events_clean {
-        Some("malformed_usage_stream")
-    } else if unfinished || open > 0 {
-        Some("incomplete_codex_stream")
-    } else {
-        None
-    };
-    if completed > 0 && partial.is_none() {
+    let stream = codex_stream(ctx);
+    let (bound, exact, reason) = match stream {
         // Each resume writes a fresh events file, so turn.completed sums are per-attempt already.
-        let mut usage = ctx.base("codex_events");
-        if let Some(turns) = turns {
-            turns.apply(&mut usage);
+        CodexStream::Complete(totals) => {
+            let mut usage = ctx.base("codex_events");
+            totals.apply(&mut usage);
+            usage.effective_model = rollout.and_then(|rollout| rollout.model);
+            return usage;
         }
-        usage.effective_model = rollout.and_then(|rollout| rollout.model);
-        return usage;
-    }
-    let known_lower = (completed > 0).then_some(turns).flatten().filter(|t| t.invariant_ok());
+        CodexStream::Partial { bound, exact, reason } => (bound, exact, reason),
+        CodexStream::Empty => (None, false, "no_turn_completed_or_rollout"),
+    };
     // Killed, stopped, failed or partial: the rollout's cumulative token_count is the only usage left.
     if let Some(rollout) = rollout {
         let mut usage = ctx.base("codex_rollout");
@@ -667,14 +627,14 @@ fn codex(ctx: &Ctx, native: Option<&Native>, home: &Path) -> AttemptUsage {
             Some(total) => match ctx.delta(total) {
                 Ok(delta) => {
                     // Never replace a proven completed-turn lower bound with a smaller rollout delta.
-                    if let Some(lower) = known_lower
+                    if let Some(lower) = bound
                         && (delta.input < lower.input || delta.output < lower.output)
                     {
-                        let mut partial_usage = ctx.base("codex_events");
-                        lower.apply(&mut partial_usage);
-                        partial_usage.effective_model = rollout.model;
-                        partial_usage.unknown_reason = Some(partial.unwrap_or("incomplete_codex_stream").into());
-                        return partial_usage;
+                        let mut partial = ctx.base("codex_events");
+                        lower.apply(&mut partial);
+                        partial.effective_model = rollout.model;
+                        partial.unknown_reason = Some(reason.into());
+                        return partial;
                     }
                     if ctx.attempt.get() == 1 || delta.input > 0 || delta.output > 0 {
                         delta.apply(&mut usage);
@@ -696,19 +656,74 @@ fn codex(ctx: &Ctx, native: Option<&Native>, home: &Path) -> AttemptUsage {
         }
         return usage;
     }
-    if let Some(reason) = partial {
-        // Partial events and no rollout: keep the valid turns as an explicit lower bound.
-        let mut usage = ctx.base("codex_events");
-        if completed > 0
-            && consistent
-            && let Some(turns) = turns
-        {
-            turns.apply(&mut usage);
-        }
-        usage.unknown_reason = Some(reason.into());
-        return usage;
+    if matches!(stream, CodexStream::Empty) {
+        return ctx.unavailable("no_turn_completed_or_rollout");
     }
-    ctx.unavailable("no_turn_completed_or_rollout")
+    // Partial events and no rollout: keep the consistent turns as an explicit lower bound.
+    let mut usage = ctx.base("codex_events");
+    if exact && let Some(turns) = bound {
+        turns.apply(&mut usage);
+    }
+    usage.unknown_reason = Some(reason.into());
+    usage
+}
+
+/// What the attempt's own `events<N>.jsonl` proved about its turns.
+enum CodexStream {
+    Complete(Totals),
+    /// Not final: `reason` keeps the entry partial, and `bound` is the completed turns' sum,
+    /// which is this attempt's own usage only when every completed turn was consistent (`exact`).
+    Partial {
+        bound: Option<Totals>,
+        exact: bool,
+        reason: &'static str,
+    },
+    Empty,
+}
+
+fn codex_stream(ctx: &Ctx) -> CodexStream {
+    let mut turns = Some(Totals::default());
+    let mut completed = 0u32;
+    let mut open = 0u32;
+    let mut unfinished = false;
+    let mut malformed = false;
+    let mut turn_inconsistent = false;
+    let clean = for_each_jsonl(&ctx.dir.join(format!("events{}.jsonl", ctx.suffix)), |event| {
+        match text(&event, "/type") {
+            Some("turn.started") => open += 1,
+            Some("turn.failed") => unfinished = true,
+            Some("turn.completed") => {
+                open = open.saturating_sub(1);
+                // A turn.completed without a valid usage payload must not count as zero tokens.
+                match event.get("usage").and_then(codex_total) {
+                    Some(total) if total.invariant_ok() => {
+                        completed += 1;
+                        turns = turns.and_then(|sum| sum.checked_add(total));
+                    }
+                    Some(_) => turn_inconsistent = true,
+                    None => malformed = true,
+                }
+            }
+            _ => {}
+        }
+    })
+    .is_ok();
+    let consistent = !turn_inconsistent && turns.is_some_and(Totals::invariant_ok);
+    let bound = turns.filter(|sum| completed > 0 && sum.invariant_ok());
+    let reason = if !consistent {
+        Some("inconsistent_usage_totals")
+    } else if malformed || !clean {
+        Some("malformed_usage_stream")
+    } else if unfinished || open > 0 {
+        Some("incomplete_codex_stream")
+    } else {
+        None
+    };
+    match (bound, reason) {
+        (Some(totals), None) => CodexStream::Complete(totals),
+        (bound, Some(reason)) => CodexStream::Partial { bound, exact: consistent, reason },
+        (_, None) => CodexStream::Empty,
+    }
 }
 
 fn codex_total(value: &Value) -> Option<Totals> {
@@ -730,7 +745,7 @@ struct Rollout {
 fn codex_rollout(ctx: &Ctx, thread_id: &str, home: &Path) -> Option<Rollout> {
     let path = find_rollout(&home.join("sessions"), thread_id, ctx.created_at)?;
     let mut rollout = Rollout { model: None, total: None, turn_contexts: 0, malformed: false };
-    let clean = for_each_jsonl(&path, |event| match text(&event, "/type") {
+    rollout.malformed = for_each_jsonl(&path, |event| match text(&event, "/type") {
         Some("turn_context") => {
             rollout.turn_contexts += 1;
             if let Some(model) = text(&event, "/payload/model") {
@@ -743,8 +758,8 @@ fn codex_rollout(ctx: &Ctx, thread_id: &str, home: &Path) -> Option<Rollout> {
             }
         }
         _ => {}
-    });
-    rollout.malformed = !clean;
+    })
+    .is_err();
     Some(rollout)
 }
 
@@ -814,35 +829,28 @@ fn claude(ctx: &Ctx, native: Option<&Native>) -> AttemptUsage {
     };
     let mut cost_state: Option<Value> = None;
     let mut stale_cost_state = false;
-    let mut assistants: BTreeMap<String, Totals> = BTreeMap::new();
-    let mut bad_assistant_ids: BTreeSet<String> = BTreeSet::new();
+    let mut messages: BTreeMap<String, ClaudeMsg> = BTreeMap::new();
     let mut bad_unkeyed_assistant = false;
     let mut model: Option<String> = None;
-    let clean = for_each_jsonl(&transcript, |event| match text(&event, "/type") {
+    let malformed = for_each_jsonl(&transcript, |event| match text(&event, "/type") {
         Some("cost-state") => {
             cost_state = Some(event);
             stale_cost_state = false;
         }
         Some("assistant") => {
-            if cost_state.is_some() {
-                stale_cost_state = true;
-            }
-            if let Some(totals) = event.pointer("/message/usage").and_then(assistant_totals) {
+            stale_cost_state |= cost_state.is_some();
+            let usage = event.pointer("/message/usage").and_then(assistant_totals);
+            match (usage, text(&event, "/message/id")) {
                 // Repeated message ids keep the last valid usage; malformed never overwrites valid.
-                if let Some(id) = text(&event, "/message/id") {
-                    assistants.insert(id.to_owned(), totals);
-                } else {
-                    bad_unkeyed_assistant = true;
+                (Some(totals), Some(id)) => {
+                    messages.insert(id.to_owned(), ClaudeMsg::Usage(totals));
                 }
-            } else {
-                // Track every assistant message lacking valid usage (absent, null or malformed)
-                // so it fails closed unless another block for the same message id supplies usage.
-                match text(&event, "/message/id") {
-                    Some(id) => {
-                        bad_assistant_ids.insert(id.to_owned());
-                    }
-                    None => bad_unkeyed_assistant = true,
+                // A message lacking valid usage fails closed unless another block of the same id
+                // supplies it.
+                (None, Some(id)) => {
+                    messages.entry(id.to_owned()).or_insert(ClaudeMsg::Bad);
                 }
+                (_, None) => bad_unkeyed_assistant = true,
             }
             if event.get("isSidechain").and_then(Value::as_bool) != Some(true)
                 && let Some(observed) = text(&event, "/message/model")
@@ -851,16 +859,20 @@ fn claude(ctx: &Ctx, native: Option<&Native>) -> AttemptUsage {
             }
         }
         _ => {}
-    });
+    })
+    .is_err();
     let parsed = (!stale_cost_state).then(|| cost_state.as_ref().and_then(cost_state_totals)).flatten();
     let (source, totals, cost, dominant) = match parsed {
         Some((totals, dominant, cost)) => ("claude_cost_state", totals, cost, dominant),
-        None if !assistants.is_empty() => {
-            let totals = assistants.values().copied().try_fold(Totals::default(), |sum, entry| sum.checked_add(entry));
+        None if messages.values().any(|message| matches!(message, ClaudeMsg::Usage(_))) => {
+            let totals = messages.values().try_fold(Totals::default(), |sum, message| match message {
+                ClaudeMsg::Usage(entry) => sum.checked_add(*entry),
+                ClaudeMsg::Bad => Some(sum),
+            });
             let Some(totals) = totals else { return ctx.unavailable("inconsistent_usage_totals") };
             ("claude_transcript", totals, None, None)
         }
-        None if cost_state.is_some() || bad_unkeyed_assistant || !bad_assistant_ids.is_empty() => {
+        None if cost_state.is_some() || bad_unkeyed_assistant || !messages.is_empty() => {
             return ctx.unavailable("malformed_usage_stream");
         }
         None => return ctx.unavailable("no_usage_in_transcript"),
@@ -868,10 +880,8 @@ fn claude(ctx: &Ctx, native: Option<&Native>) -> AttemptUsage {
     let mut usage = ctx.base(source);
     // The last main-thread assistant model catches gateway rewrites; dominant cost-state model is the fallback.
     usage.effective_model = model.or_else(|| dominant.map(|(_, name)| name));
-    let mixed_sources = source == "claude_transcript"
-        && (1..ctx.attempt.get()).any(|n| ctx.prior.iter().any(|u| u.attempt.get() == n && u.source != source));
-    let unresolved_bad = source == "claude_transcript"
-        && (bad_unkeyed_assistant || bad_assistant_ids.iter().any(|id| !assistants.contains_key(id)));
+    let transcript = source == "claude_transcript";
+    let mixed_sources = transcript && ctx.prior.iter().any(|usage| usage.source != source);
     if mixed_sources {
         // Subtracting a cost-state baseline (which includes auxiliary models) from assistant-only
         // transcript totals can undercount; stay partial and upgrade once the new cost-state flushes.
@@ -885,13 +895,18 @@ fn claude(ctx: &Ctx, native: Option<&Native>) -> AttemptUsage {
             Err(reason) => usage.unknown_reason = Some(reason.into()),
         }
     }
-    if unresolved_bad && usage.unknown_reason.is_none() {
-        usage.unknown_reason = Some("malformed_usage_stream".into());
-    }
-    if !clean && usage.unknown_reason.is_none() {
+    let unresolved_bad =
+        transcript && (bad_unkeyed_assistant || messages.values().any(|message| matches!(message, ClaudeMsg::Bad)));
+    if (unresolved_bad || malformed) && usage.unknown_reason.is_none() {
         usage.unknown_reason = Some("malformed_usage_stream".into());
     }
     usage
+}
+
+/// One assistant message's usage, or the record that it had none.
+enum ClaudeMsg {
+    Usage(Totals),
+    Bad,
 }
 
 type CostState = (Totals, Option<(u64, String)>, Option<f64>);
@@ -1676,6 +1691,52 @@ mod tests {
         let usage = extract(&make_run(claude_launched(&profile), 1, CREATED), ONE, temp.path());
         assert_eq!(usage.source, "claude_transcript");
         assert_eq!(usage.input_tokens, Some(18 + 1000 + 50));
+        assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
+    }
+
+    #[test]
+    fn corrupt_line_is_reported_without_hiding_the_valid_records_after_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let native = codex_native();
+        // A leading corrupt line must not hide the completed turn below it, so the lower bound
+        // still reaches the entry that names the malformed stream.
+        write_jsonl(
+            &temp.path().join("events.jsonl"),
+            &[
+                json!({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 10}}),
+                json!({"type": "turn.failed"}),
+            ],
+        );
+        let path = temp.path().join("events.jsonl");
+        let body = format!("not json\n{}", std::fs::read_to_string(&path).unwrap());
+        std::fs::write(&path, body).unwrap();
+        let usage = codex(&ctx(temp.path(), 1, &[], CREATED), Some(&native), home.path());
+        assert_eq!(usage.source, "codex_events");
+        assert_eq!(usage.input_tokens, Some(100));
+        assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
+        // A mid-file corrupt line likewise keeps the Claude transcript entries after it.
+        let profile = temp.path().join("profile");
+        let transcript = profile.join("projects").join("-repo").join("sess-1.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(
+            &transcript,
+            format!(
+                "{}\nnot json\n{}\n",
+                json!({"type": "assistant", "message": {"id": "m1", "model": "m", "usage": {
+                    "input_tokens": 18, "output_tokens": 100,
+                    "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 50,
+                }}}),
+                json!({"type": "assistant", "message": {"id": "m2", "model": "m", "usage": {
+                    "input_tokens": 2, "output_tokens": 1,
+                    "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+                }}}),
+            ),
+        )
+        .unwrap();
+        let usage = extract(&make_run(claude_launched(&profile), 1, CREATED), ONE, temp.path());
+        assert_eq!(usage.source, "claude_transcript");
+        assert_eq!(usage.input_tokens, Some(18 + 1000 + 50 + 2));
         assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
     }
 

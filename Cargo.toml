@@ -24,6 +24,30 @@ signal-hook = "0.3.18"
 tempfile = "3.27.0"
 time = { version = "0.3.55", default-features = false, features = ["parsing"] }
 
+[lints.clippy]
+# AI-agent guardrails: block debug leftovers, placeholder control flow, and lossy conversions
+# that an agent tends to reach for instead of fixing the shape of the data.
+# `allow_attributes` belongs here too, but the pre-existing `#[allow]` sites in
+# `src/handlers.rs`, `src/dispatch.rs`, `src/verify.rs` and `src/wait.rs` must migrate to
+# `#[expect(..., reason = "...")]` first. The `mcp/` manifest denies it already.
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+redundant_else = "deny"
+manual_let_else = "deny"
+inefficient_to_string = "deny"
+cloned_instead_of_copied = "deny"
+flat_map_option = "deny"
+manual_string_new = "deny"
+cast_lossless = "deny"
+from_over_into = "deny"
+no_effect_underscore_binding = "deny"
+assertions_on_constants = "deny"
+unnecessary_semicolon = "deny"
+if_then_some_else_none = "deny"
+equatable_if_let = "deny"
+unnecessary_struct_initialization = "deny"
+
 [profile.dev]
 debug = "line-tables-only"
 
