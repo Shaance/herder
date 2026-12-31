@@ -27,9 +27,10 @@ time = { version = "0.3.55", default-features = false, features = ["parsing"] }
 [lints.clippy]
 # AI-agent guardrails: block debug leftovers, placeholder control flow, and lossy conversions
 # that an agent tends to reach for instead of fixing the shape of the data.
-# `allow_attributes` belongs here too, but the pre-existing `#[allow]` sites in
-# `src/handlers.rs`, `src/dispatch.rs`, `src/verify.rs` and `src/wait.rs` must migrate to
-# `#[expect(..., reason = "...")]` first. The `mcp/` manifest denies it already.
+# `allow_attributes` is denied so a lint cannot be silenced in place: group the parameters or
+# the state instead of reaching for `#[allow]`, or use `#[expect(..., reason = "...")]` when a
+# lint genuinely cannot be satisfied.
+allow_attributes = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"

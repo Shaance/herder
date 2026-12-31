@@ -1,7 +1,7 @@
 use crate::{
     domain::{Check, ProtectedVerification, Run, State, Verdict},
     process, progress, runs,
-    store::{self, LockedRun, ScopedNotFound, Store, timestamp},
+    store::{self, LockedRun, ScopedNotFound, ScopedRun, Store, timestamp},
     verify,
     writer_slot::Slot,
 };
@@ -122,12 +122,15 @@ pub fn require_available(slot: &Slot, store: &Store, repo: &Path) -> Result<()> 
     };
     let id = store.observation_id(&owner, true)?;
     let previous = match store.read_for_observation(&id, Some(repo), None) {
-        Ok(Some(previous)) => previous,
-        Ok(None) => return Err(unresolved().into()),
+        Ok(previous) => previous,
         Err(error) if error.is::<ScopedNotFound>() => return Err(unresolved().into()),
         Err(error) => return Err(error),
     };
-    let (lock, mut run) = previous;
+    let (lock, mut run) = match previous {
+        ScopedRun::Missing => return Err(unresolved().into()),
+        ScopedRun::Unmatched(run) => (None, run),
+        ScopedRun::Locked(lock, run) => (Some(lock), run),
+    };
     if run.protected_verification.is_some() {
         return Ok(());
     }

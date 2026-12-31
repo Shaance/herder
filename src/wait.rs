@@ -2,7 +2,7 @@ use crate::domain::{ClaudeNative, Executor, Intent, Launch, Native, Observation,
 use crate::output::{Output, WaitEntry};
 use crate::process::ScriptSource;
 use crate::runs;
-use crate::store::{self, RunId, ScopedNotFound, Store};
+use crate::store::{self, RunId, Store};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -299,17 +299,19 @@ fn next_sleep(
     sleep.min(remaining)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn wait(
-    store: &Store,
-    ids: &[RunId],
-    repo: Option<&Path>,
-    all: bool,
-    timeout: u64,
-    soft_deadline: Option<SoftDeadline>,
-    json_output: bool,
-    source: ScriptSource,
-) -> Result<(Output, i32)> {
+/// How one `wait` decides it is done: any or all runs settled, within what budget, with the
+/// output shape and the script evidence source it was asked for.
+#[derive(Clone, Copy)]
+pub(crate) struct WaitOptions {
+    pub all: bool,
+    pub timeout: u64,
+    pub soft_deadline: Option<SoftDeadline>,
+    pub json_output: bool,
+    pub source: ScriptSource,
+}
+
+pub(crate) fn wait(store: &Store, ids: &[RunId], repo: Option<&Path>, options: WaitOptions) -> Result<(Output, i32)> {
+    let WaitOptions { all, timeout, soft_deadline, json_output, source } = options;
     // Skip OSC 7577 auto-replay whenever soft_deadline is set so reconnects cannot reset timers.
     let replay = if let [id] = ids
         && repo.is_none()
@@ -365,7 +367,7 @@ pub(crate) fn wait(
         let mut changed = false;
         for (index, id) in ids.iter().enumerate() {
             // The guard is dropped at the end of this iteration, before sleeping.
-            let (locked, mut run) = observed_store.read_for_observation(id, repo, None)?.ok_or(ScopedNotFound)?;
+            let (locked, mut run) = observed_store.read_for_observation(id, repo, None)?.required()?;
             let mut observation = runs::observe_until(&mut run, locked.as_ref(), deadline, source);
             let refreshed = locked.is_some();
             drop(locked);

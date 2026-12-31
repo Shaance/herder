@@ -75,10 +75,13 @@ fn scrub_git_env(cmd: &mut Command) {
 /// Passed through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` rather than `-c`:
 /// Git splits a `-c` argument on its first `=`, so a driver named `a=b` would be written as
 /// `filter.a=b.smudge=` and leave the repository's real `filter.a=b.smudge` driver running.
-fn neutralize_filters(cmd: &mut Command, drivers: &[String]) {
+/// The same list owns the empty-drivers decision: no driver means no config block, and no
+/// `GIT_CONFIG_COUNT` probe when a checkout has nothing to neutralize.
+fn neutralize_filters(cmd: &mut Command, repo: &Path, drivers: &[String]) -> Result<()> {
     if drivers.is_empty() {
-        return;
+        return Ok(());
     }
+    ensure_git_config_count(repo)?;
     cmd.env("GIT_CONFIG_COUNT", (drivers.len() * NEUTRALIZED_KEYS_PER_DRIVER).to_string());
     let mut index = 0;
     for driver in drivers {
@@ -88,6 +91,7 @@ fn neutralize_filters(cmd: &mut Command, drivers: &[String]) {
             index += 1;
         }
     }
+    Ok(())
 }
 
 /// Fail closed unless the installed `git` honors `GIT_CONFIG_COUNT`, which is what
@@ -166,35 +170,47 @@ pub struct CreatedWorktree {
     pub source_repo: PathBuf,
 }
 
-/// RAII guard that removes a newly created worktree if staging or launch fails before `defuse()`.
+/// Owns a newly created worktree until the launch outcome decides its fate: dropping one
+/// removes it, [`PendingWorktree::defuse`] keeps it, and [`PendingWorktree::remove_now`]
+/// removes it and reports the result. Both consuming methods end the guard, so a consumed
+/// worktree is no longer a representable state.
 pub struct PendingWorktree {
-    worktree: Option<CreatedWorktree>,
+    worktree: CreatedWorktree,
 }
 
 impl PendingWorktree {
     pub fn new(worktree: CreatedWorktree) -> Self {
-        Self { worktree: Some(worktree) }
+        Self { worktree }
     }
 
     pub fn path(&self) -> &Path {
-        &self.worktree.as_ref().expect("pending worktree still owned").path
+        &self.worktree.path
     }
 
-    pub fn defuse(&mut self) -> CreatedWorktree {
-        self.worktree.take().expect("pending worktree already defused")
+    /// Keep the worktree; the run's `worktree` record now owns it.
+    pub fn defuse(self) {
+        drop(self.into_inner());
     }
 
-    pub fn remove_now(mut self) -> Result<()> {
-        let wt = self.worktree.take().expect("pending worktree already consumed");
+    /// Remove the worktree now and report whether removal succeeded. A failure leaves the
+    /// managed record active so `herder clean` retries later.
+    pub fn remove_now(self) -> Result<()> {
+        let wt = self.into_inner();
         remove(&wt.source_repo, &wt.path)
+    }
+
+    /// Move the worktree out, so this guard's `Drop` no longer removes it.
+    fn into_inner(self) -> CreatedWorktree {
+        let guard = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `guard` suppresses `PendingWorktree::drop`, so the removal never runs and the
+        // worktree is moved out exactly once, becoming the returned value's owner.
+        unsafe { std::ptr::read(&guard.worktree) }
     }
 }
 
 impl Drop for PendingWorktree {
     fn drop(&mut self) {
-        if let Some(wt) = self.worktree.take() {
-            let _ = remove(&wt.source_repo, &wt.path);
-        }
+        let _ = remove(&self.worktree.source_repo, &self.worktree.path);
     }
 }
 
@@ -236,11 +252,8 @@ pub fn create(source_repo: &Path, state_root: &Path, run_id: &RunId, commit: &st
     // Ownership moves to the guard before discovery: a failed listing or checkout is rolled back.
     let pending = PendingWorktree::new(CreatedWorktree { path: canonical, source_repo: source_repo.to_owned() });
     let drivers = filter_drivers(pending.path())?;
-    if !drivers.is_empty() {
-        ensure_git_config_count(pending.path())?;
-    }
     let mut checkout = worktree_git(pending.path());
-    neutralize_filters(&mut checkout, &drivers);
+    neutralize_filters(&mut checkout, pending.path(), &drivers)?;
     // `--detach <commit>` rather than `HEAD`: a branch literally named `HEAD` would otherwise
     // decide what the checkout writes.
     process::checked(checkout.args(["checkout", "--detach", "--force", commit]))

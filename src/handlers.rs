@@ -1,6 +1,6 @@
 use crate::cli::{Action, DEFAULT_WAIT_TIMEOUT};
 use crate::process::{self, ScriptSource};
-use crate::store::{self, LockedRun, RunId, ScopedNotFound, Store};
+use crate::store::{self, LockedRun, RunId, ScopedRun, Store};
 use crate::{domain::*, output::*, runs, writer_slot::Slot};
 use anyhow::Result;
 use std::{
@@ -37,7 +37,7 @@ fn resolve_wait_deadlines(
 
 fn read_for_observation(store: &Store, selector: &str, repo: Option<&Path>) -> Result<(RunId, Option<LockedRun>, Run)> {
     let id = store.observation_id(selector, repo.is_some())?;
-    let (locked, run) = store.read_for_observation(&id, repo, None)?.ok_or(ScopedNotFound)?;
+    let (locked, run) = store.read_for_observation(&id, repo, None)?.required()?;
     Ok((id, locked, run))
 }
 
@@ -59,8 +59,10 @@ fn handle_ls(store: &Store, repo: Option<&Path>, goal: Option<&str>) -> Result<(
             }
         };
         let entry = (|| -> Result<_> {
-            let Some((locked, mut run)) = store.read_for_observation(&id, repo, goal)? else {
-                return Ok(None);
+            let (locked, mut run) = match store.read_for_observation(&id, repo, goal)? {
+                ScopedRun::Missing => return Ok(None),
+                ScopedRun::Unmatched(run) => (None, run),
+                ScopedRun::Locked(lock, run) => (Some(lock), run),
             };
             let observation = runs::observe(&mut run, locked.as_ref());
             let executor = run.launch.target().executor().as_str();
@@ -96,18 +98,24 @@ fn read_event_tail(store: &Store, id: &RunId, run: &Run, count: u16) -> Tail {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_verify(
-    store: &Store,
-    repo: Option<&Path>,
+/// What a `verify` invocation asks of one run: the selector it named, the prefixes and commands
+/// to check, and the protected host check or ordinary baseline override.
+struct VerifyCommand {
     run: String,
     paths: Vec<String>,
     checks: Vec<String>,
     baseline: Option<String>,
     accept_with: Option<PathBuf>,
-    ignores: &crate::verify::ScopeIgnores,
     timeout: Option<u64>,
+}
+
+fn handle_verify(
+    store: &Store,
+    repo: Option<&Path>,
+    command: VerifyCommand,
+    ignores: &crate::verify::ScopeIgnores,
 ) -> Result<(Output, i32)> {
+    let VerifyCommand { run, paths, checks, baseline, accept_with, timeout } = command;
     if let (Some(repo), Some(check)) = (repo, accept_with) {
         store::require_external_state(repo, store.root())?;
         let slot = Slot::lock(store, repo)?;
@@ -148,7 +156,8 @@ fn handle_verify(
     }
     drop(locked);
     let deadline = timeout.map(crate::verify::VerifyDeadline::command_only_after).transpose()?;
-    let summary = crate::verify::run_detailed(&mut run, paths, checks, baseline, ignores, store, &id, deadline)?;
+    let request = crate::verify::VerifyRequest { paths, commands: checks, baseline };
+    let summary = crate::verify::run_detailed(&mut run, request, ignores, store, &id, deadline)?;
     let code = i32::from(matches!(summary.fresh.verdict, Verdict::Fail));
     let locked = store.try_lock(&id)?;
     let mut run = store.load(&id)?;
@@ -203,16 +212,14 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
         if !matches!(run.launch, Launch::Failed { .. }) && !matches!(run.launch.target(), Target::Claude { .. }) {
             crate::scripts::require_status_tools(ScriptSource::Embedded)?;
         }
-        return crate::wait::wait(
-            &store,
-            &[id],
-            None,
-            *all,
-            effective_timeout,
-            soft,
+        let options = crate::wait::WaitOptions {
+            all: *all,
+            timeout: effective_timeout,
+            soft_deadline: soft,
             json_output,
-            ScriptSource::Embedded,
-        );
+            source: ScriptSource::Embedded,
+        };
+        return crate::wait::wait(&store, &[id], None, options);
     }
     let store = Store::new()?;
     let scope = match &action {
@@ -269,16 +276,14 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
                 return Ok((Output::Rejection("wait --repo requires a nonzero --timeout".into()), 2));
             }
             let ids = runs.iter().map(|id| store.observation_id(id, repo.is_some())).collect::<Result<Vec<_>>>()?;
-            return crate::wait::wait(
-                &store,
-                &ids,
-                repo,
+            let options = crate::wait::WaitOptions {
                 all,
-                effective_timeout,
-                soft,
+                timeout: effective_timeout,
+                soft_deadline: soft,
                 json_output,
-                ScriptSource::Configured,
-            );
+                source: ScriptSource::Configured,
+            };
+            return crate::wait::wait(&store, &ids, repo, options);
         }
         Action::Ls { goal, .. } => return handle_ls(&store, repo, goal.as_deref()),
         Action::Status { run, tail, .. } => {
@@ -320,7 +325,8 @@ pub fn handle(action: Action, json_output: bool) -> Result<(Output, i32)> {
                 Ok(ignores) => ignores,
                 Err(message) => return Ok((Output::Rejection(message), 2)),
             };
-            return handle_verify(&store, repo, run, paths, checks, baseline, accept_with, &ignores, timeout);
+            let command = VerifyCommand { run, paths, checks, baseline, accept_with, timeout };
+            return handle_verify(&store, repo, command, &ignores);
         }
         Action::Clean { run } => return handle_clean(&store, &run),
         Action::Gc { older_than, keep, prune_runs, dry_run, force } => {
