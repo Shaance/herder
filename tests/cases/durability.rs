@@ -15,6 +15,10 @@ pub(super) fn wait_file(path: &Path) {
 
 const CODEX_STARTED: &str = "{\"type\":\"thread.started\",\"thread_id\":\"native-1\"}\n";
 const WRONG_CODEX_STARTED: &str = "{\"type\":\"thread.started\",\"thread_id\":\"wrong-thread\"}\n";
+/// Vibe names its resumed session in the stream's opening record, so that record is the resume's
+/// identity evidence exactly as Codex's `thread.started` is.
+const VIBE_STARTED: &str = "{\"sessionId\":\"native-1\",\"type\":\"init\"}\n";
+const WRONG_VIBE_STARTED: &str = "{\"sessionId\":\"wrong-session\",\"type\":\"init\"}\n";
 
 fn resume_codex_before_thread_started(f: &Fixture) -> String {
     let id = f.launch("codex");
@@ -57,22 +61,86 @@ fn a1_resume_validation_and_pending_identity() {
         // The worker PID can arrive before the resume identity.
         fs::write(f.dir(&id).join("run.pid"), "43211").unwrap();
         fs::write(f.skills.join("status"), "state=alive pid=43211\nverdict: RUNNING\n").unwrap();
-        if executor == "codex" {
-            let stream = f.dir(&id).join("events2.jsonl");
-            for contents in [None, Some(CODEX_STARTED.trim_end())] {
-                if let Some(contents) = contents {
-                    fs::write(&stream, contents).unwrap();
-                }
-                let pending = f.call(&["status", &id], 0);
-                assert_eq!(pending["data"]["run"]["attempt"], 1);
-                assert_eq!(pending["data"]["observation"]["state"], "starting");
+        let stream = f.dir(&id).join("events2.jsonl");
+        // Both executors keep the attempt pending until their opening record names the session.
+        let opening = if executor == "codex" { CODEX_STARTED } else { VIBE_STARTED };
+        for contents in [None, Some(opening.trim_end())] {
+            if let Some(contents) = contents {
+                fs::write(&stream, contents).unwrap();
             }
-            fs::write(stream, CODEX_STARTED).unwrap();
+            let pending = f.call(&["status", &id], 0);
+            assert_eq!(pending["data"]["run"]["attempt"], 1);
+            assert_eq!(pending["data"]["observation"]["state"], "starting");
         }
+        fs::write(&stream, opening).unwrap();
         let recovered = f.call(&["status", &id], 0);
         assert_eq!(recovered["data"]["run"]["attempt"], 2);
         assert_eq!(recovered["data"]["run"]["launch"]["native"]["pid"], 43211);
         assert_eq!(recovered["data"]["observation"]["state"], "running");
+    }
+}
+
+/// A deferred Vibe resume (gate exit 3, worker alive) must not confirm its identity until the
+/// stream's opening record names the session it was given. Missing, empty or half-written opening
+/// records keep the attempt pending; a record naming another session, or none at all, fails closed.
+#[test]
+fn vibe_resume_waits_for_its_session_record_and_fails_closed_on_a_conflict() {
+    let f = Fixture::new();
+    let id = f.launch("vibe");
+    let dir = f.dir(&id);
+    f.status("exited", "COMPLETED");
+    f.script(
+        "vibe-implementer",
+        "resume_vibe",
+        "echo 43211 > \"$1/run.pid\"\necho 'state=alive pid=43211' > \"$HERDER_SKILLS_DIR/status\"\nexit 3",
+    );
+    let brief = f.root.join("brief.md");
+    let args = ["resume", &id, "--brief", brief.to_str().unwrap()];
+    f.call(&args, 0);
+    fs::write(f.skills.join("status"), "state=alive pid=43211\nverdict: RUNNING\n").unwrap();
+    let pending = f.record(&id);
+    let stream = dir.join("events2.jsonl");
+
+    // (a) No opening record yet: the attempt stays pending and never advances.
+    for contents in [None, Some(""), Some("{\"sessionId\":\"native-1\"")] {
+        if let Some(contents) = contents {
+            fs::write(&stream, contents).unwrap();
+        }
+        let status = f.call(&["status", &id], 0);
+        assert_eq!(status["data"]["run"]["attempt"], 1);
+        assert_eq!(status["data"]["observation"]["state"], "starting");
+        assert_eq!(f.record(&id), pending);
+    }
+
+    // (b) The opening record matches: the attempt confirms and advances.
+    fs::write(&stream, VIBE_STARTED).unwrap();
+    let confirmed = f.call(&["status", &id], 0);
+    assert_eq!(confirmed["data"]["run"]["attempt"], 2);
+    assert_eq!(confirmed["data"]["run"]["launch"]["native"]["pid"], 43211);
+    assert_eq!(confirmed["data"]["observation"]["state"], "running");
+
+    // (c) A different session, or a record naming none, fails closed.
+    for contents in [WRONG_VIBE_STARTED, "{\"type\":\"init\"}\n", "not json\n"] {
+        let f = Fixture::new();
+        let id = f.launch("vibe");
+        f.status("exited", "COMPLETED");
+        f.script(
+            "vibe-implementer",
+            "resume_vibe",
+            "echo 43211 > \"$1/run.pid\"\necho 'state=alive pid=43211' > \"$HERDER_SKILLS_DIR/status\"\nexit 3",
+        );
+        let args = ["resume", &id, "--brief", brief.to_str().unwrap()];
+        f.call(&args, 0);
+        fs::write(f.skills.join("status"), "state=alive pid=43211\nverdict: RUNNING\n").unwrap();
+        let before = f.record(&id);
+        fs::write(f.dir(&id).join("events2.jsonl"), contents).unwrap();
+        let status = f.call(&["status", &id], 0);
+        let observation = &status["data"]["observation"];
+        assert_eq!(observation["state"], "unknown", "{contents}");
+        assert_eq!(observation["cause"], "identity_mismatch", "{contents}");
+        assert_eq!(status["data"]["run"]["attempt"], 1, "{contents}");
+        assert_eq!(f.record(&id), before, "{contents}");
+        assert!(observation["evidence"].as_str().unwrap().contains("43211"), "{contents}");
     }
 }
 
@@ -114,6 +182,39 @@ exit 1"#,
     }
     assert_eq!(fs::read(dir.join("run.json")).unwrap(), pending);
     assert_eq!(fs::read_to_string(f.state.join("resume-count")).unwrap(), "call\n");
+}
+
+/// A deferred Vibe resume whose opening record names another session must fail the `herder resume`
+/// command itself with the mismatch, exactly as Codex's thread mismatch does, instead of reporting
+/// an unknown observation and exiting 0.
+#[test]
+fn vibe_resume_rejects_a_different_session_immediately() {
+    let f = Fixture::new();
+    let id = f.launch("vibe");
+    f.status("exited", "COMPLETED");
+    f.script(
+        "vibe-implementer",
+        "resume_vibe",
+        &format!(
+            r#"echo 43211 > "$1/run.pid"
+echo 'state=alive pid=43211' > "$HERDER_SKILLS_DIR/status"
+printf '%s' '{WRONG_VIBE_STARTED}' > "$1/events$4.jsonl"
+echo 'PID=43211 SESSION_ID=native-1'
+exit 3"#
+        ),
+    );
+    let brief = f.root.join("brief.md");
+    let args = ["resume", &id, "--brief", brief.to_str().unwrap()];
+    let resumed = f.call(&args, 1);
+    let error = resumed["error"].as_str().unwrap();
+    for value in ["native-1", "wrong-session", "43211"] {
+        assert!(error.contains(value), "{error}");
+    }
+    assert_eq!(f.record(&id)["launch"]["state"], "pending_resume");
+    let status = f.call(&["status", &id], 0);
+    assert_eq!(status["data"]["observation"]["state"], "unknown");
+    assert_eq!(status["data"]["observation"]["cause"], "identity_mismatch");
+    assert_eq!(f.record(&id)["attempt"], 1);
 }
 
 #[test]

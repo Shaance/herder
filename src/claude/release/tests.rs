@@ -3,6 +3,20 @@ use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
+fn a_job_record_reads_an_absent_null_or_true_self_wake() {
+    let job = |self_wake: &str| {
+        serde_json::from_str::<Job>(&format!(
+            r#"{{"cwd":"/repo","sessionId":"s","state":"done","updatedAt":"2026-01-01T00:00:00Z","inFlight":{{"tasks":0,"queued":0,"kinds":[]}}{self_wake}}}"#
+        ))
+        .unwrap()
+        .self_wake
+    };
+    assert!(!job(""));
+    assert!(!job(r#","selfWake":null"#));
+    assert!(job(r#","selfWake":true"#));
+}
+
+#[test]
 fn sweep_uses_current_pressure_and_only_releases_owned_quiet_workers() {
     const FIXTURE: &str = "HERDER_PRESSURE_TEST_DIR";
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);

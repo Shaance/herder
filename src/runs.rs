@@ -11,6 +11,7 @@ use crate::{
 use anyhow::{Result, bail, ensure};
 use std::{
     fs::File,
+    num::NonZeroU32,
     path::Path,
     process::Command,
     time::{Duration, Instant},
@@ -79,13 +80,7 @@ pub fn launch_with_source(
                 "inspect the executor message and run herder doctor; correct the cause before retrying".into()
             };
             let error = LaunchError { message: message.clone(), remediation: remediation.clone() };
-            match &mut run.launch {
-                Launch::Accepted { error: recorded, .. } | Launch::PendingResume { error: recorded, .. } => {
-                    *recorded = Some(error)
-                }
-                Launch::Launched { intent, .. } => *intent = Intent::Unconfirmed { error },
-                _ => run.launch = Launch::Failed { target, error },
-            }
+            run.launch.record_launch_error(error);
             Err(anyhow::anyhow!("run {}: {message}; {remediation}", run.id))
         }
     };
@@ -228,8 +223,12 @@ fn observe_with_deadlines(
                     store.save(run)?;
                     return Ok(observed);
                 }
+                // A resume whose identity lands after the gate must surface a corrupt stream
+                // instead of reporting "no identity yet" while it keeps the run pending.
                 let identity = match &run.launch {
-                    Launch::PendingResume { previous: Native::Script(ScriptNative::Codex { .. }), .. } => {
+                    Launch::PendingResume { previous: Native::Script(previous), .. }
+                        if scripts::resume_identity_recorded(previous) =>
+                    {
                         Some(identity?)
                     }
                     _ => identity.ok(),
@@ -240,12 +239,9 @@ fn observe_with_deadlines(
                     if let Launch::PendingResume { previous: Native::Script(previous), .. } = &run.launch {
                         let (pid, id) = native.process();
                         let (previous_pid, previous_id) = previous.process();
-                        let started = match previous {
-                            ScriptNative::Codex { thread_id, .. } => {
-                                scripts::codex_resume_started(run, dir, thread_id, pid)?
-                            }
-                            ScriptNative::Vibe { .. } | ScriptNative::Agy { .. } => true,
-                        };
+                        // The resumed worker names itself in its first event record; until that
+                        // record lands the attempt stays pending.
+                        let started = scripts::resume_identity_landed(run, dir, previous, pid)?;
                         ensure!(
                             previous_id == id,
                             UnknownError(UnknownCause::IdentityMismatch, "resume identity changed".into())
@@ -254,12 +250,9 @@ fn observe_with_deadlines(
                             previous_pid != pid,
                             UnknownError(UnknownCause::Unconfirmed, "resume pending; no new pid recorded".into())
                         );
-                        if let ScriptNative::Vibe { session_id, .. } = previous {
-                            scripts::check_vibe_resume_session(run, dir, session_id, pid)?;
-                        }
                         if !started && observed.state() != State::Failed {
                             let evidence =
-                                format!("resume pending; waiting for thread.started: {}", observed.evidence());
+                                format!("resume pending; waiting for the opening event: {}", observed.evidence());
                             return Ok(if observed.state() == State::Running {
                                 Observation::known(State::Starting, evidence)
                             } else {
@@ -370,51 +363,96 @@ pub struct ResumeOverrides {
     pub extra: Option<Vec<String>>,
 }
 
+/// What a resume may still change per executor. An executor that ignores a knob refuses a caller
+/// who passes it, so one table states both capabilities and their refusal text instead of a match
+/// arm per executor restating the same rule.
+struct ResumeCapabilities {
+    effort: bool,
+    extra: bool,
+    message: &'static str,
+}
+const CLAUDE_RESUME: ResumeCapabilities = ResumeCapabilities {
+    effort: false,
+    extra: false,
+    message: "Claude --resume forks the session when launch flags are passed; start a fresh dispatch or handoff to change effort/extra",
+};
+const VIBE_RESUME: ResumeCapabilities = ResumeCapabilities {
+    effort: false,
+    extra: true,
+    message: "Vibe --thinking applies to new sessions only; start a fresh dispatch to change thinking level",
+};
+const CODEX_RESUME: ResumeCapabilities = ResumeCapabilities {
+    effort: true,
+    extra: true,
+    message: "--effort conflicts with native effort arguments after --",
+};
+
 fn validate_resume_overrides(run: &Run, executor: Executor, overrides: ResumeOverrides) -> Result<AttemptOverrides> {
-    match executor {
-        Executor::Claude => {
-            ensure!(
-                overrides.effort.is_none() && overrides.extra.is_none(),
-                "Claude --resume forks the session when launch flags are passed; start a fresh dispatch or handoff to change effort/extra"
-            );
-            Ok(AttemptOverrides { effort: None, time_limit_seconds: overrides.time_limit, extra: None })
-        }
-        Executor::Vibe => {
-            ensure!(
-                overrides.effort.is_none(),
-                "Vibe --thinking applies to new sessions only; start a fresh dispatch to change thinking level"
-            );
-            Ok(AttemptOverrides { effort: None, time_limit_seconds: overrides.time_limit, extra: overrides.extra })
-        }
-        Executor::Codex => {
-            let extra = if let Some(mut extra) = overrides.extra {
+    let capabilities = match executor {
+        Executor::Claude => CLAUDE_RESUME,
+        Executor::Vibe => VIBE_RESUME,
+        Executor::Codex => CODEX_RESUME,
+        Executor::Agy => bail!("agy does not support resume; dispatch a new run"),
+    };
+    ensure!(capabilities.effort || overrides.effort.is_none(), "{}", capabilities.message);
+    ensure!(capabilities.extra || overrides.extra.is_none(), "{}", capabilities.message);
+    let mut overrides = overrides;
+    // A capability the executor lacks was already refused, so only an allowed knob survives.
+    let effort = overrides.effort.take().filter(|_| capabilities.effort);
+    let extra = match overrides.extra.take().filter(|_| capabilities.extra) {
+        Some(mut extra) => {
+            // Both rules read Codex's `-c key=value` extras, so an executor without them keeps
+            // its extra verbatim instead of gaining or losing a sandbox flag.
+            if executor == Executor::Codex {
                 if run.mode == Some(DispatchMode::Review) {
                     validate_codex_review_extra(&mut extra).map_err(anyhow::Error::msg)?;
                 }
-                let has_native_effort =
-                    codex_config_assignments(&extra).any(|(key, _)| key == "model_reasoning_effort");
-                if has_native_effort {
-                    ensure!(overrides.effort.is_none(), "--effort conflicts with native effort arguments after --");
+                if codex_config_assignments(&extra).any(|(key, _)| key == "model_reasoning_effort") {
+                    ensure!(effort.is_none(), "{}", capabilities.message);
                     ensure!(
                         run.requested_effort.is_none(),
                         "--override-extra conflicts with recorded effort; pass --effort instead"
                     );
                 }
-                Some(extra)
-            } else {
-                if overrides.effort.is_some()
-                    && codex_config_assignments(&run.extra).any(|(key, _)| key == "model_reasoning_effort")
-                {
-                    bail!(
-                        "--effort conflicts with native effort arguments in recorded extra; pass --override-extra to replace them"
-                    );
-                }
-                None
-            };
-            Ok(AttemptOverrides { effort: overrides.effort, time_limit_seconds: overrides.time_limit, extra })
+            }
+            Some(extra)
         }
-        Executor::Agy => bail!("agy does not support resume; dispatch a new run"),
-    }
+        None => {
+            if executor == Executor::Codex
+                && effort.is_some()
+                && codex_config_assignments(&run.extra).any(|(key, _)| key == "model_reasoning_effort")
+            {
+                bail!(
+                    "--effort conflicts with native effort arguments in recorded extra; pass --override-extra to replace them"
+                );
+            }
+            None
+        }
+    };
+    Ok(AttemptOverrides { effort, time_limit_seconds: overrides.time_limit, extra })
+}
+
+/// A request id that already owns this attempt fixes its brief bytes and its resume overrides;
+/// anything else would silently rewrite the input of a request the caller may still be recording.
+fn check_reserved_attempt(
+    run: &Run,
+    dir: &Path,
+    attempt: NonZeroU32,
+    contents: &[u8],
+    resolved: &AttemptOverrides,
+    request_id: Option<&str>,
+) -> Result<()> {
+    let reservation = match request_id {
+        Some(id) => format!("request id {id:?} already owns attempt {attempt}"),
+        None => format!("input for attempt {attempt} is reserved by a request id"),
+    };
+    ensure!(
+        std::fs::read(dir.join(format!("input{attempt}.md"))).ok().as_deref() == Some(contents),
+        "{reservation} with different brief bytes"
+    );
+    let recorded = run.attempt_overrides.get(&attempt).cloned().unwrap_or_default();
+    ensure!(recorded == *resolved, "{reservation} with different resume overrides");
+    Ok(())
 }
 
 pub fn resume(
@@ -449,16 +487,7 @@ pub fn resume_with_source(
     let contents = std::fs::read(delta)?;
     if let Some(attempt) = replay_attempt {
         // Known request: a replay returns the recorded run without another launch.
-        let input = store.dir.join(format!("input{attempt}.md"));
-        ensure!(
-            std::fs::read(&input).ok().as_deref() == Some(contents.as_slice()),
-            "request id {request_id:?} already owns attempt {attempt} with different brief bytes"
-        );
-        let recorded_overrides = run.attempt_overrides.get(&attempt).cloned().unwrap_or_default();
-        ensure!(
-            recorded_overrides == resolved_overrides,
-            "request id {request_id:?} already owns attempt {attempt} with different resume overrides"
-        );
+        check_reserved_attempt(run, &store.dir, attempt, &contents, &resolved_overrides, request_id)?;
         return Ok(observe_until(run, Some(store), None, source));
     }
     crate::isolation::require_dispatch_allowed(
@@ -468,8 +497,8 @@ pub fn resume_with_source(
     )?;
     ensure!(!contents.is_empty(), "delta brief missing or empty");
     let dir = &store.dir;
-    let (native, attempt) = if let Launch::PendingResume { previous, attempt, error } = &run.launch
-        && (error.is_some() || matches!(previous, Native::Claude(_)))
+    let (native, attempt) = if let Launch::PendingResume { previous, attempt, .. } = &run.launch
+        && (run.launch.pending_error().is_some() || matches!(previous, Native::Claude(_)))
     {
         let (previous, attempt) = (previous.clone(), *attempt);
         if request_id.is_some() && run.request_attempts.values().any(|a| *a == attempt) {
@@ -495,15 +524,9 @@ pub fn resume_with_source(
                     id == native.process().1,
                     UnknownError(UnknownCause::IdentityMismatch, "resume identity changed".into())
                 );
-                match native {
-                    ScriptNative::Codex { thread_id, .. } => {
-                        scripts::codex_resume_started(run, dir, thread_id, pid)?;
-                    }
-                    ScriptNative::Vibe { session_id, .. } => {
-                        scripts::check_vibe_resume_session(run, dir, session_id, pid)?;
-                    }
-                    ScriptNative::Agy { .. } => {}
-                }
+                // This branch only retries a settled attempt, so an unconfirmed opening event
+                // cannot be this resume's identity evidence; a conflicting one still refuses.
+                scripts::resume_identity_landed(run, dir, native, pid)?;
             }
         }
         (previous, attempt)
@@ -519,18 +542,10 @@ pub fn resume_with_source(
         }
         (native.clone(), run.attempt.checked_add(1).ok_or_else(|| anyhow::anyhow!("attempt overflow"))?)
     };
-    let delta = dir.join(format!("input{attempt}.md"));
     if run.request_attempts.values().any(|a| *a == attempt) {
-        ensure!(
-            std::fs::read(&delta).ok().as_deref() == Some(contents.as_slice()),
-            "input for attempt {attempt} is reserved by a request id with different content"
-        );
-        let recorded_overrides = run.attempt_overrides.get(&attempt).cloned().unwrap_or_default();
-        ensure!(
-            recorded_overrides == resolved_overrides,
-            "attempt {attempt} is reserved by a request id with different resume overrides"
-        );
+        check_reserved_attempt(run, dir, attempt, &contents, &resolved_overrides, None)?;
     }
+    let delta = dir.join(format!("input{attempt}.md"));
     crate::store::atomic(&delta, &contents)?;
     if let Some(id) = request_id {
         run.request_attempts.insert(id.to_owned(), attempt);
@@ -549,7 +564,8 @@ pub fn resume_with_source(
     launch_with_source(run, LaunchPhase::Resume { previous: &native, delta: &delta }, store, source)?;
     let observed = observe_until(run, Some(store), None, source);
     // The stream can gain its opening event between the launch gate and observation.
-    if matches!(native, Native::Script(ScriptNative::Codex { .. }))
+    if let Native::Script(previous) = &native
+        && scripts::resume_identity_recorded(previous)
         && matches!(run.launch, Launch::PendingResume { .. })
         && matches!(observed.cause(), Some(UnknownCause::IdentityMismatch))
     {
@@ -608,10 +624,7 @@ fn classify_failure(run: &Run, dir: &Path, mut observed: Observation) -> Observa
     if !matches!(observed.state(), State::Failed | State::Stopped) {
         return observed;
     }
-    let suffix = match run.launch_attempt().get() {
-        1 => String::new(),
-        attempt => attempt.to_string(),
-    };
+    let suffix = attempt_suffix(run.launch_attempt());
     let detail = crate::failure::classify(&run.launch, dir, &suffix, observed.state(), observed.evidence());
     observed.record_failure(detail);
     observed

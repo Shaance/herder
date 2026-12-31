@@ -24,7 +24,7 @@ CONSTANTS
 None == "none"
 
 \* Run.launch, reduced to what require_available and protected_completion read
-\* (src/domain.rs:432-461, src/guard.rs:269-283):
+\* (src/domain.rs:429-481, src/guard.rs:269-283):
 \*   idle      not dispatched yet
 \*   starting  Launch::Starting, the Codex identity is not confirmed yet
 \*   working   Launch::Launched with Intent::Running
@@ -36,14 +36,14 @@ Live     == {"starting", "working", "resuming"}
 Settled  == {"finished", "ended"}
 Verdicts == {"pass", "fail"}
 
-\* Run.protected_verification (src/domain.rs:619, src/domain.rs:525-531).
+\* Run.protected_verification (src/domain.rs:644, src/domain.rs:544-550).
 NoReceipt == [attempt |-> 0, verdict |-> "none"]
 Receipts  == {NoReceipt} \cup [attempt : 1..MaxAttempt, verdict : Verdicts]
 
 VARIABLES
     owner,     \* writers/<sha256(checkout)>.owner: a run id, or None
     worker,    \* Run.launch of each run, as above
-    attempt,   \* Run.attempt: the last confirmed attempt (src/domain.rs:666-667)
+    attempt,   \* Run.attempt: the last confirmed attempt (src/domain.rs:692)
     receipt,   \* Run.protected_verification of each run
     verifier,  \* run whose run lock `herder verify` holds after releasing the slot
                \* (src/guard.rs:230-265), or None
@@ -59,7 +59,7 @@ TypeOK ==
     /\ verifier \in Runs \cup {None}
     /\ accepted \in [Runs -> Receipts]
 
-\* Run::launch_attempt (src/domain.rs:660-665): a pending resume already names
+\* Run::launch_attempt (src/domain.rs:685-690): a pending resume already names
 \* the next attempt, while Run.attempt stays on the last confirmed one.
 LaunchAttempt(r) == IF worker[r] = "resuming" THEN attempt[r] + 1 ELSE attempt[r]
 
@@ -88,7 +88,7 @@ Init ==
 \* lock it checks availability, publishes the run and assigns the owner; it
 \* holds the new run's lock through launch_staged, so nobody observes the run
 \* before the launch outcome is saved (Starting, Launched, or Failed via
-\* src/runs.rs:87).
+\* src/runs.rs:83).
 Dispatch(r) ==
     /\ worker[r] = "idle"
     /\ CheckoutAvailable
@@ -96,7 +96,7 @@ Dispatch(r) ==
     /\ \E w \in {"starting", "working", "ended"} : worker' = [worker EXCEPT ![r] = w]
     /\ UNCHANGED <<attempt, receipt, verifier, accepted>>
 
-\* An observation confirms the Codex identity (src/runs.rs:270, src/domain.rs:666-675).
+\* An observation confirms the Codex identity (src/runs.rs:263, src/domain.rs:691-705).
 \* For a pending resume this is also when Run.attempt moves to the new attempt.
 WorkerConfirmed(r) ==
     /\ worker[r] \in {"starting", "resuming"}
@@ -105,7 +105,7 @@ WorkerConfirmed(r) ==
     /\ UNCHANGED <<owner, receipt, verifier, accepted>>
 
 \* The Codex worker exits: with turn.completed, or failed, or stopped by
-\* `herder stop` (src/runs.rs:302-365).
+\* `herder stop` (src/runs.rs:295-358).
 WorkerFinishes(r) ==
     /\ worker[r] = "working"
     /\ worker' = [worker EXCEPT ![r] = "finished"]
@@ -116,13 +116,13 @@ WorkerEnds(r) ==
     /\ worker' = [worker EXCEPT ![r] = "ended"]
     /\ UNCHANGED <<owner, attempt, receipt, verifier, accepted>>
 
-\* `herder resume` on a settled run (src/runs.rs:430-559): it records
+\* `herder resume` on a settled run (src/runs.rs:468-575): it records
 \* Launch::PendingResume with attempt + 1 and keeps Run.attempt until the new
 \* identity is confirmed.  Every run here is protected, and resume_with_source
 \* refuses a protected run unless it replays a recorded request id, which
-\* returns without launching (src/runs.rs:445-448), so this step never happens.
+\* returns without launching (src/runs.rs:483-486), so this step never happens.
 Resume(r) ==
-    /\ FALSE                                                \* runs.rs:445-448
+    /\ FALSE                                                \* runs.rs:483-486
     /\ worker[r] \in Settled
     /\ verifier # r
     /\ attempt[r] < MaxAttempt

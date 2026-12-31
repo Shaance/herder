@@ -1,10 +1,11 @@
 use super::{
-    CLI_PROTOCOL_ERROR, Companion, INCOMPLETE_LOOKUP, ResolvedRoute,
+    CLI_PROTOCOL_ERROR, Companion, Envelope, INCOMPLETE_LOOKUP, ResolvedRoute,
     checkout::{CheckoutMismatch, matches_checkout_root},
     ids, validate_label,
 };
 use crate::DelegateArgs;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{ffi::OsStr, io::Write, path::Path};
 
@@ -99,75 +100,206 @@ impl Companion {
             "Herder dispatch reply is uncertain. Use status with the original goal and name and do not repeat the launch"
         };
         let reply = self.cli(repo, &cli_args).context(recovery)?;
-
-        let run_id = reply.data["run_id"].as_str();
-        if !reply.ok && reply.data["outcome"] == "checkout_busy" {
-            let error = if run_id.is_some() {
-                "Another guarded work order owns this checkout. Check its status and verify it once it finishes"
-            } else {
-                "This checkout has an unresolved guarded work order. Inspect the checkout with the Herder CLI"
-            };
-            return Ok(json!({
-                "outcome": "checkout_busy", "run_id": null, "owner_run_id": run_id,
-                "error": error,
-            }));
-        }
-        if !reply.ok && run_id.is_none() && reply.data["outcome"] == "checkout_mismatch" {
-            let reason: CheckoutMismatch =
-                serde_json::from_value(reply.data["reason"].clone()).map_err(|_| CLI_PROTOCOL_ERROR)?;
-            let mut result = reason.response();
-            result["executor"] = json!(route.executor.as_str());
-            result["model"] = json!(route.model);
-            result["effort"] = json!(route.effort);
-            return Ok(result);
-        }
-        if !reply.ok && run_id.is_none() && reply.data["outcome"] == "isolated_repo" {
-            let executor = reply.data["executor"].as_str().ok_or(CLI_PROTOCOL_ERROR)?;
-            let matched = reply.data["matched"].as_str().ok_or(CLI_PROTOCOL_ERROR)?;
-            let remedy = if executor == "claude" {
-                "list the designated gateway in the config's claudeGateways or use vibe or codex"
-            } else {
-                "use vibe or codex"
-            };
-            return Ok(json!({
-                "outcome": "isolated_repo",
-                "run_id": null,
-                "repo": repo,
-                "executor": executor,
-                "model": route.model,
-                "effort": route.effort,
-                "matched": matched,
-                "error": format!("Executor {executor} is not allowed for this checkout: it matches {matched}; {remedy}"),
-            }));
-        }
-        let (outcome, error) = match (reply.ok, run_id, reply.data["outcome"].as_str()) {
-            (true, Some(_), Some("replayed")) => ("replayed", None),
-            (false, None, Some("request_conflict")) => {
-                ("request_conflict", Some("This request_id is already used for different dispatch contents"))
-            }
-            (true, Some(_), _) => (
-                match reply.data["run"]["launch"]["state"].as_str() {
-                    Some("launched") => "launched",
-                    Some("starting") => "starting",
-                    _ => "recorded",
-                },
-                None,
-            ),
-            (false, Some(_), _) => {
-                ("launch_failed", Some(reply.data["launch_error"].as_str().unwrap_or_else(|| reply.diagnostic())))
-            }
-            (false, None, _) => ("rejected", Some(reply.diagnostic())),
-            (true, None, _) => ("uncertain", Some(recovery)),
+        // The three outcomes that describe a dispatch attempt rather than a refusal share one shape.
+        let recorded = |run_id: Option<String>, outcome: &str, error: Option<&str>| {
+            json!({
+                "outcome": outcome, "run_id": run_id, "repo": repo,
+                "executor": route.executor.as_str(), "model": route.model, "effort": route.effort, "error": error,
+            })
         };
-        Ok(json!({
-            "outcome": outcome,
-            "run_id": run_id,
-            "repo": repo,
-            "executor": route.executor.as_str(),
-            "model": route.model,
-            "effort": route.effort,
-            "error": error,
-        }))
+        Ok(match reply.dispatch_outcome(recovery)? {
+            DispatchOutcome::Refused(denial) => match denial {
+                Denial::CheckoutBusy { run_id } => {
+                    let error = if run_id.is_some() {
+                        "Another guarded work order owns this checkout. Check its status and verify it once it finishes"
+                    } else {
+                        "This checkout has an unresolved guarded work order. Inspect the checkout with the Herder CLI"
+                    };
+                    json!({ "outcome": "checkout_busy", "run_id": null, "owner_run_id": run_id, "error": error })
+                }
+                Denial::CheckoutMismatch { reason } => {
+                    let mut result = reason.response();
+                    result["executor"] = json!(route.executor.as_str());
+                    result["model"] = json!(route.model);
+                    result["effort"] = json!(route.effort);
+                    result
+                }
+                Denial::IsolatedRepo { executor, matched } => {
+                    let remedy = if executor == "claude" {
+                        "list the designated gateway in the config's claudeGateways or use vibe or codex"
+                    } else {
+                        "use vibe or codex"
+                    };
+                    json!({
+                        "outcome": "isolated_repo",
+                        "run_id": null,
+                        "repo": repo,
+                        "executor": executor,
+                        "model": route.model,
+                        "effort": route.effort,
+                        "matched": matched,
+                        "error": format!(
+                            "Executor {executor} is not allowed for this checkout: it matches {matched}; {remedy}"
+                        ),
+                    })
+                }
+                Denial::RequestConflict => recorded(
+                    None,
+                    "request_conflict",
+                    Some("This request_id is already used for different dispatch contents"),
+                ),
+            },
+            DispatchOutcome::Run { run_id, outcome, error } => recorded(run_id, outcome.as_str(), error.as_deref()),
+        })
+    }
+}
+
+/// What one dispatch reply means. The CLI's reply decides exactly one of these, so no arm has to
+/// re-read raw JSON in case order.
+enum DispatchOutcome {
+    /// The dispatch did not record a run; the denial itself names what refused it.
+    Refused(Denial),
+    Run {
+        run_id: Option<String>,
+        outcome: RunOutcome,
+        error: Option<String>,
+    },
+}
+
+enum RunOutcome {
+    Replayed,
+    Recorded(LaunchPhase),
+    LaunchFailed,
+    Rejected,
+    Uncertain,
+}
+
+impl RunOutcome {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Replayed => "replayed",
+            Self::Recorded(phase) => phase.as_str(),
+            Self::LaunchFailed => "launch_failed",
+            Self::Rejected => "rejected",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+/// How far a recorded run's launch got, as the CLI reports it under `run.launch.state`.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LaunchPhase {
+    Launched,
+    Starting,
+    /// Any state that already owns a published record, such as a pending resume, and the state
+    /// an older CLI omits.
+    #[default]
+    #[serde(other)]
+    Recorded,
+}
+
+impl LaunchPhase {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Launched => "launched",
+            Self::Starting => "starting",
+            Self::Recorded => "recorded",
+        }
+    }
+}
+
+/// The dispatch reply `data`, parsed once: every outcome the CLI can report has one shape here,
+/// and an unrecognised one fails closed instead of being coerced by arm order.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DispatchData {
+    Denied(Denial),
+    Run {
+        run_id: String,
+        #[serde(default)]
+        outcome: Option<RecordedOutcome>,
+        #[serde(default)]
+        launch_error: Option<String>,
+        #[serde(default)]
+        run: Option<PublishedRun>,
+    },
+    /// A refusal the CLI reports as a bare message, with no outcome tag to classify.
+    Message {
+        message: String,
+    },
+    Absent,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum Denial {
+    CheckoutBusy {
+        #[serde(default)]
+        run_id: Option<String>,
+    },
+    CheckoutMismatch {
+        reason: CheckoutMismatch,
+    },
+    IsolatedRepo {
+        executor: String,
+        matched: String,
+    },
+    RequestConflict,
+}
+
+/// `replayed` is the only outcome carried beside a run id: any other value would describe a state
+/// this classification has no branch for.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RecordedOutcome {
+    Replayed,
+}
+
+#[derive(Deserialize)]
+struct PublishedRun {
+    launch: LaunchState,
+}
+
+#[derive(Deserialize)]
+struct LaunchState {
+    #[serde(default)]
+    state: Option<LaunchPhase>,
+}
+
+impl Envelope {
+    fn dispatch_outcome(&self, recovery: &str) -> Result<DispatchOutcome> {
+        let data: DispatchData = serde_json::from_value(self.data.clone()).map_err(|_| CLI_PROTOCOL_ERROR)?;
+        Ok(match (self.ok, data) {
+            // A refused dispatch names its refusal and carries no published run.
+            (false, DispatchData::Denied(denial)) => DispatchOutcome::Refused(denial),
+            // A successful reply that still reports a refusal contradicts itself.
+            (true, DispatchData::Denied(_)) => bail!(CLI_PROTOCOL_ERROR),
+            (true, DispatchData::Run { run_id, outcome: Some(RecordedOutcome::Replayed), .. }) => {
+                DispatchOutcome::Run { run_id: Some(run_id), outcome: RunOutcome::Replayed, error: None }
+            }
+            (true, DispatchData::Run { run_id, run, .. }) => {
+                let phase = run.and_then(|run| run.launch.state).unwrap_or_default();
+                DispatchOutcome::Run { run_id: Some(run_id), outcome: RunOutcome::Recorded(phase), error: None }
+            }
+            (false, DispatchData::Run { run_id, launch_error, .. }) => DispatchOutcome::Run {
+                run_id: Some(run_id),
+                outcome: RunOutcome::LaunchFailed,
+                error: Some(launch_error.unwrap_or_else(|| self.diagnostic().to_owned())),
+            },
+            (false, DispatchData::Message { message }) => {
+                DispatchOutcome::Run { run_id: None, outcome: RunOutcome::Rejected, error: Some(message) }
+            }
+            (true, DispatchData::Message { .. }) => bail!(CLI_PROTOCOL_ERROR),
+            (false, DispatchData::Absent) => DispatchOutcome::Run {
+                run_id: None,
+                outcome: RunOutcome::Rejected,
+                error: Some(self.diagnostic().to_owned()),
+            },
+            (true, DispatchData::Absent) => {
+                DispatchOutcome::Run { run_id: None, outcome: RunOutcome::Uncertain, error: Some(recovery.to_owned()) }
+            }
+        })
     }
 }
 

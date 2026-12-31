@@ -363,6 +363,19 @@ fn resume_rejects_unsupported_overrides_on_claude_and_vibe_and_passes_vibe_time_
     let vibe_resume = fs::read_to_string(f.state.join("resume-args")).unwrap();
     assert!(vibe_resume.contains("--time-limit\n60\n--max-turns\n5\n"), "{vibe_resume}");
 
+    // A Vibe review resume passes its extra verbatim: the read-only sandbox is a Codex rule.
+    let review_id = f.dispatch("vibe", &["--mode", "review"], 0)["data"]["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(f.record(&review_id)["extra"], json!([]), "{}", f.record(&review_id));
+    f.status("exited", "COMPLETED");
+    f.call(
+        &["resume", &review_id, "--brief", brief.to_str().unwrap(), "--override-extra", "--", "--max-turns", "5"],
+        0,
+    );
+    let review_resume = fs::read_to_string(f.state.join("resume-args")).unwrap();
+    assert!(review_resume.contains("--max-turns\n5\n"), "{review_resume}");
+    assert!(!review_resume.contains("--sandbox"), "{review_resume}");
+    assert_eq!(f.record(&review_id)["attempt_overrides"]["2"]["extra"], json!(["--max-turns", "5"]));
+
     // Claude rejects --effort and --override-extra on resume, but accepts --time-limit without passing flags to claude.
     let claude_id = f.launch("claude");
     f.agents("idle", "done", "native-session");
