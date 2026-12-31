@@ -53,12 +53,21 @@ pub(crate) struct Report {
     pub errors: Vec<String>,
 }
 
-/// One planned removal. `session` marks a `vibe-sessions/unified/<id>` store, which the
-/// report counts separately from checkpoint and log deletions inside a run directory.
-struct Removal {
-    path: PathBuf,
-    dir: bool,
-    session: bool,
+/// One planned removal: the variant owns the syscall and which report counter moves, so neither
+/// a file that counts as a session nor a directory that does is representable.
+enum Removal {
+    /// A `vibe-sessions/unified/<id>` store, counted apart from run-directory deletions.
+    Session(PathBuf),
+    Dir(PathBuf),
+    File(PathBuf),
+}
+
+impl Removal {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Session(path) | Self::Dir(path) | Self::File(path) => path,
+        }
+    }
 }
 
 /// Why a candidate was left alone.
@@ -166,7 +175,7 @@ impl Gc<'_> {
         // Lifecycle lock first, then run.lock; declaration order makes run.lock drop first.
         let _lifecycle = match loaded.launch.target().executor() == Executor::Claude {
             true if dry => {
-                if lock_held(&dir, "claude-worker.lock") {
+                if lock_held(&dir, "claude-worker.lock", false) {
                     return self.gate(Gate::Live);
                 }
                 None
@@ -179,7 +188,7 @@ impl Gc<'_> {
         };
         // A dry run probes the lock files a real pass would hold, without creating any.
         let locked = if dry {
-            if lock_held(&dir, "run.lock") {
+            if lock_held(&dir, "run.lock", false) {
                 return self.gate(Gate::Live);
             }
             None
@@ -217,7 +226,7 @@ impl Gc<'_> {
         if self.options.prune_runs { self.prune(&dir, &run) } else { self.compact(&dir, &run, state) }
     }
 
-    /// Count a skipped candidate.
+    /// Count a skipped candidate; `Ok(())` so a guard clause stays a one-line early return.
     fn gate(&mut self, gate: Gate) -> Result<()> {
         match gate {
             Gate::Live => self.report.skipped_live += 1,
@@ -241,7 +250,7 @@ impl Gc<'_> {
             fs::rename(dir, &hidden).with_context(|| format!("hide {}", dir.display()))?;
             hidden
         };
-        self.reclaim(Removal { path, dir: true, session: false })?;
+        self.reclaim(Removal::Dir(path))?;
         self.report.runs_pruned += 1;
         self.pruned.insert(run.id.clone());
         Ok(())
@@ -270,16 +279,16 @@ impl Gc<'_> {
                     && (settled(number) || usage::export_readable(dir, number))
                     && fs::symlink_metadata(&session).is_ok_and(|meta| meta.is_dir())
                 {
-                    removals.push(Removal { path: session, dir: true, session: false });
+                    removals.push(Removal::Dir(session));
                 }
             } else if state == State::Finished && entry.file_type()?.is_file() && is_stderr_log(&name) {
-                removals.push(Removal { path, dir: false, session: false });
+                removals.push(Removal::File(path));
             }
         }
         let brief = dir.join("brief.md");
         let input = dir.join("input.md");
         if run.brief != brief && regular(&brief) && regular(&input) && same_contents(&brief, &input) {
-            removals.push(Removal { path: brief, dir: false, session: false });
+            removals.push(Removal::File(brief));
         }
         if removals.is_empty() {
             return Ok(());
@@ -293,12 +302,14 @@ impl Gc<'_> {
 
     /// Reclaim one planned path, counting its bytes; a dry run only counts.
     fn reclaim(&mut self, removal: Removal) -> Result<()> {
-        let bytes = tree_bytes(&removal.path);
+        let path = removal.path();
+        let bytes = tree_bytes(path);
         if !self.options.dry_run {
-            let removed = if removal.dir { fs::remove_dir_all(&removal.path) } else { fs::remove_file(&removal.path) };
-            removed.with_context(|| format!("remove {}", removal.path.display()))?;
+            let removed =
+                if matches!(removal, Removal::File(_)) { fs::remove_file(path) } else { fs::remove_dir_all(path) };
+            removed.with_context(|| format!("remove {}", path.display()))?;
         }
-        if removal.session {
+        if matches!(removal, Removal::Session(_)) {
             self.report.sessions_pruned += 1;
         }
         self.report.bytes_reclaimed += bytes;
@@ -338,7 +349,6 @@ impl Gc<'_> {
         let owners = self.session_owners()?;
         let floor =
             if self.options.force { self.options.older_than } else { self.options.older_than.max(MIN_ORPHAN_AGE) };
-        let now = SystemTime::now();
         for entry in entries(&unified)? {
             if !entry.file_type()?.is_dir() {
                 continue;
@@ -350,7 +360,7 @@ impl Gc<'_> {
             let settled = fs::symlink_metadata(entry.path())
                 .and_then(|meta| meta.modified())
                 .ok()
-                .and_then(|at| now.duration_since(at).ok())
+                .and_then(|at| SystemTime::now().duration_since(at).ok())
                 .is_some_and(|age| age >= floor);
             if !settled {
                 continue;
@@ -359,7 +369,7 @@ impl Gc<'_> {
             if retained {
                 continue;
             }
-            self.reclaim(Removal { path: entry.path(), dir: true, session: true })?;
+            self.reclaim(Removal::Session(entry.path()))?;
         }
         Ok(())
     }
@@ -369,7 +379,6 @@ impl Gc<'_> {
         let runs = self.store.root().join("runs");
         let floor =
             if self.options.force { self.options.older_than } else { self.options.older_than.max(MIN_ORPHAN_AGE) };
-        let now = SystemTime::now();
         for entry in entries(&self.store.root().join("requests"))? {
             let path = entry.path();
             if path.extension().is_none_or(|extension| extension != "json") {
@@ -390,27 +399,29 @@ impl Gc<'_> {
                 let settled = fs::symlink_metadata(&path)
                     .and_then(|meta| meta.modified())
                     .ok()
-                    .and_then(|at| now.duration_since(at).ok())
+                    .and_then(|at| SystemTime::now().duration_since(at).ok())
                     .is_some_and(|age| age >= floor);
                 if !settled {
                     continue;
                 }
             }
-            self.reclaim(Removal { path, dir: false, session: false })?;
+            self.reclaim(Removal::File(path))?;
             self.report.requests_pruned += 1;
         }
         Ok(())
     }
 }
 
-/// True when another process holds the lock file at `dir/name`; creates nothing.
-fn lock_held(dir: &Path, name: &str) -> bool {
+/// True when another process holds the lock at `path`; creates nothing. `shared` probes the way
+/// a reader would, which conflicts with any holder. A metadata error that is not absence counts
+/// as held, so an unreadable lock never reads as free.
+fn lock_held(dir: &Path, name: &str, shared: bool) -> bool {
     let path = dir.join(name);
     let Ok(file) = fs::File::open(&path) else {
         return !matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == ErrorKind::NotFound);
     };
     // An exclusive probe conflicts with the shared holders readers take as well as writers.
-    file.try_lock().is_err()
+    if shared { file.try_lock_shared().is_err() } else { file.try_lock().is_err() }
 }
 
 /// Run ids named by protected writer slots or goal links; those runs are still in use. A record
@@ -474,11 +485,7 @@ fn session_file(dir: &Path) -> Option<String> {
 
 /// True when a live executor holds `vibe-sessions/active/<session>.lock`.
 fn session_locked(sessions: &Path, session: &str) -> bool {
-    let path = sessions.join("active").join(format!("{session}.lock"));
-    let Ok(file) = fs::File::open(&path) else {
-        return !matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == ErrorKind::NotFound);
-    };
-    file.try_lock_shared().is_err()
+    lock_held(&sessions.join("active"), &format!("{session}.lock"), true)
 }
 
 /// Attempt number of an `out<suffix>` directory; plain `out` is attempt 1.

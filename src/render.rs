@@ -1,6 +1,6 @@
 use crate::{
     doctor::CheckStatus,
-    domain::{AttemptUsage, Executor, FreshVerification, ObservedVerification, Run, State, Verdict},
+    domain::{AttemptUsage, Executor, FreshVerification, Observation, ObservedVerification, Run, State, Verdict},
     output::{CheckedLaunchVerification, LaunchOutcome, Launched, ListEntry, Output, RunDetail, Tail},
 };
 use anyhow::Result;
@@ -63,47 +63,59 @@ fn data(output: &Output) -> Value {
         Output::Launches { runs, error } => {
             json!({"runs":runs.iter().map(launch_data).collect::<Vec<_>>(),"error":error})
         }
-        Output::Run { run, observation, detail } => {
-            let report = match detail {
-                RunDetail::Report { path, content: Some(content) } => json!({"path":path,"content":content}),
-                RunDetail::Report { path, content: None } => json!({"path":path,"message":"no report yet"}),
-                _ => Value::Null,
-            };
-            let mut data = json!({
-                "run": run, "observation": observation, "observed_attempt": run.launch_attempt(), "report": report,
-            });
-            if matches!(detail, RunDetail::Status { .. }) {
-                data["verification"] = json!(run.observed_verification());
-            }
-            if let RunDetail::Status { progress, .. } = detail {
-                data["progress"] = json!(progress);
-            }
-            if let RunDetail::Verify(summary) = detail {
-                data["verification"] = json!(summary.verification);
-                data["changed_files"] = json!(summary.changed_files);
-            }
-            if let RunDetail::Status { tail: Some(tail), .. } = detail {
-                data["tail"] = match tail {
-                    Tail::Lines(view) => json!({
-                        "path": view.path,
-                        "lines": view.lines,
-                        "events": view.events,
-                        "hooks_hidden": view.hooks_hidden,
-                        "message": null,
-                    }),
-                    Tail::Unavailable(path, message) => {
-                        json!({"path":path,"lines":[],"events":[],"hooks_hidden":0,"message":message})
-                    }
-                    Tail::NoStream(message) => {
-                        json!({"path":null,"lines":[],"events":[],"hooks_hidden":0,"message":message})
-                    }
-                };
-            }
-            data
-        }
+        Output::Run { run, observation, detail } => run_data(run, observation, detail),
         Output::Gc(report) => json!(report),
         Output::Message(message) | Output::Rejection(message) => json!({"message":message}),
     }
+}
+
+/// One match on `detail` decides which keys exist, so two `RunDetail` shapes can never both
+/// contribute one.
+fn run_data(run: &Run, observation: &Observation, detail: &RunDetail) -> Value {
+    let mut data = json!({
+        "run": run,
+        "observation": observation,
+        "observed_attempt": run.launch_attempt(),
+        "report": match detail {
+            RunDetail::Report { path, content: Some(content) } => json!({"path": path, "content": content}),
+            RunDetail::Report { path, content: None } => json!({"path": path, "message": "no report yet"}),
+            _ => Value::Null,
+        },
+    });
+    match detail {
+        RunDetail::Status { progress, tail, .. } => {
+            data["verification"] = json!(run.observed_verification());
+            data["progress"] = json!(progress);
+            if let Some(tail) = tail {
+                data["tail"] = tail_data(tail);
+            }
+        }
+        RunDetail::Verify(summary) => {
+            data["verification"] = json!(summary.verification);
+            data["changed_files"] = json!(summary.changed_files);
+        }
+        RunDetail::Report { .. } | RunDetail::Stop | RunDetail::Resume | RunDetail::Clean { .. } => {}
+    }
+    data
+}
+
+/// The same five keys for every variant, empty where nothing was read.
+fn tail_data(tail: &Tail) -> Value {
+    let mut data = json!({"path": null, "lines": [], "events": [], "hooks_hidden": 0, "message": null});
+    match tail {
+        Tail::Lines(view) => {
+            data["path"] = json!(view.path);
+            data["lines"] = json!(view.lines);
+            data["events"] = json!(view.events);
+            data["hooks_hidden"] = json!(view.hooks_hidden);
+        }
+        Tail::Unavailable(path, message) => {
+            data["path"] = json!(path);
+            data["message"] = json!(message);
+        }
+        Tail::NoStream(message) => data["message"] = json!(message),
+    }
+    data
 }
 
 fn launch_data(Launched { run, outcome }: &Launched) -> Value {
@@ -439,6 +451,32 @@ fn terminal_run_row(run: &Run, state: State, verification: &ObservedVerification
     ]
 }
 
+/// The two columns whose cells carry a colour, by index: the state and the verdict.
+const STATE_COLUMN: usize = 4;
+const VERDICT_COLUMN: usize = 6;
+
+/// The ANSI colour for one cell: `-` is always dim, a state is coloured by its kind, and a
+/// verdict by pass or fail (with the `host ` prefix the protected acceptance carries).
+fn cell_code(index: usize, value: &str) -> &'static str {
+    if value == "-" {
+        return "2";
+    }
+    match index {
+        STATE_COLUMN => match value {
+            "failed" | "broken" => "31",
+            "starting" | "running" | "blocked" => "33",
+            "unknown" => "35",
+            _ => "",
+        },
+        VERDICT_COLUMN => match value {
+            "pass" | "host pass" => "32",
+            "fail" | "host fail" => "31",
+            _ => "2",
+        },
+        _ => "",
+    }
+}
+
 fn table(rows: &[[String; 9]], color: bool) -> String {
     let header = ["ID", "NAME", "GOAL", "EXECUTOR", "STATE", "ATTEMPT", "VERDICT", "MODEL", "EFFORT"];
     let mut widths = header.map(str::len);
@@ -457,25 +495,7 @@ fn table(rows: &[[String; 9]], color: bool) -> String {
     output.push('\n');
     for row in rows {
         for (index, value) in row.iter().enumerate() {
-            let code = if value == "-" {
-                "2"
-            } else if index == 4 {
-                match value.as_str() {
-                    "failed" | "broken" => "31",
-                    "starting" | "running" | "blocked" => "33",
-                    "unknown" => "35",
-                    _ => "",
-                }
-            } else if index == 6 {
-                match value.as_str() {
-                    "pass" | "host pass" => "32",
-                    "fail" | "host fail" => "31",
-                    _ => "2",
-                }
-            } else {
-                ""
-            };
-            output.push_str(&paint(value, code, color));
+            output.push_str(&paint(value, cell_code(index, value), color));
             if index < row.len() - 1 {
                 output.push_str(&" ".repeat(widths[index] - value.chars().count() + 2));
             }

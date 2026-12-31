@@ -8,11 +8,7 @@ use crate::{
     domain::{FailureClass, FailureDetail, Intent, Launch, State},
     text::single_line,
 };
-use std::fs::File;
-use std::{
-    io::{Read, Seek, SeekFrom},
-    path::Path,
-};
+use std::path::Path;
 
 const SUMMARY_LIMIT: usize = 200;
 const READ_BYTES: u64 = 64 * 1024;
@@ -331,15 +327,9 @@ fn parse_utc_stamp(stamp: &str) -> Option<i64> {
     Some(date.with_time(clock).assume_utc().unix_timestamp())
 }
 
+/// The newest 64 KiB of a plain-text log, kept verbatim: a cut first line is still stderr text.
 fn read_bounded(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    if len > READ_BYTES {
-        file.seek(SeekFrom::Start(len - READ_BYTES)).ok()?;
-    }
-    let mut bytes = Vec::new();
-    file.take(READ_BYTES).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Some(crate::tail::BoundedTail::read_text(path, READ_BYTES).ok()??.text().into_owned())
 }
 
 #[cfg(test)]

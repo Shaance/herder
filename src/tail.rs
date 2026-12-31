@@ -12,12 +12,27 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
+    time::SystemTime,
 };
 
 /// Bounded read: events streams grow to multi-MB; the structured tail only needs the newest window.
 const EVENT_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 const SUMMARY_LIMIT: usize = 240;
 const DETAIL_LIMIT: usize = 2048;
+
+fn one_line(text: &str) -> String {
+    single_line(text, SUMMARY_LIMIT)
+}
+
+/// A bounded detail, or None when there is no text to show.
+fn detail_of(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| bounded_detail(text, DETAIL_LIMIT))
+}
+
+/// The first non-empty trimmed line, if `text` has one.
+fn first_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +60,18 @@ pub struct TailEvent {
     pub duration_ms: Option<u64>,
 }
 
+/// One codex event row: codex events never carry a duration.
+fn codex_event(
+    ts: Option<String>,
+    kind: TailEventKind,
+    name: impl Into<String>,
+    summary: String,
+    detail: Option<String>,
+    status: Option<String>,
+) -> Option<Parsed> {
+    Some(Parsed::Event(TailEvent { ts, kind, name: name.into(), summary, detail, status, duration_ms: None }))
+}
+
 pub struct TailView {
     pub path: String,
     pub lines: Vec<String>,
@@ -58,41 +85,13 @@ pub struct TailView {
 /// meaningful events. The 2 MiB window is enough for the structured events, but raw `lines` always
 /// come from the full stream so a multi-MB log still returns every requested line.
 pub fn read(path: &Path, count: usize, executor: Executor) -> Result<TailView, String> {
-    let open = || {
-        File::open(path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                format!("tail: stream does not exist yet: {}", path.display())
-            } else {
-                format!("tail: cannot read {}: {error}", path.display())
-            }
-        })
-    };
-    let mut file = open()?;
-    let len = file.metadata().map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?.len();
-    let window_start = len.saturating_sub(EVENT_TAIL_BYTES);
-    let mut starts_at_line_boundary = window_start == 0;
-    if window_start > 0 {
-        // Read the preceding byte too so a window landing exactly after `\n` keeps its first record.
-        file.seek(SeekFrom::Start(window_start - 1))
-            .map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?;
-        let mut prev = [0u8; 1];
-        file.read_exact(&mut prev).map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?;
-        starts_at_line_boundary = prev[0] == b'\n';
-    }
-    let mut content = Vec::new();
-    file.take(EVENT_TAIL_BYTES)
-        .read_to_end(&mut content)
-        .map_err(|error| format!("tail: cannot read {}: {error}", path.display()))?;
-    // Drop the partial first line only when the window starts mid-record; if the entire 2 MiB
-    // window falls inside one unterminated record, clear it so `tail_lines` reads the full line.
-    if !starts_at_line_boundary {
-        if let Some(newline) = content.iter().position(|&b| b == b'\n') {
-            content.drain(..=newline);
-        } else {
-            content.clear();
-        }
-    }
-    let text = String::from_utf8_lossy(&content);
+    let window = BoundedTail::read(path, EVENT_TAIL_BYTES)
+        .map_err(|error| match error {
+            ReadError::Missing => format!("tail: stream does not exist yet: {}", path.display()),
+            ReadError::Io(error) => format!("tail: cannot read {}: {error}", path.display()),
+        })?
+        .unwrap_or_default();
+    let text = window.text();
     let raw: Vec<&str> = text.lines().collect();
     let mut meaningful = Vec::new();
     let mut hooks_hidden = 0usize;
@@ -105,8 +104,80 @@ pub fn read(path: &Path, count: usize, executor: Executor) -> Result<TailView, S
         }
     }
     let events = meaningful.split_off(meaningful.len().saturating_sub(count));
-    let lines = tail_lines(path, &raw, window_start, count)?;
+    let lines = tail_lines(path, &raw, window.window_start, count)?;
     Ok(TailView { path: path.display().to_string(), lines, events, hooks_hidden })
+}
+
+/// Why a bounded read produced nothing: the file is not there, or reading it failed.
+pub enum ReadError {
+    Missing,
+    Io(std::io::Error),
+}
+
+/// The newest `max_bytes` of a file. A window that starts mid-record drops that record; a window
+/// landing exactly after a `\n` keeps its first record.
+#[derive(Default)]
+pub struct BoundedTail {
+    content: Vec<u8>,
+    pub window_start: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl BoundedTail {
+    /// `Ok(None)` for an empty or non-regular file.
+    pub fn read(path: &Path, max_bytes: u64) -> Result<Option<Self>, ReadError> {
+        Self::window(path, max_bytes, true)
+    }
+
+    /// The same window for a plain-text log, where a cut leading line is still text.
+    pub fn read_text(path: &Path, max_bytes: u64) -> Result<Option<Self>, ReadError> {
+        Self::window(path, max_bytes, false)
+    }
+
+    fn window(path: &Path, max_bytes: u64, whole_records: bool) -> Result<Option<Self>, ReadError> {
+        let mut file = File::open(path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => ReadError::Missing,
+            _ => ReadError::Io(error),
+        })?;
+        let meta = file.metadata().map_err(ReadError::Io)?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Ok(None);
+        }
+        let window_start = meta.len().saturating_sub(max_bytes);
+        // Read the preceding byte too so a window landing exactly after `\n` keeps its first record.
+        let starts_at_line_boundary = if window_start == 0 {
+            true
+        } else {
+            file.seek(SeekFrom::Start(window_start - 1)).map_err(ReadError::Io)?;
+            let mut prev = [0u8; 1];
+            file.read_exact(&mut prev).map_err(ReadError::Io)?;
+            prev[0] == b'\n'
+        };
+        let mut content = Vec::new();
+        file.take(max_bytes).read_to_end(&mut content).map_err(ReadError::Io)?;
+        // Drop the partial first line only when the window starts mid-record; if the entire window
+        // falls inside one unterminated record, clear it so callers reading raw lines read the file.
+        if whole_records && !starts_at_line_boundary {
+            if let Some(newline) = content.iter().position(|&byte| byte == b'\n') {
+                content.drain(..=newline);
+            } else {
+                content.clear();
+            }
+        }
+        Ok(Some(Self { content, window_start, modified: meta.modified().ok() }))
+    }
+
+    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.content)
+    }
+
+    /// Each newline-terminated line in the window that parses as JSON, in order.
+    pub fn json_records(&self) -> impl Iterator<Item = Value> + '_ {
+        self.content
+            .split_inclusive(|&byte| byte == b'\n')
+            .filter(|line| line.ends_with(b"\n"))
+            .filter_map(|line| serde_json::from_slice(line).ok())
+    }
 }
 
 /// The newest `count` raw lines, 500-character capped. The 2 MiB window answers whenever it covers
@@ -206,7 +277,7 @@ fn parse_vibe(value: &Value) -> Option<Parsed> {
                 ts,
                 kind: if tool_kind == "todo" { TailEventKind::Todo } else { TailEventKind::Tool },
                 name,
-                summary: single_line(&summary, SUMMARY_LIMIT),
+                summary: one_line(&summary),
                 detail: tool_detail,
                 status,
                 duration_ms,
@@ -219,20 +290,14 @@ fn parse_vibe(value: &Value) -> Option<Parsed> {
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
                 .map(|text| text.to_owned())
-                .or_else(|| {
-                    value
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
-                        .map(|text| text.to_owned())
-                })
+                .or_else(|| value.get("text").and_then(Value::as_str).and_then(first_line).map(str::to_owned))
                 .unwrap_or_else(|| "thinking".into());
             let detail = value.get("text").and_then(Value::as_str).map(|text| bounded_detail(text, DETAIL_LIMIT));
             let event = TailEvent {
                 ts,
                 kind: TailEventKind::Think,
                 name: "thinking".into(),
-                summary: single_line(&summary, SUMMARY_LIMIT),
+                summary: one_line(&summary),
                 detail,
                 status: None,
                 duration_ms,
@@ -242,24 +307,19 @@ fn parse_vibe(value: &Value) -> Option<Parsed> {
         "message" => {
             let role = value.get("role").and_then(Value::as_str).unwrap_or("message");
             let text = message_text(value.get("content"));
-            let first = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or(role);
             let event = TailEvent {
                 ts,
                 kind: TailEventKind::Message,
                 name: role.to_owned(),
-                summary: single_line(first, SUMMARY_LIMIT),
-                detail: (!text.is_empty()).then(|| bounded_detail(&text, DETAIL_LIMIT)),
+                summary: one_line(first_line(&text).unwrap_or(role)),
+                detail: detail_of(&text),
                 status: None,
                 duration_ms,
             };
             Some(Parsed::Event(event))
         }
         "checkpoint" | "notice" => {
-            let message = value
-                .get("message")
-                .and_then(Value::as_str)
-                .map(|text| single_line(text, SUMMARY_LIMIT))
-                .unwrap_or_else(|| kind.to_owned());
+            let message = value.get("message").and_then(Value::as_str).map(one_line).unwrap_or_else(|| kind.to_owned());
             let name = value
                 .get("kind")
                 .and_then(Value::as_str)
@@ -305,161 +365,85 @@ fn parse_codex(value: &Value) -> Option<Parsed> {
     let kind = value.get("type").and_then(Value::as_str)?;
     let ts = timestamp(value);
     match kind {
-        "thread.started" => Some(Parsed::Event(TailEvent {
-            ts,
-            kind: TailEventKind::Lifecycle,
-            name: "thread_started".into(),
-            summary: "thread started".into(),
-            detail: None,
-            status: None,
-            duration_ms: None,
-        })),
-        "turn.started" | "turn.completed" | "turn.failed" => {
-            let name = kind.replace('.', "_");
-            let summary = match kind {
-                "turn.completed" => "turn completed".into(),
-                "turn.failed" => single_line(
-                    value.pointer("/error/message").and_then(Value::as_str).unwrap_or("turn failed"),
-                    SUMMARY_LIMIT,
-                ),
-                _ => "turn started".into(),
-            };
-            let status = (kind == "turn.failed").then(|| "error".into());
-            Some(Parsed::Event(TailEvent {
-                ts,
-                kind: TailEventKind::Lifecycle,
-                name,
-                summary,
-                detail: None,
-                status,
-                duration_ms: None,
-            }))
+        "thread.started" => {
+            codex_event(ts, TailEventKind::Lifecycle, "thread_started", "thread started".into(), None, None)
+        }
+        "turn.started" => codex_event(ts, TailEventKind::Lifecycle, "turn_started", "turn started".into(), None, None),
+        "turn.completed" => {
+            codex_event(ts, TailEventKind::Lifecycle, "turn_completed", "turn completed".into(), None, None)
+        }
+        "turn.failed" => {
+            let message = value.pointer("/error/message").and_then(Value::as_str).unwrap_or("turn failed");
+            codex_event(ts, TailEventKind::Lifecycle, "turn_failed", one_line(message), None, Some("error".into()))
         }
         "error" => {
-            let summary = single_line(value.get("message").and_then(Value::as_str).unwrap_or("error"), SUMMARY_LIMIT);
-            Some(Parsed::Event(TailEvent {
-                ts,
-                kind: TailEventKind::Error,
-                name: "error".into(),
-                summary,
-                detail: None,
-                status: Some("error".into()),
-                duration_ms: None,
-            }))
+            let message = value.get("message").and_then(Value::as_str).unwrap_or("error");
+            codex_event(ts, TailEventKind::Error, "error", one_line(message), None, Some("error".into()))
         }
         "item.started" | "item.updated" | "item.completed" => {
             let item = value.get("item")?;
             let item_kind = item.get("type").and_then(Value::as_str).unwrap_or("item");
-            let status = Some(if kind == "item.completed" { "ok".into() } else { "running".into() });
-            let event = match item_kind {
+            let status = Some(if kind == "item.completed" { "ok".to_owned() } else { "running".to_owned() });
+            match item_kind {
                 "command_execution" => {
                     let command = item.get("command").and_then(Value::as_str).unwrap_or("");
-                    let summary = if command.is_empty() {
-                        "command_execution".into()
-                    } else {
-                        single_line(command, SUMMARY_LIMIT)
-                    };
-                    let output = item
-                        .get("aggregated_output")
-                        .and_then(Value::as_str)
-                        .filter(|text| !text.is_empty())
-                        .map(|text| bounded_detail(text, DETAIL_LIMIT));
-                    let detail = match (&output, command.is_empty()) {
+                    let text = if command.is_empty() { "command_execution".to_owned() } else { one_line(command) };
+                    let output = item.get("aggregated_output").and_then(Value::as_str).filter(|text| !text.is_empty());
+                    let detail = match (output, command.is_empty()) {
                         (Some(output), false) => Some(bounded_detail(&format!("{command}\n{output}"), DETAIL_LIMIT)),
-                        (Some(output), true) => Some(output.clone()),
+                        (Some(output), true) => Some(bounded_detail(output, DETAIL_LIMIT)),
                         (None, false) => Some(bounded_detail(command, DETAIL_LIMIT)),
                         (None, true) => None,
                     };
                     let exit_failed = item.get("exit_code").and_then(Value::as_i64).is_some_and(|code| code != 0);
-                    let event_status = (exit_failed).then(|| "error".to_owned()).or(status);
-                    TailEvent {
+                    codex_event(
                         ts,
-                        kind: TailEventKind::Tool,
-                        name: "command".into(),
-                        summary,
+                        TailEventKind::Tool,
+                        "command",
+                        text,
                         detail,
-                        status: event_status,
-                        duration_ms: None,
-                    }
+                        exit_failed.then(|| "error".to_owned()).or(status),
+                    )
                 }
                 "mcp_tool_call" => {
                     let server = item.get("server").and_then(Value::as_str).unwrap_or("");
                     let tool = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
                     let label = if server.is_empty() { tool.to_owned() } else { format!("{server}.{tool}") };
-                    let args = item.get("arguments").filter(|value| !value.is_null()).map(Value::to_string);
-                    let detail = args.map(|args| bounded_detail(&args, DETAIL_LIMIT));
+                    let detail = item
+                        .get("arguments")
+                        .filter(|value| !value.is_null())
+                        .map(|args| bounded_detail(&args.to_string(), DETAIL_LIMIT));
                     let failed = item.get("error").is_some_and(|error| !error.is_null());
-                    TailEvent {
+                    codex_event(
                         ts,
-                        kind: TailEventKind::Tool,
-                        name: label.clone(),
-                        summary: single_line(&label, SUMMARY_LIMIT),
+                        TailEventKind::Tool,
+                        label.clone(),
+                        one_line(&label),
                         detail,
-                        status: failed.then(|| "error".to_owned()).or(status),
-                        duration_ms: None,
-                    }
+                        failed.then(|| "error".to_owned()).or(status),
+                    )
                 }
                 "tool_call" => {
                     let tool = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
-                    TailEvent {
-                        ts,
-                        kind: TailEventKind::Tool,
-                        name: tool.to_owned(),
-                        summary: single_line(tool, SUMMARY_LIMIT),
-                        detail: None,
-                        status,
-                        duration_ms: None,
-                    }
+                    codex_event(ts, TailEventKind::Tool, tool, one_line(tool), None, status)
                 }
-                "reasoning" => {
+                // A reasoning or agent message row: its first non-empty line is the summary and its
+                // whole text is the detail.
+                "reasoning" | "agent_message" => {
+                    let (kind, name, fallback) = if item_kind == "reasoning" {
+                        (TailEventKind::Think, "thinking", "thinking")
+                    } else {
+                        (TailEventKind::Message, "assistant", "assistant")
+                    };
                     let text = item.get("text").and_then(Value::as_str).unwrap_or("");
-                    let summary = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("thinking");
-                    TailEvent {
-                        ts,
-                        kind: TailEventKind::Think,
-                        name: "thinking".into(),
-                        summary: single_line(summary, SUMMARY_LIMIT),
-                        detail: (!text.is_empty()).then(|| bounded_detail(text, DETAIL_LIMIT)),
-                        status: None,
-                        duration_ms: None,
-                    }
-                }
-                "agent_message" => {
-                    let text = item.get("text").and_then(Value::as_str).unwrap_or("");
-                    let summary = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("assistant");
-                    TailEvent {
-                        ts,
-                        kind: TailEventKind::Message,
-                        name: "assistant".into(),
-                        summary: single_line(summary, SUMMARY_LIMIT),
-                        detail: (!text.is_empty()).then(|| bounded_detail(text, DETAIL_LIMIT)),
-                        status: None,
-                        duration_ms: None,
-                    }
+                    codex_event(ts, kind, name, one_line(first_line(text).unwrap_or(fallback)), detail_of(text), None)
                 }
                 "error" => {
                     let message = item.get("message").and_then(Value::as_str).unwrap_or("error");
-                    TailEvent {
-                        ts,
-                        kind: TailEventKind::Error,
-                        name: "error".into(),
-                        summary: single_line(message, SUMMARY_LIMIT),
-                        detail: None,
-                        status: Some("error".into()),
-                        duration_ms: None,
-                    }
+                    codex_event(ts, TailEventKind::Error, "error", one_line(message), None, Some("error".into()))
                 }
-                other => TailEvent {
-                    ts,
-                    kind: TailEventKind::Tool,
-                    name: other.to_owned(),
-                    summary: single_line(other, SUMMARY_LIMIT),
-                    detail: None,
-                    status,
-                    duration_ms: None,
-                },
-            };
-            Some(Parsed::Event(event))
+                other => codex_event(ts, TailEventKind::Tool, other, one_line(other), None, status),
+            }
         }
         _ => None,
     }
@@ -565,9 +549,12 @@ fn parse_agy(value: &Value) -> Option<Parsed> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let ok_status = status_text.is_some_and(|s| s.eq_ignore_ascii_case("success"));
-            let empty_success = ok_status && response.is_none();
-            let failed = error.is_some() || has_denied || !ok_status || empty_success;
+            // A successful result is one with an ok status, a response and no refusal or error;
+            // everything else reports an error, so one bool decides kind and status together.
+            let succeeded = status_text.is_some_and(|s| s.eq_ignore_ascii_case("success"))
+                && response.is_some()
+                && !has_denied
+                && error.is_none();
             let denied_summary = has_denied.then(|| {
                 if denied.is_empty() {
                     "denied actions".to_string()
@@ -577,8 +564,13 @@ fn parse_agy(value: &Value) -> Option<Parsed> {
             });
             let summary = error
                 .or(denied_summary.as_deref())
-                .or_else(|| empty_success.then_some("empty response"))
-                .or_else(|| response.and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty())))
+                .or_else(|| {
+                    (status_text.is_some_and(|s| s.eq_ignore_ascii_case("success"))
+                        && response.is_none()
+                        && !has_denied)
+                        .then_some("empty response")
+                })
+                .or_else(|| response.and_then(first_line))
                 .or(status_text)
                 .unwrap_or("result");
             let duration_ms = result
@@ -586,13 +578,18 @@ fn parse_agy(value: &Value) -> Option<Parsed> {
                 .and_then(Value::as_f64)
                 .filter(|secs| secs.is_finite() && *secs >= 0.0)
                 .map(|secs| (secs * 1000.0).round() as u64);
+            let (kind, status) = if succeeded {
+                (TailEventKind::Lifecycle, status_text.map(|_| "ok".to_owned()))
+            } else {
+                (TailEventKind::Error, Some("error".to_owned()))
+            };
             Some(Parsed::Event(TailEvent {
                 ts,
-                kind: if failed { TailEventKind::Error } else { TailEventKind::Lifecycle },
+                kind,
                 name: "result".into(),
-                summary: single_line(summary, SUMMARY_LIMIT),
+                summary: one_line(summary),
                 detail: response.or(denied_summary.as_deref()).map(|text| bounded_detail(text, DETAIL_LIMIT)),
-                status: if failed { Some("error".into()) } else { status_text.map(|_| "ok".into()) },
+                status,
                 duration_ms,
             }))
         }
@@ -611,8 +608,8 @@ fn parse_generic(value: &Value) -> Option<Parsed> {
         .get("message")
         .or_else(|| value.get("title"))
         .and_then(Value::as_str)
-        .map(|text| single_line(text, SUMMARY_LIMIT))
-        .unwrap_or_else(|| single_line(name, SUMMARY_LIMIT));
+        .map(one_line)
+        .unwrap_or_else(|| one_line(name));
     let ts = timestamp(value);
     Some(Parsed::Event(TailEvent {
         ts,
