@@ -6,6 +6,7 @@ description = "Local MCP server for Codex reviews and verified implementation wi
 repository = "https://github.com/Shaance/herder"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
+rust-version = "1.89"
 exclude = ["/tests"]
 keywords = ["mcp", "mcp-server", "claude-code", "codex", "code-review"]
 categories = ["development-tools", "command-line-utilities"]
@@ -24,10 +25,9 @@ rmcp = { version = "3.11.0", default-features = false, features = ["client", "tr
 
 [lints.clippy]
 # AI-agent guardrails: block debug leftovers, placeholder control flow, and lossy conversions
-# that an agent tends to reach for instead of fixing the shape of the data.
-# `allow_attributes` belongs here but five pre-existing `#[allow]` sites outside this change
-# (`src/handlers.rs`, `src/dispatch.rs`, `src/verify.rs`, `src/wait.rs`) must migrate to
-# `#[expect(..., reason = "...")]` first.
+# that an agent tends to reach for instead of fixing the shape of the data. `allow_attributes`
+# is denied here because `mcp/src` has no `#[allow]` site to migrate first.
+allow_attributes = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"

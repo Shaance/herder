@@ -228,8 +228,10 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-/// Call `f` for each well-formed JSON line. An absent file is fine; a line that reads corrupt
-/// fails the whole stream closed, naming one reason for every caller.
+/// Call `f` for each well-formed JSON line. An absent file is fine; a corrupt line fails the
+/// whole stream closed, naming one reason for every caller. A corrupt line does not stop the
+/// scan: the well-formed records after it are still reported to `f`, so a stream with a bad line
+/// keeps whatever its clean records prove.
 fn for_each_jsonl(path: &Path, mut f: impl FnMut(Value)) -> Result<(), &'static str> {
     const MALFORMED: &str = "malformed_usage_stream";
     let file = match fs::File::open(path) {
@@ -237,15 +239,16 @@ fn for_each_jsonl(path: &Path, mut f: impl FnMut(Value)) -> Result<(), &'static 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(MALFORMED),
     };
+    let mut corrupt = false;
     for line in std::io::BufReader::new(file).lines() {
         let Ok(line) = line else { return Err(MALFORMED) };
         match serde_json::from_str(line.trim()) {
             Ok(value) => f(value),
             Err(_) if line.trim().is_empty() => {}
-            Err(_) => return Err(MALFORMED),
+            Err(_) => corrupt = true,
         }
     }
-    Ok(())
+    if corrupt { Err(MALFORMED) } else { Ok(()) }
 }
 
 fn clean_cost(cost: Option<f64>) -> Option<f64> {
@@ -668,8 +671,8 @@ fn codex(ctx: &Ctx, native: Option<&Native>, home: &Path) -> AttemptUsage {
 /// What the attempt's own `events<N>.jsonl` proved about its turns.
 enum CodexStream {
     Complete(Totals),
-    /// Not final: `reason` keeps the entry partial and `bound` is the completed turns' sum, exact
-    /// only when `is_exact` holds.
+    /// Not final: `reason` keeps the entry partial, and `bound` is the completed turns' sum,
+    /// which is this attempt's own usage only when every completed turn was consistent (`exact`).
     Partial {
         bound: Option<Totals>,
         exact: bool,
@@ -1688,6 +1691,52 @@ mod tests {
         let usage = extract(&make_run(claude_launched(&profile), 1, CREATED), ONE, temp.path());
         assert_eq!(usage.source, "claude_transcript");
         assert_eq!(usage.input_tokens, Some(18 + 1000 + 50));
+        assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
+    }
+
+    #[test]
+    fn corrupt_line_is_reported_without_hiding_the_valid_records_after_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let native = codex_native();
+        // A leading corrupt line must not hide the completed turn below it, so the lower bound
+        // still reaches the entry that names the malformed stream.
+        write_jsonl(
+            &temp.path().join("events.jsonl"),
+            &[
+                json!({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 10}}),
+                json!({"type": "turn.failed"}),
+            ],
+        );
+        let path = temp.path().join("events.jsonl");
+        let body = format!("not json\n{}", std::fs::read_to_string(&path).unwrap());
+        std::fs::write(&path, body).unwrap();
+        let usage = codex(&ctx(temp.path(), 1, &[], CREATED), Some(&native), home.path());
+        assert_eq!(usage.source, "codex_events");
+        assert_eq!(usage.input_tokens, Some(100));
+        assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
+        // A mid-file corrupt line likewise keeps the Claude transcript entries after it.
+        let profile = temp.path().join("profile");
+        let transcript = profile.join("projects").join("-repo").join("sess-1.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(
+            &transcript,
+            format!(
+                "{}\nnot json\n{}\n",
+                json!({"type": "assistant", "message": {"id": "m1", "model": "m", "usage": {
+                    "input_tokens": 18, "output_tokens": 100,
+                    "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 50,
+                }}}),
+                json!({"type": "assistant", "message": {"id": "m2", "model": "m", "usage": {
+                    "input_tokens": 2, "output_tokens": 1,
+                    "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+                }}}),
+            ),
+        )
+        .unwrap();
+        let usage = extract(&make_run(claude_launched(&profile), 1, CREATED), ONE, temp.path());
+        assert_eq!(usage.source, "claude_transcript");
+        assert_eq!(usage.input_tokens, Some(18 + 1000 + 50 + 2));
         assert_eq!(usage.unknown_reason.as_deref(), Some("malformed_usage_stream"));
     }
 

@@ -136,17 +136,29 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("events.jsonl");
         let first = r#"{"type":"turn.started"}"#;
-        // The 256 KiB window lands exactly after the filler's `\n`, so `first` is a complete record.
-        let filler = "x".repeat((EVENT_TAIL_BYTES as usize) - 1);
-        std::fs::write(&path, format!("{filler}\n{first}\n")).unwrap();
+        // One 256 KiB window starting on `first`, preceded by an 11-byte prefix whose last byte is
+        // a newline. Reverting the preceding-byte check drops `first` as a partial line.
+        let head = format!("{}\n", "x".repeat(10));
+        let window = EVENT_TAIL_BYTES as usize;
+        let pad_body = window - first.len() - 2 * "\n".len() - r#"{"type":"pad","p":""}"#.len();
+        let pad = format!(r#"{{"type":"pad","p":"{}"}}"#, "y".repeat(pad_body));
+        let suffix = format!("{first}\n{pad}\n");
+        assert_eq!(suffix.len(), window, "the window must be exactly one 256 KiB read");
+        std::fs::write(&path, format!("{head}{suffix}")).unwrap();
+        let tail = event_tail(&path).expect("window reads");
+        assert_eq!(tail.window_start, head.len() as u64, "the window starts right after the newline");
+        let types: Vec<String> =
+            tail.json_records().filter_map(|event| event["type"].as_str().map(str::to_owned)).collect();
+        assert_eq!(types, vec!["turn.started", "pad"], "a record at the window start must survive");
+        // Without the newline before it the same window opens mid-record, so that line drops.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[head.len() - 1] = b'x';
+        std::fs::write(&path, bytes).unwrap();
         let types: Vec<String> = event_tail(&path)
-            .expect("window reads")
+            .unwrap()
             .json_records()
-            .map(|event| event["type"].as_str().unwrap().to_owned())
+            .filter_map(|event| event["type"].as_str().map(str::to_owned))
             .collect();
-        assert_eq!(types, vec!["turn.started"], "a complete first record must survive the window");
-        // A window starting mid-record drops only its partial leading line.
-        std::fs::write(&path, format!("{filler}x{first}\n")).unwrap();
-        assert_eq!(event_tail(&path).unwrap().json_records().count(), 0);
+        assert_eq!(types, vec!["pad"], "a window opening mid-record drops only its partial first line");
     }
 }

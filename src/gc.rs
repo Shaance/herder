@@ -349,6 +349,9 @@ impl Gc<'_> {
         let owners = self.session_owners()?;
         let floor =
             if self.options.force { self.options.older_than } else { self.options.older_than.max(MIN_ORPHAN_AGE) };
+        // One cutoff for the whole sweep: a store created after the ownership snapshot above must
+        // not become eligible because the clock moved while the sweep ran.
+        let now = SystemTime::now();
         for entry in entries(&unified)? {
             if !entry.file_type()?.is_dir() {
                 continue;
@@ -360,7 +363,7 @@ impl Gc<'_> {
             let settled = fs::symlink_metadata(entry.path())
                 .and_then(|meta| meta.modified())
                 .ok()
-                .and_then(|at| SystemTime::now().duration_since(at).ok())
+                .and_then(|at| now.duration_since(at).ok())
                 .is_some_and(|age| age >= floor);
             if !settled {
                 continue;
@@ -379,6 +382,7 @@ impl Gc<'_> {
         let runs = self.store.root().join("runs");
         let floor =
             if self.options.force { self.options.older_than } else { self.options.older_than.max(MIN_ORPHAN_AGE) };
+        let now = SystemTime::now();
         for entry in entries(&self.store.root().join("requests"))? {
             let path = entry.path();
             if path.extension().is_none_or(|extension| extension != "json") {
@@ -399,7 +403,7 @@ impl Gc<'_> {
                 let settled = fs::symlink_metadata(&path)
                     .and_then(|meta| meta.modified())
                     .ok()
-                    .and_then(|at| SystemTime::now().duration_since(at).ok())
+                    .and_then(|at| now.duration_since(at).ok())
                     .is_some_and(|age| age >= floor);
                 if !settled {
                     continue;
@@ -412,15 +416,15 @@ impl Gc<'_> {
     }
 }
 
-/// True when another process holds the lock at `path`; creates nothing. `shared` probes the way
-/// a reader would, which conflicts with any holder. A metadata error that is not absence counts
-/// as held, so an unreadable lock never reads as free.
+/// True when another process holds the lock at `dir/name`; creates nothing. `shared` probes as a
+/// reader does, so it conflicts only with an exclusive holder; the exclusive probe conflicts with
+/// any holder, reader or writer. A metadata error that is not absence counts as held, so an
+/// unreadable lock never reads as free.
 fn lock_held(dir: &Path, name: &str, shared: bool) -> bool {
     let path = dir.join(name);
     let Ok(file) = fs::File::open(&path) else {
         return !matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == ErrorKind::NotFound);
     };
-    // An exclusive probe conflicts with the shared holders readers take as well as writers.
     if shared { file.try_lock_shared().is_err() } else { file.try_lock().is_err() }
 }
 

@@ -124,7 +124,8 @@ pub struct BoundedTail {
 }
 
 impl BoundedTail {
-    /// `Ok(None)` for an empty or non-regular file.
+    /// `Ok(None)` for an empty file; a path that cannot be read as a file, a directory included,
+    /// is the `Err` of the read itself.
     pub fn read(path: &Path, max_bytes: u64) -> Result<Option<Self>, ReadError> {
         Self::window(path, max_bytes, true)
     }
@@ -140,12 +141,11 @@ impl BoundedTail {
             _ => ReadError::Io(error),
         })?;
         let meta = file.metadata().map_err(ReadError::Io)?;
-        if !meta.is_file() || meta.len() == 0 {
+        if meta.len() == 0 {
             return Ok(None);
         }
         let window_start = meta.len().saturating_sub(max_bytes);
-        // Read the preceding byte too so a window landing exactly after `\n` keeps its first record.
-        let starts_at_line_boundary = if window_start == 0 {
+        let starts_at_line_boundary = if !whole_records || window_start == 0 {
             true
         } else {
             file.seek(SeekFrom::Start(window_start - 1)).map_err(ReadError::Io)?;
@@ -153,6 +153,7 @@ impl BoundedTail {
             file.read_exact(&mut prev).map_err(ReadError::Io)?;
             prev[0] == b'\n'
         };
+        file.seek(SeekFrom::Start(window_start)).map_err(ReadError::Io)?;
         let mut content = Vec::new();
         file.take(max_bytes).read_to_end(&mut content).map_err(ReadError::Io)?;
         // Drop the partial first line only when the window starts mid-record; if the entire window
@@ -887,5 +888,14 @@ mod tests {
         assert_eq!(event.summary.chars().count(), SUMMARY_LIMIT);
         assert!(event.summary.ends_with('…'));
         assert!(view.lines.last().unwrap().contains("..."));
+    }
+
+    #[test]
+    fn a_directory_path_fails_the_read_instead_of_reading_as_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("dir");
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(BoundedTail::read(&path, 1024), Err(ReadError::Io(_))));
+        assert!(matches!(BoundedTail::read_text(&path, 1024), Err(ReadError::Io(_))));
     }
 }
