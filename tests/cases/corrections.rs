@@ -68,14 +68,14 @@ fn c2_legacy_intents_and_untagged_verdict_load() {
     assert_eq!(result["data"]["run"]["verifications"][0]["attempt"], 1);
     assert_eq!(f.call(&["ls"], 0)["data"]["runs"][0]["run"]["id"], id);
 
-    let failed = json!({"state":"failed","error":{"message":"legacy failure","remediation":"inspect launch"}});
-    record["launch"]["intent"] = failed.clone();
+    // A recorded `intent.state = "failed"` is unreachable now that `Launch::Failed` owns launch
+    // errors, so an old record carrying it fails loudly instead of aliasing to `State::Failed`.
+    record["launch"]["intent"] =
+        json!({"state":"failed","error":{"message":"legacy failure","remediation":"inspect launch"}});
     fs::write(f.dir(&id).join("run.json"), record.to_string()).unwrap();
-    f.status("exited", "FAILED");
-    let result = f.call(&["status", &id], 0);
-    assert_eq!(result["data"]["run"]["launch"]["intent"], failed);
-    assert_eq!(result["data"]["observation"]["state"], "failed");
-    assert!(result["data"]["observation"].get("cause").is_none());
+    let rejected = f.call(&["status", &id], 1);
+    assert!(rejected["error"].as_str().unwrap().contains("unknown variant `failed`"), "{rejected}");
+    assert_eq!(f.call(&["ls"], 0)["data"]["runs"][0]["run_id"], id);
 }
 
 #[test]

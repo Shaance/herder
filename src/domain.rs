@@ -416,9 +416,6 @@ pub enum Intent {
     Unconfirmed {
         error: LaunchError,
     },
-    Failed {
-        error: LaunchError,
-    },
     Stopped,
     StopSent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -448,13 +445,35 @@ impl Launch {
     pub fn native(&self) -> Option<&Native> {
         match self {
             Self::Launched { native, .. } => Some(native),
-            _ => None,
+            Self::Starting { .. } | Self::PendingResume { .. } | Self::Accepted { .. } | Self::Failed { .. } => None,
+        }
+    }
+    /// The launch error a still-live acceptance already recorded, if any. A pending resume with a
+    /// recorded error is retryable; one without is still awaiting its identity.
+    pub fn pending_error(&self) -> Option<&LaunchError> {
+        match self {
+            Self::Accepted { error, .. } | Self::PendingResume { error, .. } => error.as_ref(),
+            Self::Starting { .. } | Self::Failed { .. } | Self::Launched { .. } => None,
+        }
+    }
+    /// A live acceptance keeps its identity and gains the error; an attempt that has no identity
+    /// yet becomes `Failed` with the target the caller resolved.
+    pub fn record_launch_error(&mut self, error: LaunchError) {
+        match self {
+            Self::Accepted { error: recorded, .. } | Self::PendingResume { error: recorded, .. } => {
+                *recorded = Some(error)
+            }
+            Self::Launched { intent, .. } => *intent = Intent::Unconfirmed { error },
+            Self::Starting { target } | Self::Failed { target, .. } => {
+                let target = target.clone();
+                *self = Self::Failed { target, error };
+            }
         }
     }
     pub fn state(&self) -> State {
         match self {
             Self::Starting { .. } => State::Starting,
-            Self::Failed { .. } | Self::Launched { intent: Intent::Failed { .. }, .. } => State::Failed,
+            Self::Failed { .. } => State::Failed,
             Self::Launched { intent: Intent::Stopped, .. } => State::Stopped,
             Self::Accepted { .. } | Self::PendingResume { .. } => State::Unknown,
             Self::Launched { .. } => State::Running,
@@ -544,6 +563,12 @@ impl ObservedVerification {
 
 fn first_attempt() -> NonZeroU32 {
     NonZeroU32::MIN
+}
+
+/// The attempt number's file-name suffix. Attempt 1 keeps the unsuffixed legacy names, so every
+/// attempt-derived artifact name is derived from this one rule.
+pub fn attempt_suffix(attempt: NonZeroU32) -> String {
+    if attempt == NonZeroU32::MIN { String::new() } else { attempt.to_string() }
 }
 
 fn no_staged_paths(staged: &Option<std::collections::BTreeMap<String, StagedState>>) -> bool {
@@ -665,25 +690,28 @@ impl Run {
     }
     pub fn confirm_identity(&mut self, native: Native) {
         self.attempt = self.launch_attempt();
+        // A Claude acceptance carries its launch error into the confirmed intent; an earlier
+        // pending-resume error is superseded by the identity that confirms it.
         let intent = match &mut self.launch {
             Launch::Accepted { error, .. } => {
                 error.take().map_or(Intent::Running, |error| Intent::Unconfirmed { error })
             }
-            _ => Intent::Running,
+            Launch::Starting { .. }
+            | Launch::PendingResume { .. }
+            | Launch::Failed { .. }
+            | Launch::Launched { .. } => Intent::Running,
         };
         self.launch = Launch::Launched { native, intent };
     }
     pub fn suffix(&self) -> String {
-        if self.attempt.get() == 1 { String::new() } else { self.attempt.to_string() }
+        attempt_suffix(self.attempt)
     }
     pub fn launch_events_name(&self) -> String {
-        let attempt = self.launch_attempt();
-        let suffix = if attempt == NonZeroU32::MIN { String::new() } else { attempt.to_string() };
-        format!("events{suffix}.jsonl")
+        format!("events{}.jsonl", attempt_suffix(self.launch_attempt()))
     }
     pub fn launch_report_name(&self) -> String {
         match self.launch {
-            Launch::PendingResume { attempt, .. } => format!("final{attempt}.md"),
+            Launch::PendingResume { attempt, .. } => format!("final{}.md", attempt_suffix(attempt)),
             _ => self.report_name(),
         }
     }

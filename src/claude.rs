@@ -64,15 +64,119 @@ enum Listed {
     #[serde(other)]
     Other,
 }
+/// The registry status `claude agents` reports for a live entry. Anything else is kept verbatim so
+/// evidence stays byte-identical and a future status still counts as live.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(from = "String")]
+enum WorkerStatus {
+    Busy,
+    Idle,
+    Other(String),
+}
+impl From<String> for WorkerStatus {
+    fn from(raw: String) -> Self {
+        match raw.as_str() {
+            "busy" => Self::Busy,
+            "idle" => Self::Idle,
+            _ => Self::Other(raw),
+        }
+    }
+}
+impl WorkerStatus {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Busy => "busy",
+            Self::Idle => "idle",
+            Self::Other(raw) => raw,
+        }
+    }
+}
+
+/// The lifecycle phase `claude agents` reports, resolved once here so no caller re-matches the raw
+/// string. An unrecognised phase keeps its text and never counts as a settled or live verdict.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(from = "String")]
+enum AgentPhase {
+    Working,
+    Done,
+    Failed,
+    Stopped,
+    Exited,
+    Blocked,
+    WaitingForPermission,
+    Unrecognized(String),
+}
+impl From<String> for AgentPhase {
+    fn from(raw: String) -> Self {
+        match raw.as_str() {
+            "working" => Self::Working,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            "stopped" => Self::Stopped,
+            "exited" => Self::Exited,
+            "blocked" => Self::Blocked,
+            "waiting_for_permission" => Self::WaitingForPermission,
+            _ => Self::Unrecognized(raw),
+        }
+    }
+}
+impl AgentPhase {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Working => "working",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+            Self::Exited => "exited",
+            Self::Blocked => "blocked",
+            Self::WaitingForPermission => "waiting_for_permission",
+            Self::Unrecognized(raw) => raw,
+        }
+    }
+    /// A phase the registry has already ended, which is the only kind a resume may start from.
+    fn ended(&self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Stopped | Self::Exited)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Agent {
     id: String,
     session_id: String,
     cwd: String,
-    status: Option<String>,
+    status: Option<WorkerStatus>,
     pid: Option<u32>,
-    state: String,
+    state: AgentPhase,
+}
+impl Agent {
+    /// The worker state this entry reports, or `None` when the phase and status pair describe no
+    /// lifecycle fact any query recognises.
+    fn observed_state(&self) -> Option<State> {
+        match (&self.state, &self.status) {
+            (AgentPhase::Failed, _) => Some(State::Failed),
+            (AgentPhase::Done, _) => Some(State::Finished),
+            (AgentPhase::Stopped | AgentPhase::Exited, _) => Some(State::Stopped),
+            (AgentPhase::Blocked | AgentPhase::WaitingForPermission, _) => Some(State::Blocked),
+            (_, Some(WorkerStatus::Busy)) | (AgentPhase::Working, Some(WorkerStatus::Idle) | None) => {
+                Some(State::Running)
+            }
+            (AgentPhase::Working | AgentPhase::Unrecognized(_), Some(WorkerStatus::Idle | WorkerStatus::Other(_))) => {
+                None
+            }
+            (AgentPhase::Unrecognized(_), None) => None,
+        }
+    }
+    /// The registry still lists this worker, so stop must clear the entry before a resume.
+    fn listed(&self) -> bool {
+        self.status.is_some()
+    }
+    /// A prompt has reached the worker. A resume only accepts the busy status or an active
+    /// `working` phase, since a resumed session can still list its previous terminal phase.
+    fn started(&self, resumed: bool) -> bool {
+        self.status.as_ref() == Some(&WorkerStatus::Busy)
+            || if resumed { matches!(self.state, AgentPhase::Working) } else { matches!(self.state, AgentPhase::Done) }
+    }
 }
 fn agents(profile: Option<&Path>, deadline: Option<Instant>) -> Result<Vec<Agent>> {
     let (stdout, _) = process::query(job_control(profile).args(["agents", "--json", "--all"]), deadline)?;
@@ -144,19 +248,16 @@ pub fn launch(
     }
     if let Some(ClaudeNative { id, session_id, .. }) = previous {
         let (_, a) = identity(run, previous, profile, None)?;
-        ensure!(
-            matches!(a.state.as_str(), "done" | "failed" | "stopped" | "exited"),
-            "cannot resume active Claude session"
-        );
-        if a.status.is_some() {
+        ensure!(a.state.ended(), "cannot resume active Claude session");
+        if a.listed() {
             stop(profile, id)?;
         }
         if let Some(pid) = a.pid {
             wait_for_exit(id, pid)?;
         }
-        if a.status.is_some() {
+        if a.listed() {
             ensure!(
-                identity(run, previous, profile, None)?.1.status.is_none(),
+                !identity(run, previous, profile, None)?.1.listed(),
                 "Claude session {id} is still live after stop"
             );
         }
@@ -253,16 +354,15 @@ pub fn launch(
         if matches!(run.launch, Launch::Accepted { .. }) {
             run.confirm_identity(Native::Claude(native.clone()));
         }
-        let started = if previous.is_some() {
-            a.status.as_deref() == Some("busy")
-                || a.state == "working"
-                || fs::metadata(&report)
+        let started = a.started(previous.is_some())
+            || if previous.is_some() {
+                fs::metadata(&report)
                     .and_then(|m| m.modified())
                     .ok()
                     .is_some_and(|now| report_before.is_none_or(|before| now > before))
-        } else {
-            a.status.as_deref() == Some("busy") || a.state == "done" || report.exists()
-        };
+            } else {
+                report.exists()
+            };
         ensure!(
             started || Instant::now() < deadline,
             "background session {id} stayed idle for 30s with no report: {text}"
@@ -365,15 +465,15 @@ fn identity(
 }
 pub fn query(run: &Run, profile: Option<&Path>, deadline: Option<Instant>) -> Result<(Observation, ClaudeNative)> {
     let (native, a) = identity(run, None, profile, deadline)?;
-    let Agent { id, session_id, status, state, .. } = a;
-    let evidence = format!("id={id} session={session_id} status={} state={state}", status.as_deref().unwrap_or("none"));
-    let state = match (status.as_deref(), state.as_str()) {
-        (_, "failed") => State::Failed,
-        (_, "done") => State::Finished,
-        (_, "stopped" | "exited") => State::Stopped,
-        (_, "blocked" | "waiting_for_permission") => State::Blocked,
-        (Some("busy"), _) | (Some("idle") | None, "working") => State::Running,
-        _ => return Ok((Observation::unknown(UnknownCause::UnrecognizedStatus, evidence), native)),
+    let evidence = format!(
+        "id={} session={} status={} state={}",
+        a.id,
+        a.session_id,
+        a.status.as_ref().map_or("none", WorkerStatus::as_str),
+        a.state.as_str()
+    );
+    let Some(state) = a.observed_state() else {
+        return Ok((Observation::unknown(UnknownCause::UnrecognizedStatus, evidence), native));
     };
     Ok((Observation::known(state, evidence), native))
 }

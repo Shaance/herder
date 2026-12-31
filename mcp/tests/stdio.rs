@@ -359,6 +359,41 @@ async fn work_status_reads_only_the_exact_goal_and_checkout() {
 }
 
 #[tokio::test]
+async fn work_status_rejects_a_nested_record_the_cli_changed() {
+    let mut f = Fixture::new();
+    f.herder = f.repo.with_file_name("drifting-herder");
+    fs::write(
+        &f.herder,
+        "#!/bin/sh\ncase \"$2\" in\n  work) cat \"$HERDER_STATE_DIR/work.json\" ;;\n  *) exit 2 ;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&f.herder, fs::Permissions::from_mode(0o755)).unwrap();
+    let view = json!({
+        "goal": GOAL, "repo": f.repo, "revision": 0, "assignment": null, "runs": [], "incomplete": false,
+        "history": {"terminal": 0, "uninspected": 0},
+        "next_action": {"kind": "assign", "owner": null},
+    });
+    let (client, _) = f.connect(&f.repo, "success").await;
+    let selector = json!({"goal": GOAL});
+    fs::write(f.state.join("work.json"), json!({"ok": true, "data": view, "error": null}).to_string()).unwrap();
+    assert_eq!(response(&client, "work_status", selector.clone()).await, view);
+    // One mistyped nested field, one unknown nested field and one dropped key: all fail closed.
+    let mut changed = view.clone();
+    changed["next_action"]["kind"] = json!(7);
+    let mut changed_count = view.clone();
+    changed_count["runs"] = json!([{"id": "r", "extra": true}]);
+    let mut dropped = view.clone();
+    dropped["history"].as_object_mut().unwrap().remove("terminal");
+    for data in [changed, changed_count, dropped] {
+        fs::write(f.state.join("work.json"), json!({"ok": true, "data": data, "error": null}).to_string()).unwrap();
+        let result = call(&client, "work_status", selector.clone()).await;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(result.structured_content.unwrap()["outcome"], "herder_unavailable");
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn checkout_distinguishes_same_head_worktrees_before_launch() {
     let f = Fixture::new();
     git(&f.repo, &["init", "-q", "-b", "fixture-main"]);
@@ -859,6 +894,55 @@ async fn observation_reports_when_the_configured_cli_lacks_observed_attempt() {
                 "error": "The configured Herder CLI is older than herder-mcp. Install matching versions of Herder and herder-mcp",
             })
         );
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn structured_failure_and_rate_limit_fields_survive_the_observation_boundary() {
+    let mut f = Fixture::new();
+    f.herder = f.repo.with_file_name("failing-herder");
+    let observation = json!({
+        "state": "failed",
+        "evidence": "worker hit a provider limit",
+        "rate_limited": true,
+        "retry_after_seconds": 45,
+        "failure": {
+            "class": "rate_limited",
+            "retryable": true,
+            "http_status": 429,
+            "retry_after_seconds": 45,
+            "summary": "provider returned HTTP 429",
+        },
+    });
+    let run = json!({"id": "failing-run", "name": NAME, "repo": f.repo, "attempt": 1});
+    fs::write(
+        &f.herder,
+        "#!/bin/sh\ncase \"$2\" in\n  status|report|ls) cat \"$HERDER_STATE_DIR/$2.json\" ;;\n  *) exit 2 ;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&f.herder, fs::Permissions::from_mode(0o755)).unwrap();
+    for (action, data) in [
+        ("status", json!({"run": run, "observed_attempt": 1, "observation": observation})),
+        (
+            "report",
+            json!({
+                "run": run, "observed_attempt": 1, "report": {"content": REPORT}, "observation": observation,
+            }),
+        ),
+        ("ls", json!({"runs": [{"run": run, "observed_attempt": 1, "observation": observation}]})),
+    ] {
+        fs::write(f.state.join(format!("{action}.json")), json!({"ok": true, "data": data, "error": null}).to_string())
+            .unwrap();
+    }
+    let (client, _) = f.connect(&f.repo, "success").await;
+    for (tool, params) in [
+        ("status", json!({"run_id": "failing-run"})),
+        ("report", json!({"run_id": "failing-run"})),
+        ("status", json!({"goal": GOAL, "name": NAME})),
+    ] {
+        let result = response(&client, tool, params).await;
+        assert_eq!(result["observation"], observation, "{tool}: {result}");
     }
     client.cancel().await.unwrap();
 }

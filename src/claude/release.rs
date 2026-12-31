@@ -1,4 +1,4 @@
-use super::{agents, job_control, try_lock_lifecycle};
+use super::{AgentPhase, WorkerStatus, agents, job_control, try_lock_lifecycle};
 use crate::{
     domain::{ClaudeNative, Intent, Launch, Native, Run},
     process::{self, OSC7577_TOKEN},
@@ -92,7 +92,6 @@ struct Candidate<'a> {
     id: &'a str,
     session: &'a str,
     profile: Option<&'a Path>,
-    config: PathBuf,
     report_inode: u64,
     report_at: u128,
 }
@@ -110,26 +109,29 @@ impl<'a> Candidate<'a> {
             return None;
         }
         let report = store::nonempty_report_metadata(&dir.join(run.report_name()))?;
-        let config = profile.clone().unwrap_or_else(|| process::home().join(".claude"));
         Some(Self {
             run,
             id,
             session: session_id,
             profile: profile.as_deref(),
-            config,
             report_inode: report.ino(),
             report_at: epoch_ms(report.modified().ok()?)?,
         })
     }
 
+    /// The Claude config directory holding this worker's job and session registries.
+    fn config(&self) -> PathBuf {
+        self.profile.map_or_else(|| process::home().join(".claude"), Path::to_path_buf)
+    }
+
     fn completed_at(&self) -> Option<u128> {
-        let path = self.config.join("jobs").join(self.id).join("state.json");
+        let path = self.config().join("jobs").join(self.id).join("state.json");
         let job: Job = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
         let Job { cwd, session_id, state, in_flight, self_wake, updated_at } = job;
         if cwd.as_os_str() != self.run.repo.as_os_str()
             || session_id != self.session
             || state != "done"
-            || self_wake == Some(true)
+            || self_wake
             || in_flight.queued != 0
             || in_flight.tasks != 0
             || in_flight.drainable_monitors != 0
@@ -142,7 +144,7 @@ impl<'a> Candidate<'a> {
     }
 
     fn live(&self, pid: u32) -> Option<Live> {
-        let path = self.config.join("sessions").join(format!("{pid}.json"));
+        let path = self.config().join("sessions").join(format!("{pid}.json"));
         let live: Live = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
         (pid > 0
             && live.pid == pid
@@ -164,7 +166,7 @@ impl<'a> Candidate<'a> {
         if cutoff.is_some_and(|limit| self.report_at.max(completed_at) >= limit) {
             return None;
         }
-        let mut sessions = self.config.join("sessions").read_dir().ok()?.filter_map(|entry| {
+        let mut sessions = self.config().join("sessions").read_dir().ok()?.filter_map(|entry| {
             let filename = entry.ok()?.file_name();
             let pid = filename.to_str()?.strip_suffix(".json")?.parse().ok()?;
             self.live(pid)
@@ -185,9 +187,9 @@ impl<'a> Candidate<'a> {
         if agent.session_id != self.session || Path::new(&agent.cwd).as_os_str() != self.run.repo.as_os_str() {
             return Ok(ListedWorker::Gone);
         }
-        Ok(match (agent.state.as_str(), agent.status.as_deref(), agent.pid) {
-            ("done", None, None) => ListedWorker::Gone,
-            ("done", Some("idle"), Some(pid)) if pid == live.pid => ListedWorker::Idle,
+        Ok(match (&agent.state, agent.status.as_ref(), agent.pid) {
+            (AgentPhase::Done, None, None) => ListedWorker::Gone,
+            (AgentPhase::Done, Some(WorkerStatus::Idle), Some(pid)) if pid == live.pid => ListedWorker::Idle,
             _ => ListedWorker::Settling,
         })
     }
@@ -236,7 +238,9 @@ struct Job {
     state: String,
     updated_at: String,
     in_flight: InFlight,
-    self_wake: Option<bool>,
+    /// Absent from older job records and from jobs that never re-woke themselves.
+    #[serde(default)]
+    self_wake: bool,
 }
 
 #[derive(Deserialize)]

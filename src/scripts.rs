@@ -27,46 +27,72 @@ pub fn require_status_tools(source: ScriptSource) -> Result<()> {
     Ok(())
 }
 
+/// The per-executor differences the script adapters encode: which identity file and receipt key
+/// carry the native id, how a launch separates extra arguments, whether status takes the attempt
+/// number, and which native identity a receipt names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptKind {
+    Vibe,
+    Codex,
+    Agy,
+}
+impl ScriptKind {
+    const fn identity_file(self) -> &'static str {
+        match self {
+            Self::Vibe => "session-id",
+            Self::Codex => "thread-id",
+            Self::Agy => "conversation-id",
+        }
+    }
+    const fn receipt_key(self) -> &'static str {
+        match self {
+            Self::Vibe => "SESSION_ID",
+            Self::Codex => "THREAD_ID",
+            Self::Agy => "CONVERSATION_ID",
+        }
+    }
+    const fn launch_separator(self) -> Option<&'static str> {
+        match self {
+            Self::Vibe => Some("--"),
+            Self::Codex | Self::Agy => None,
+        }
+    }
+    const fn numbered_status(self) -> bool {
+        matches!(self, Self::Vibe)
+    }
+    fn native(self, id: String, pid: NonZeroU32) -> ScriptNative {
+        match self {
+            Self::Vibe => ScriptNative::Vibe { session_id: id, pid },
+            Self::Codex => ScriptNative::Codex { thread_id: id, pid },
+            Self::Agy => ScriptNative::Agy { conversation_id: id, pid },
+        }
+    }
+}
+
 pub struct ScriptExecutor {
     pub launch_script: Script,
     pub status_script: Script,
     pub resume_script: Option<Script>,
-    identity_file: &'static str,
-    receipt_key: &'static str,
-    launch_separator: Option<&'static str>,
-    numbered_status: bool,
-    native: fn(String, NonZeroU32) -> ScriptNative,
+    kind: ScriptKind,
 }
 impl ScriptExecutor {
     pub const VIBE: Self = Self {
         launch_script: Script::LaunchVibe,
         status_script: Script::StatusVibe,
         resume_script: Some(Script::ResumeVibe),
-        identity_file: "session-id",
-        receipt_key: "SESSION_ID",
-        launch_separator: Some("--"),
-        numbered_status: true,
-        native: |session_id, pid| ScriptNative::Vibe { session_id, pid },
+        kind: ScriptKind::Vibe,
     };
     pub const CODEX: Self = Self {
         launch_script: Script::LaunchClassic,
         status_script: Script::StatusClassic,
         resume_script: Some(Script::ResumeClassic),
-        identity_file: "thread-id",
-        receipt_key: "THREAD_ID",
-        launch_separator: None,
-        numbered_status: false,
-        native: |thread_id, pid| ScriptNative::Codex { thread_id, pid },
+        kind: ScriptKind::Codex,
     };
     pub const AGY: Self = Self {
         launch_script: Script::LaunchAgy,
         status_script: Script::StatusAgy,
         resume_script: None,
-        identity_file: "conversation-id",
-        receipt_key: "CONVERSATION_ID",
-        launch_separator: None,
-        numbered_status: false,
-        native: |conversation_id, pid| ScriptNative::Agy { conversation_id, pid },
+        kind: ScriptKind::Agy,
     };
     pub fn for_executor(executor: Executor) -> Option<Self> {
         match executor {
@@ -84,17 +110,16 @@ impl ScriptExecutor {
         }
     }
     pub fn status_args(&self, run: &Run) -> Option<String> {
-        self.numbered_status
-            .then(|| if run.launch_attempt().get() == 1 { String::new() } else { run.launch_attempt().to_string() })
+        self.kind.numbered_status().then(|| crate::domain::attempt_suffix(run.launch_attempt()))
     }
     fn native(&self, pid: NonZeroU32, id: String) -> Result<ScriptNative> {
         ensure!(!id.is_empty() && !id.chars().any(char::is_whitespace), "invalid native id");
-        Ok((self.native)(id, pid))
+        Ok(self.kind.native(id, pid))
     }
     fn read_identity(&self, dir: &Path) -> Result<ScriptNative> {
         self.native(
             fs::read_to_string(dir.join(PID_FILE))?.trim().parse()?,
-            fs::read_to_string(dir.join(self.identity_file))?.trim().into(),
+            fs::read_to_string(dir.join(self.kind.identity_file()))?.trim().into(),
         )
     }
     pub fn launch(
@@ -107,7 +132,7 @@ impl ScriptExecutor {
         let (mut cmd, suffix, previous) = match phase {
             LaunchPhase::Initial => {
                 let mut cmd = script_from(self.launch_script, source);
-                cmd.arg(&run.repo).arg(&run.brief).arg(dir).args(self.launch_separator);
+                cmd.arg(&run.repo).arg(&run.brief).arg(dir).args(self.kind.launch_separator());
                 (cmd, run.suffix(), None)
             }
             LaunchPhase::Resume { previous, delta } => {
@@ -154,7 +179,7 @@ impl ScriptExecutor {
         if matches!(previous, Some(ScriptNative::Codex { .. })) {
             return Ok(None);
         }
-        let native = self.native(field(&text, "PID")?.parse()?, field(&text, self.receipt_key)?.into())?;
+        let native = self.native(field(&text, "PID")?.parse()?, field(&text, self.kind.receipt_key())?.into())?;
         if let Some(old) = previous {
             let ((old_pid, old_id), (pid, id)) = (old.process(), native.process());
             ensure!(old_id == id, "resumed identity disagrees with record: {text}");
@@ -259,12 +284,23 @@ impl ScriptExecutor {
         // Older accepted attempts carry the adapter's successful receipt.
         let Some(native) = self.read_identity(dir).ok() else { return Ok(None) };
         let (pid, native_id) = native.process();
-        let key = self.receipt_key;
+        let key = self.kind.receipt_key();
         let ending = format!(" PID={pid} {key}={native_id} SUFFIX={attempt}");
         Ok(log.lines().next().and_then(|line| line.strip_prefix("RUN_DIR=")?.strip_suffix(&ending)).map(PathBuf::from))
     }
 }
-pub fn codex_resume_started(run: &Run, dir: &Path, thread_id: &str, pid: NonZeroU32) -> Result<bool> {
+/// Whether a resumed scripted worker has named its identity yet. Codex reports it in
+/// `thread.started`, Vibe in the stream's opening `sessionId`; until that record lands the attempt
+/// stays pending instead of confirming an unproven identity. Agy has no resume evidence to wait for.
+pub fn resume_identity_landed(run: &Run, dir: &Path, previous: &ScriptNative, pid: NonZeroU32) -> Result<bool> {
+    match previous {
+        ScriptNative::Codex { thread_id, .. } => codex_resume_started(run, dir, thread_id, pid),
+        ScriptNative::Vibe { session_id, .. } => check_vibe_resume_session(run, dir, session_id, pid),
+        ScriptNative::Agy { .. } => Ok(true),
+    }
+}
+
+fn codex_resume_started(run: &Run, dir: &Path, thread_id: &str, pid: NonZeroU32) -> Result<bool> {
     let path = dir.join(run.launch_events_name());
     let Some(event) = codex_thread_started(&path).with_context(|| format!("read {}", path.display()))? else {
         return Ok(false);
@@ -283,28 +319,33 @@ pub fn codex_resume_started(run: &Run, dir: &Path, thread_id: &str, pid: NonZero
     Ok(true)
 }
 
-pub fn check_vibe_resume_session(run: &Run, dir: &Path, session_id: &str, pid: NonZeroU32) -> Result<()> {
+/// Whether the resumed Vibe worker has named its session yet. Vibe writes the session id in the
+/// stream's opening record, so an absent or incomplete first record is `Ok(false)` (the attempt is
+/// still pending confirmation); a first record that disagrees with the resume it was given, or
+/// cannot name a session at all, fails closed.
+fn check_vibe_resume_session(run: &Run, dir: &Path, session_id: &str, pid: NonZeroU32) -> Result<bool> {
     let path = dir.join(run.launch_events_name());
     let stream = match fs::File::open(&path) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
     };
     let mut line = Vec::new();
     BufReader::new(stream).read_until(b'\n', &mut line).with_context(|| format!("read {}", path.display()))?;
-    if line.ends_with(b"\n")
-        && let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line)
-        && let Some(observed) = event["sessionId"].as_str()
-    {
-        ensure!(
-            observed == session_id,
-            UnknownError(
-                UnknownCause::IdentityMismatch,
-                format!("Vibe resume pid {pid}: expected session {session_id:?}, observed {observed:?}")
-            )
-        );
+    if !line.ends_with(b"\n") {
+        return Ok(false);
     }
-    Ok(())
+    let mismatch = |detail: String| UnknownError(UnknownCause::IdentityMismatch, detail);
+    let event: serde_json::Value = serde_json::from_slice(&line)
+        .map_err(|error| mismatch(format!("Vibe resume pid {pid}: unreadable opening event: {error}")))?;
+    let observed = event["sessionId"]
+        .as_str()
+        .ok_or_else(|| mismatch(format!("Vibe resume pid {pid}: opening event names no session")))?;
+    ensure!(
+        observed == session_id,
+        mismatch(format!("Vibe resume pid {pid}: expected session {session_id:?}, observed {observed:?}"))
+    );
+    Ok(true)
 }
 
 fn codex_thread_started(path: &Path) -> std::io::Result<Option<serde_json::Value>> {
@@ -338,7 +379,7 @@ pub fn confirm(native: &ScriptNative, dir: &Path) -> Result<()> {
     let (executor, (pid, id)) = (ScriptExecutor::for_script(native), native.process());
     ensure!(
         fs::read_to_string(dir.join(PID_FILE))?.trim() == pid.to_string()
-            && fs::read_to_string(dir.join(executor.identity_file))?.trim() == id,
+            && fs::read_to_string(dir.join(executor.kind.identity_file()))?.trim() == id,
         UnknownError(UnknownCause::IdentityMismatch, "executor files disagree with recorded identity".into())
     );
     Ok(())
@@ -444,7 +485,7 @@ pub fn stop(run: &mut Run, store: &LockedRun) -> Result<bool> {
             }
             (worker.is_some(), descendants.clone())
         }
-        _ => {
+        Intent::Running | Intent::Unconfirmed { .. } | Intent::Stopped | Intent::StopSent { worker: None, .. } => {
             let Some(confirmed) = confirm_stop(native, &suffix, &report_name, &store.dir, pid)? else {
                 return Ok(false);
             };

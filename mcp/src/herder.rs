@@ -136,12 +136,32 @@ impl ObservedRun {
     }
 }
 
+/// The structured failure evidence a terminal observation carries. Every field is optional on the
+/// wire so a non-terminal observation stays byte-identical, and the whole detail is re-serialized
+/// so no field the CLI emitted is dropped at this boundary.
+#[derive(Clone, Deserialize, Serialize)]
+struct FailureDetail {
+    class: String,
+    retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u64>,
+    summary: String,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Observation {
     state: WorkerState,
     evidence: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     cause: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate_limited: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<FailureDetail>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -176,7 +196,9 @@ struct Listing {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ListEntry {
-    Readable { run: NamedRun, observation: Observation, observed_attempt: Option<NonZeroU32> },
+    // The full observation carries structured failure evidence, so the readable arm is boxed to
+    // keep an unreadable entry from paying for it.
+    Readable { run: NamedRun, observation: Box<Observation>, observed_attempt: Option<NonZeroU32> },
     Unreadable { outcome: String },
 }
 
@@ -199,11 +221,11 @@ struct WorkStatus {
     goal: String,
     repo: PathBuf,
     revision: u64,
-    assignment: Value,
-    runs: Vec<Value>,
+    assignment: Nullable<WorkAssignment>,
+    runs: Vec<WorkRun>,
     history: WorkHistory,
     incomplete: bool,
-    next_action: Value,
+    next_action: NextAction,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -211,6 +233,59 @@ struct WorkStatus {
 struct WorkHistory {
     terminal: u64,
     uninspected: u64,
+}
+
+/// A JSON object the CLI emits as `null` when empty, validated only as an object.
+type JsonFields = serde_json::Map<String, Value>;
+
+/// A field the CLI emits as `null` when absent; its presence is still required by the record's
+/// own `deny_unknown_fields`, so a dropped key fails closed instead of becoming a silent `None`.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Nullable<T> {
+    Null(()),
+    Present(T),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkAssignment {
+    task: String,
+    owner: String,
+    assigned_at: String,
+    link: Nullable<WorkLink>,
+    link_status: Nullable<String>,
+    ready_to_link_seconds: Nullable<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkLink {
+    run_id: String,
+    attempt: NonZeroU32,
+    linked_at: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkRun {
+    id: String,
+    name: String,
+    executor: String,
+    created_at: String,
+    attempt: NonZeroU32,
+    dispatch_confirmed: bool,
+    observation: Nullable<JsonFields>,
+    progress: Nullable<JsonFields>,
+    step: Nullable<JsonFields>,
+    previous_step: Nullable<JsonFields>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NextAction {
+    kind: String,
+    owner: Nullable<String>,
 }
 
 impl Companion {
@@ -256,36 +331,10 @@ impl Companion {
             &["work".as_ref(), "show".as_ref(), "--repo".as_ref(), repo.as_os_str(), "--".as_ref(), args.goal.as_ref()],
         )?;
         ensure!(reply.ok, CLI_PROTOCOL_ERROR);
+        // Every nested record is a strict struct, so an unexpected or missing field is this
+        // protocol error rather than something re-checked by hand here.
         let view: WorkStatus = reply.decode()?;
         ensure!(view.goal == args.goal && view.repo == repo, CLI_PROTOCOL_ERROR);
-        let assignment_matches = match &view.assignment {
-            Value::Null => true,
-            Value::Object(assignment) => {
-                assignment.len() == 6
-                    && ["task", "owner", "assigned_at"]
-                        .iter()
-                        .all(|key| assignment.get(*key).is_some_and(Value::is_string))
-                    && assignment.get("link").is_some_and(|link| link.is_null() || link.is_object())
-                    && assignment.get("link_status").is_some_and(|status| status.is_null() || status.is_string())
-                    && assignment.get("ready_to_link_seconds").is_some_and(|age| age.is_null() || age.is_u64())
-            }
-            _ => false,
-        };
-        let runs_match = view.runs.iter().all(|run| {
-            run.as_object().is_some_and(|fields| fields.len() == 10)
-                && ["id", "name", "executor", "created_at"].iter().all(|key| run[*key].is_string())
-                && run["attempt"].as_u64().is_some_and(|attempt| attempt > 0)
-                && run["dispatch_confirmed"].is_boolean()
-                && ["observation", "progress", "step", "previous_step"]
-                    .iter()
-                    .all(|key| run.get(key).is_some_and(|value| value.is_null() || value.is_object()))
-        });
-        let action_matches = view.next_action.as_object().is_some_and(|action| {
-            action.len() == 2
-                && action.get("kind").is_some_and(Value::is_string)
-                && action.get("owner").is_some_and(|owner| owner.is_null() || owner.is_string())
-        });
-        ensure!(assignment_matches && runs_match && action_matches, CLI_PROTOCOL_ERROR);
         Ok(json!(view))
     }
 
@@ -338,7 +387,12 @@ impl Companion {
                     ensure!(run.run.matches_repo(repo), CLI_PROTOCOL_ERROR);
                     let observed_attempt = observed_attempt.context(CLI_OBSERVED_ATTEMPT_MISSING)?;
                     if run.name == name {
-                        lookup.matches.push(ObservedRun { run: run.run, observation, observed_attempt, report: None });
+                        lookup.matches.push(ObservedRun {
+                            run: run.run,
+                            observation: *observation,
+                            observed_attempt,
+                            report: None,
+                        });
                     }
                 }
                 ListEntry::Unreadable { outcome } if outcome == "incomplete" => lookup.incomplete = true,
