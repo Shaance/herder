@@ -11,15 +11,12 @@ use std::{
 
 const EXECUTOR_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const OSC7577_TOKEN: &str = "OSC7577_TOKEN";
+/// Poll interval of the wait loops that must notice a deadline, a signal or a dead group.
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub fn output(cmd: &mut Command) -> Result<(Option<i32>, String)> {
-    let out = cmd
-        .env_remove(OSC7577_TOKEN)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("execute {:?}", cmd.get_program()))?;
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    Ok((out.status.code(), text))
+    let capture = capture(cmd, None, Termination::Immediate)?;
+    Ok((capture.status.and_then(|status| status.code()), capture.combined()))
 }
 pub fn checked(cmd: &mut Command) -> Result<String> {
     checked_until(cmd, None)
@@ -28,38 +25,77 @@ pub fn checked_until(cmd: &mut Command, deadline: Option<Instant>) -> Result<Str
     Ok(String::from_utf8_lossy(&checked_bytes_until(cmd, deadline)?).into_owned())
 }
 pub fn checked_bytes_until(cmd: &mut Command, deadline: Option<Instant>) -> Result<Vec<u8>> {
-    let (status, stdout, stderr) = if let Some(deadline) = deadline {
-        let (status, stdout, stderr) = bounded_output_bytes(cmd, deadline)?;
-        (status.context("command timed out")?, stdout, stderr)
-    } else {
-        let out = cmd
-            .env_remove(OSC7577_TOKEN)
-            .stdin(Stdio::null())
-            .output()
-            .with_context(|| format!("execute {:?}", cmd.get_program()))?;
-        (out.status, out.stdout, out.stderr)
-    };
+    let capture = capture(cmd, deadline, Termination::Immediate)?;
+    let status = capture.status.context("command timed out")?;
     ensure!(
         status.success(),
         "exit {:?}: {}{}",
         status.code(),
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr)
+        String::from_utf8_lossy(&capture.stdout),
+        String::from_utf8_lossy(&capture.stderr)
     );
-    Ok(stdout)
+    Ok(capture.stdout)
 }
 
 pub fn query(cmd: &mut Command, deadline: Option<Instant>) -> Result<(String, String)> {
     let limit = Instant::now() + EXECUTOR_QUERY_TIMEOUT;
-    let (status, stdout, stderr) = bounded_output(cmd, deadline.map_or(limit, |end| end.min(limit)))?;
-    let status = status.ok_or_else(|| anyhow::anyhow!("executor query timed out: {stdout}{stderr}"))?;
+    let capture = capture(cmd, Some(deadline.map_or(limit, |end| end.min(limit))), Termination::Immediate)?;
+    let (stdout, stderr) = (capture.stdout(), capture.stderr());
+    let status = capture.status.ok_or_else(|| anyhow::anyhow!("executor query timed out: {stdout}{stderr}"))?;
     ensure!(status.success(), "exit {:?}: {stdout}{stderr}", status.code());
     Ok((stdout, stderr))
 }
 
 pub fn bounded_output(cmd: &mut Command, deadline: Instant) -> Result<(Option<ExitStatus>, String, String)> {
-    let (status, stdout, stderr) = bounded_output_bytes(cmd, deadline)?;
-    Ok((status, String::from_utf8_lossy(&stdout).into_owned(), String::from_utf8_lossy(&stderr).into_owned()))
+    let capture = capture(cmd, Some(deadline), Termination::Immediate)?;
+    Ok((capture.status, capture.stdout(), capture.stderr()))
+}
+
+/// How a spawned command's process group is terminated when a deadline passes or Herder is
+/// cancelled, and whether the group is still Herder's after the leader exits.
+#[derive(Clone, Copy)]
+enum Termination {
+    /// SIGKILL the group the moment the deadline passes. Nothing is signalled after a normal
+    /// exit: a launcher (`claude --bg`, the launch scripts) leaves a deliberately detached
+    /// worker behind, and Herder's own cancellation must not reach it either.
+    Immediate,
+    /// Catch SIGTERM/SIGINT while the command runs, SIGTERM the whole group at the deadline or
+    /// on cancellation with SIGKILL after `grace`, and terminate members the group still holds
+    /// on a normal exit: a verification command owns its whole group.
+    Grace(Duration),
+}
+
+impl Termination {
+    /// SIGTERM-to-SIGKILL grace; `None` kills the group without a term window.
+    fn grace(self) -> Option<Duration> {
+        match self {
+            Self::Immediate => None,
+            Self::Grace(grace) => Some(grace),
+        }
+    }
+}
+
+/// What one spawned command produced: its exit status (`None` when ended by the deadline or a
+/// cancellation) and the bytes its unlinked stdout/stderr capture files hold.
+struct Capture {
+    status: Option<ExitStatus>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl Capture {
+    fn stdout(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+
+    /// stdout followed by stderr, the order a caller reading a command's message wants.
+    fn combined(&self) -> String {
+        format!("{}{}", self.stdout(), self.stderr())
+    }
 }
 
 fn read_capture(file: &mut std::fs::File) -> Result<Vec<u8>> {
@@ -70,35 +106,94 @@ fn read_capture(file: &mut std::fs::File) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn bounded_output_bytes(cmd: &mut Command, deadline: Instant) -> Result<(Option<ExitStatus>, Vec<u8>, Vec<u8>)> {
-    ensure!(Instant::now() < deadline, "command deadline elapsed");
-    // Unlinked capture avoids pipe-reader hangs when a command leaves descendants behind.
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
+/// Open an unlinked scratch file for bounded/graceful child stdio in `/tmp` so a checkout-local
+/// `TMPDIR` never receives temporary files (matching `dispatch_brief_skips_*_tmpdir`).
+fn scratch_file() -> std::io::Result<std::fs::File> {
+    tempfile::tempfile_in("/tmp").or_else(|_| tempfile::tempfile())
+}
+
+/// The one owner of "spawn a command captured, bound it by a deadline, and kill its group":
+/// unbounded foreground commands (`deadline.is_none() && grace.is_none()`) run directly in
+/// Herder's own process group over pipes so foreground cancellation reaches the child and no
+/// temporary files are created. Bounded or graceful commands route stdio to unlinked scratch
+/// files in `/tmp` in their own process group so grandchildren can never hang the reader and
+/// deadlines/cancellation kill the whole group.
+fn capture(cmd: &mut Command, deadline: Option<Instant>, termination: Termination) -> Result<Capture> {
+    let grace = termination.grace();
+    if deadline.is_none() && grace.is_none() {
+        let out = cmd
+            .env_remove(OSC7577_TOKEN)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("execute {:?}", cmd.get_program()))?;
+        return Ok(Capture { status: Some(out.status), stdout: out.stdout, stderr: out.stderr });
+    }
+    if grace.is_some()
+        && let Some(signum) = received_signal()
+    {
+        reraise(signum);
+    }
+    if let Some(deadline) = deadline {
+        ensure!(Instant::now() < deadline, "command deadline elapsed");
+    }
+    let _signals = grace.map(|_| SignalGuard::install());
+    let mut stdout = scratch_file()?;
+    let mut stderr = scratch_file()?;
     let mut child = cmd
         .env_remove(OSC7577_TOKEN)
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
         .process_group(0)
-        .spawn()?;
+        .spawn()
+        .with_context(|| format!("execute {:?}", cmd.get_program()))?;
+    let pgid = libc::pid_t::try_from(child.id()).unwrap_or(0);
+    let kill_grace = grace.unwrap_or_default();
+    // The engine's one way to end the group at the deadline: SIGKILL straight away for
+    // `Immediate`, SIGTERM then SIGKILL after the grace for a group Herder owns.
+    let stop = |child: &mut std::process::Child| match grace {
+        Some(_) => terminate_process_group(child, pgid, kill_grace),
+        None => kill_group_now(child, pgid),
+    };
     let status = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            let _ = Command::new("/bin/kill")
-                .env_remove(OSC7577_TOKEN)
-                .args(["-KILL", "--", &format!("-{}", child.id())])
-                .status();
-            let _ = child.kill();
-            child.wait()?;
+        if grace.is_some()
+            && let Some(signum) = received_signal()
+        {
+            terminate_process_group(&mut child, pgid, kill_grace.min(VERIFY_CANCEL_GRACE))?;
+            reraise(signum);
+        }
+        // The deadline is checked before collecting an exit status, so a command that finishes
+        // after it is never accepted as completed.
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            stop(&mut child)?;
             break None;
         }
         if let Some(status) = child.try_wait()? {
+            // Re-check after collecting status in case Herder was descheduled across the deadline.
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                if group_alive(pgid) {
+                    stop(&mut child)?;
+                }
+                break None;
+            }
             break Some(status);
         }
-        std::thread::sleep(Duration::from_millis(20).min(remaining));
+        let pause =
+            deadline.map_or(POLL_INTERVAL, |end| POLL_INTERVAL.min(end.saturating_duration_since(Instant::now())));
+        std::thread::sleep(pause);
     };
-    Ok((status, read_capture(&mut stdout)?, read_capture(&mut stderr)?))
+    if status.is_some() && grace.is_some() && group_alive(pgid) {
+        // The leader exited but left background descendants behind in its group.
+        terminate_process_group(&mut child, pgid, kill_grace)?;
+    }
+    let stdout = read_capture(&mut stdout)?;
+    let stderr = read_capture(&mut stderr)?;
+    if grace.is_some()
+        && let Some(signum) = received_signal()
+    {
+        reraise(signum);
+    }
+    Ok(Capture { status, stdout, stderr })
 }
 
 /// Grace period between SIGTERM and SIGKILL when terminating a verification command's process group.
@@ -182,60 +277,8 @@ fn run_verify_command_with_grace(
     deadline: Option<Instant>,
     grace: Duration,
 ) -> Result<(Option<ExitStatus>, String)> {
-    if let Some(signum) = received_signal() {
-        reraise(signum);
-    }
-    if let Some(deadline) = deadline {
-        ensure!(Instant::now() < deadline, "command deadline elapsed");
-    }
-    let _signals = SignalGuard::install();
-    // Unlinked capture avoids pipe-reader hangs when a command leaves descendants behind.
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
-    let mut child = cmd
-        .env_remove(OSC7577_TOKEN)
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .process_group(0)
-        .spawn()?;
-    let pgid = libc::pid_t::try_from(child.id()).unwrap_or(0);
-    let status = loop {
-        if let Some(signum) = received_signal() {
-            terminate_process_group(&mut child, pgid, grace.min(VERIFY_CANCEL_GRACE))?;
-            reraise(signum);
-        }
-        // The deadline is checked before collecting an exit status, so a command that finishes
-        // after it is never accepted as completed.
-        if deadline.is_some_and(|end| Instant::now() >= end) {
-            terminate_process_group(&mut child, pgid, grace)?;
-            break None;
-        }
-        if let Some(status) = child.try_wait()? {
-            // Re-check after collecting status in case Herder was descheduled across the deadline.
-            if deadline.is_some_and(|end| Instant::now() >= end) {
-                if group_alive(pgid) {
-                    terminate_process_group(&mut child, pgid, grace)?;
-                }
-                break None;
-            }
-            break Some(status);
-        }
-        let pause = deadline.map_or(Duration::from_millis(20), |end| {
-            Duration::from_millis(20).min(end.saturating_duration_since(Instant::now()))
-        });
-        std::thread::sleep(pause);
-    };
-    if status.is_some() && group_alive(pgid) {
-        // The leader exited but left background descendants behind in its group.
-        terminate_process_group(&mut child, pgid, grace)?;
-    }
-    let mut text = String::from_utf8_lossy(&read_capture(&mut stdout)?).into_owned();
-    text.push_str(&String::from_utf8_lossy(&read_capture(&mut stderr)?));
-    if let Some(signum) = received_signal() {
-        reraise(signum);
-    }
-    Ok((status, text))
+    let capture = capture(cmd, deadline, Termination::Grace(grace))?;
+    Ok((capture.status, capture.combined()))
 }
 
 fn group_alive(pgid: libc::pid_t) -> bool {
@@ -245,6 +288,18 @@ fn group_alive(pgid: libc::pid_t) -> bool {
     // SAFETY: signal zero only checks whether the process group exists.
     let result = unsafe { libc::kill(-pgid, 0) };
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// SIGKILLs the group and reaps the direct child, with no term window: the deadline already
+/// passed for a command Herder does not own (a launch script, a launcher whose worker detached).
+fn kill_group_now(child: &mut std::process::Child, pgid: libc::pid_t) -> Result<()> {
+    if pgid > 0 {
+        // SAFETY: the group id is the spawned child's own positive pid; SIGKILL cannot be caught.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    child.wait()?;
+    Ok(())
 }
 
 /// Signals a whole process group: SIGTERM, up to `grace` for every member to exit, then SIGKILL.

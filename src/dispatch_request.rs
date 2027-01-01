@@ -1,4 +1,4 @@
-use crate::store::{LockedRun, Store};
+use crate::store::{Staged, Store};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -58,10 +58,10 @@ impl DispatchRequest {
     /// Returns None to the one process authorized to publish and launch the staged run.
     /// Keeps the staging after a successful claim or any error other than `Conflict`:
     /// the receipt may already name it.
-    pub fn claim(&self, staged: &mut LockedRun, run_id: &str) -> Result<Option<String>> {
+    pub fn claim(&self, staged: &mut Staged, run_id: &str) -> Result<Option<String>> {
         let result = self.persist(run_id);
         if !matches!(&result, Ok(Some(_))) && !result.as_ref().is_err_and(|error| error.is::<Conflict>()) {
-            staged.keep_staging();
+            staged.keep();
         }
         result
     }

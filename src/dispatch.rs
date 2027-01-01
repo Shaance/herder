@@ -9,7 +9,7 @@ use crate::{
     output::{CheckedLaunchVerification, LaunchOutcome, Launched, Output},
     process::{self, ScriptSource},
     runs,
-    store::{self, LockedRun, RunId, Store},
+    store::{self, LockedRun, RunId, Staged, Store},
     worktree::PendingWorktree,
     writer_slot::Slot,
 };
@@ -25,18 +25,52 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct DispatchSnapshot {
-    baseline_commit: Option<String>,
-    dirty: BTreeMap<String, Option<String>>,
-    staged: Option<BTreeMap<String, StagedState>>,
+/// The checkout evidence a run records at dispatch, one variant per way a dispatch admits a
+/// baseline. `run.json` keeps the flat `baseline_commit`/`dispatch_dirty`/`dispatch_staged`
+/// fields; the type only says which combinations are real.
+enum DispatchSnapshot {
+    /// A `--worktree` pin: the run starts at a detached checkout of `head`, so nothing from
+    /// the source checkout is carried over.
+    Pinned { head: String },
+    /// An ordinary dispatch: the checkout's HEAD plus the dirty and staged state that exists
+    /// at dispatch, all read in one pass.
+    Recorded { baseline: String, dirty: BTreeMap<String, Option<String>>, staged: BTreeMap<String, StagedState> },
+    /// A checkout baseline with no change snapshot: a protected work order records the host's
+    /// expected head and admits only a clean checkout, and a checkout whose HEAD cannot be read
+    /// records none at all.
+    BaselineOnly { baseline: Option<String> },
+}
+
+impl DispatchSnapshot {
+    /// A `--worktree` pin from `head`, with nothing carried over from the source checkout.
+    fn pinned(head: &str) -> Self {
+        Self::Pinned { head: head.to_owned() }
+    }
+
+    /// Reads the checkout's HEAD and the dirty and staged state at dispatch, in one pass.
+    fn recorded(repo: &Path) -> Result<Self> {
+        let baseline =
+            process::checked(std::process::Command::new("git").arg("-C").arg(repo).args(["rev-parse", "HEAD"]))
+                .ok()
+                .map(|sha| sha.trim().to_owned());
+        let Some(baseline) = baseline else {
+            return Ok(Self::BaselineOnly { baseline: None });
+        };
+        let mut dirty = BTreeMap::new();
+        for path in crate::verify::dirty_paths(repo, None)?.all() {
+            let hash = crate::verify::content_hash(repo, &path, None)?;
+            dirty.insert(path, hash);
+        }
+        let staged = crate::verify::staged_states(repo, &baseline, dirty.keys(), None)?;
+        Ok(Self::Recorded { baseline, dirty, staged })
+    }
 }
 
 struct StagedRun {
     id: RunId,
-    locked: LockedRun,
+    staged: Staged,
     lifecycle: Option<File>,
     pending_wt: Option<PendingWorktree>,
-    snapshot: DispatchSnapshot,
 }
 
 struct DispatchSpec<'a> {
@@ -123,46 +157,19 @@ fn resolve_worktree_pin(spec: &DispatchSpec<'_>) -> Result<Option<String>> {
 fn stage_run(
     spec: &DispatchSpec<'_>,
     bytes: &[u8],
-    protected: bool,
     executor: Executor,
     pinned_head: Option<&str>,
 ) -> Result<StagedRun> {
-    let snapshot = if let Some(head) = pinned_head {
-        DispatchSnapshot {
-            baseline_commit: Some(head.to_owned()),
-            dirty: BTreeMap::new(),
-            staged: Some(BTreeMap::new()),
-        }
-    } else {
-        let baseline_commit = if !protected {
-            process::checked(std::process::Command::new("git").arg("-C").arg(&spec.repo).args(["rev-parse", "HEAD"]))
-                .ok()
-                .map(|s| s.trim().to_owned())
-        } else {
-            None
-        };
-        let mut dirty = BTreeMap::new();
-        let staged = if let Some(head) = &baseline_commit {
-            for path in crate::verify::dirty_paths(&spec.repo, None)?.all() {
-                let hash = crate::verify::content_hash(&spec.repo, &path, None)?;
-                dirty.insert(path, hash);
-            }
-            Some(crate::verify::staged_states(&spec.repo, head, dirty.keys(), None)?)
-        } else {
-            None
-        };
-        DispatchSnapshot { baseline_commit, dirty, staged }
-    };
-    let (id, locked) = spec.store.create()?;
+    let (id, staged) = spec.store.create()?;
     let lifecycle = if executor == Executor::Claude {
-        Some(crate::claude::try_lock_lifecycle(&locked.dir)?.context("new Claude worker is already locked")?)
+        Some(crate::claude::try_lock_lifecycle(&staged.dir)?.context("new Claude worker is already locked")?)
     } else {
         None
     };
-    store::atomic(&locked.dir.join("input.md"), bytes)?;
+    store::atomic(&staged.dir.join("input.md"), bytes)?;
     let pending_wt =
         pinned_head.map(|head| crate::worktree::create(&spec.repo, spec.store.root(), &id, head)).transpose()?;
-    Ok(StagedRun { id, locked, lifecycle, pending_wt, snapshot })
+    Ok(StagedRun { id, staged, lifecycle, pending_wt })
 }
 
 impl DispatchSpec<'_> {
@@ -179,6 +186,11 @@ impl DispatchSpec<'_> {
             Some(wt) => (wt.path().to_path_buf(), WorktreeRecord::managed(self.repo.clone())),
             None => (self.repo.clone(), WorktreeRecord(None)),
         };
+        let (baseline_commit, dispatch_dirty, dispatch_staged) = match snapshot {
+            DispatchSnapshot::Pinned { head } => (Some(head), BTreeMap::new(), Some(BTreeMap::new())),
+            DispatchSnapshot::Recorded { baseline, dirty, staged } => (Some(baseline), dirty, Some(staged)),
+            DispatchSnapshot::BaselineOnly { baseline } => (baseline, BTreeMap::new(), None),
+        };
         Run {
             name: name.unwrap_or_else(|| staged.id.to_string()),
             id: staged.id.to_string(),
@@ -194,9 +206,9 @@ impl DispatchSpec<'_> {
             attempt_overrides: Default::default(),
             repo: run_repo,
             worktree,
-            baseline_commit: snapshot.baseline_commit,
-            dispatch_dirty: snapshot.dirty,
-            dispatch_staged: snapshot.staged,
+            baseline_commit,
+            dispatch_dirty,
+            dispatch_staged,
             brief: self.store.dir(&staged.id).join("input.md"),
             goal: self.goal.clone(),
             launch: Launch::Starting { target: target.clone() },
@@ -244,7 +256,7 @@ fn seed_claude_trust(run: &mut Run, locked: &LockedRun) {
 fn launch_staged(
     mut run: Run,
     locked: &LockedRun,
-    mut pending_wt: Option<PendingWorktree>,
+    pending_wt: Option<PendingWorktree>,
     pane: bool,
     inherit_trust: bool,
 ) -> (Launched, i32) {
@@ -253,28 +265,29 @@ fn launch_staged(
     }
     let outcome = match runs::launch(&mut run, LaunchPhase::Initial, locked) {
         Err(error) => {
-            if matches!(run.launch, Launch::Failed { .. })
-                && let Some(wt) = pending_wt.take()
-            {
-                // Worker never started; clean up the staged worktree and any seeded trust immediately.
-                // Keep `worktree_managed` active if removal fails so `herder clean` can retry later.
-                if let Some(trust_file) = run.worktree.claude_trust_file().map(Path::to_path_buf) {
-                    match trust::revoke_seeded(&locked.root, &trust_file, &run.repo) {
-                        Ok(()) => run.worktree.set_claude_trust_file(None),
-                        Err(error) => eprintln!("herder: revoke seeded trust: {error:#}; clean retries"),
+            if let Some(wt) = pending_wt {
+                if matches!(run.launch, Launch::Failed { .. }) {
+                    // Worker never started; clean up the staged worktree and any seeded trust
+                    // immediately. Keep `worktree_managed` active if removal fails so
+                    // `herder clean` can retry later.
+                    if let Some(trust_file) = run.worktree.claude_trust_file().map(Path::to_path_buf) {
+                        match trust::revoke_seeded(&locked.root, &trust_file, &run.repo) {
+                            Ok(()) => run.worktree.set_claude_trust_file(None),
+                            Err(error) => eprintln!("herder: revoke seeded trust: {error:#}; clean retries"),
+                        }
                     }
+                    if wt.remove_now().is_ok() {
+                        run.worktree.mark_removed();
+                    }
+                    let _ = locked.save(&run);
+                } else {
+                    wt.defuse();
                 }
-                if wt.remove_now().is_ok() {
-                    run.worktree.mark_removed();
-                }
-                let _ = locked.save(&run);
-            } else if let Some(mut wt) = pending_wt.take() {
-                wt.defuse();
             }
             LaunchOutcome::LaunchFailed(format!("{error:#}"))
         }
         Ok(()) => {
-            if let Some(mut wt) = pending_wt.take() {
+            if let Some(wt) = pending_wt {
                 wt.defuse();
             }
             if pane {
@@ -291,17 +304,19 @@ fn launch_staged(
     (Launched { run: Box::new(run), outcome }, code)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dispatch_single(
-    spec: DispatchSpec<'_>,
-    arm: ResolvedArm,
+/// What one single dispatch asks for beyond its spec: the brief kind, the request identity,
+/// the host check, and the coordinator checks that follow the launch.
+struct SingleDispatch<'a> {
     handoff: bool,
     request_id: Option<String>,
     accept_with: Option<PathBuf>,
     checks: Vec<String>,
     check_timeout: Option<u32>,
-    ignores: &crate::verify::ScopeIgnores,
-) -> Result<(Output, i32)> {
+    ignores: &'a crate::verify::ScopeIgnores,
+}
+
+fn dispatch_single(spec: DispatchSpec<'_>, arm: ResolvedArm, request: SingleDispatch<'_>) -> Result<(Output, i32)> {
+    let SingleDispatch { handoff, request_id, accept_with, checks, check_timeout, ignores } = request;
     if accept_with.is_some() {
         store::require_external_state(&spec.repo, spec.store.root())?;
     }
@@ -347,7 +362,12 @@ fn dispatch_single(
     let accept_with = accept_with.as_deref().map(|path| crate::guard::host_check(&spec.repo, path)).transpose()?;
     lint_snapshot(&bytes, spec.mode.as_str(), &spec.repo, spec.store.root())?;
     let pinned_head = resolve_worktree_pin(&spec)?;
-    let mut staged = stage_run(&spec, &bytes, accept_with.is_some(), target.executor(), pinned_head.as_deref())?;
+    let snapshot = match &pinned_head {
+        Some(head) => DispatchSnapshot::pinned(head),
+        None if accept_with.is_some() => DispatchSnapshot::BaselineOnly { baseline: spec.expected_head.clone() },
+        None => DispatchSnapshot::recorded(&spec.repo)?,
+    };
+    let staged = stage_run(&spec, &bytes, target.executor(), pinned_head.as_deref())?;
     let slot = accept_with.is_some().then(|| Slot::lock(spec.store, &spec.repo)).transpose()?;
     if let Some(request) = &request
         && let Some(run_id) = request.existing()?
@@ -357,7 +377,6 @@ fn dispatch_single(
     if let Some(slot) = &slot {
         crate::guard::require_available(slot, spec.store, &spec.repo)?;
         crate::guard::require_clean(&spec.repo, &spec.paths)?;
-        staged.snapshot.baseline_commit = spec.expected_head.clone();
     }
     if pinned_head.is_none() {
         crate::guard::check_pins(
@@ -367,18 +386,14 @@ fn dispatch_single(
             spec.expected_branch.as_deref(),
         )?;
     }
-    let snapshot = std::mem::replace(
-        &mut staged.snapshot,
-        DispatchSnapshot { baseline_commit: None, dirty: BTreeMap::new(), staged: None },
-    );
     let run = spec.build_run(&staged, spec.name.clone(), &arm, &target, snapshot, accept_with);
-    let StagedRun { id, mut locked, lifecycle, pending_wt, .. } = staged;
+    let StagedRun { id, staged: mut pending, lifecycle, pending_wt } = staged;
     if let Some(request) = &request
-        && let Some(run_id) = request.claim(&mut locked, &run.id)?
+        && let Some(run_id) = request.claim(&mut pending, &run.id)?
     {
         return Ok((Output::Replayed { run_id }, 0));
     }
-    spec.store.publish(&mut locked, &run, &spec.store.dir(&id))?;
+    let locked = spec.store.publish(pending, &run, &spec.store.dir(&id))?;
     if let Some(slot) = slot {
         slot.assign(&run.id)?;
     }
@@ -418,14 +433,14 @@ fn dispatch_matrix(spec: DispatchSpec<'_>, arms: Vec<ResolvedArm>) -> Result<(Ou
         let run_name = spec.name.as_ref().map(|base| format!("{base}-{arm_label}"));
         let result = (|| -> Result<_> {
             let target = resolve_target(arm.executor, &spec.profile);
-            let mut staged = stage_run(&spec, &bytes, false, target.executor(), pinned_head.as_deref())?;
-            let snapshot = std::mem::replace(
-                &mut staged.snapshot,
-                DispatchSnapshot { baseline_commit: None, dirty: BTreeMap::new(), staged: None },
-            );
+            let snapshot = match &pinned_head {
+                Some(head) => DispatchSnapshot::pinned(head),
+                None => DispatchSnapshot::recorded(&spec.repo)?,
+            };
+            let staged = stage_run(&spec, &bytes, target.executor(), pinned_head.as_deref())?;
             let run = spec.build_run(&staged, run_name, &arm, &target, snapshot, None);
-            let StagedRun { id, mut locked, lifecycle: _lifecycle, pending_wt, .. } = staged;
-            spec.store.publish(&mut locked, &run, &spec.store.dir(&id))?;
+            let StagedRun { id, staged: pending, lifecycle: _lifecycle, pending_wt } = staged;
+            let locked = spec.store.publish(pending, &run, &spec.store.dir(&id))?;
             Ok(launch_staged(run, &locked, pending_wt, spec.pane, !spec.no_inherit_trust))
         })();
         match result {
@@ -512,7 +527,8 @@ pub(crate) fn dispatch(
     )?;
     match plan {
         DispatchPlan::Single(arm) => {
-            dispatch_single(spec, arm, handoff, request_id, accept_with, checks, check_timeout, &ignores)
+            let request = SingleDispatch { handoff, request_id, accept_with, checks, check_timeout, ignores: &ignores };
+            dispatch_single(spec, arm, request)
         }
         DispatchPlan::Matrix(arms) => dispatch_matrix(spec, arms),
     }
@@ -577,7 +593,16 @@ fn verify_launched_attempt(
                         );
                     }
                     drop(lock);
-                    return crate::verify::run(dispatched, vec![], checks, None, ignores, store, id, Some(deadline));
+                    let request = crate::verify::VerifyRequest { paths: vec![], commands: checks, baseline: None };
+                    return crate::verify::run_detailed(
+                        dispatched,
+                        request,
+                        ignores,
+                        store,
+                        id,
+                        Some(crate::verify::VerifyDeadline::Overall(deadline)),
+                    )
+                    .map(|summary| summary.fresh);
                 }
                 State::Failed | State::Stopped | State::Blocked => {
                     anyhow::bail!("worker settled in state {}", state.as_str());

@@ -89,31 +89,23 @@ fn user_checks(verification: &Verification) -> &[Check] {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    run: &mut Run,
-    paths: Vec<String>,
-    commands: Vec<String>,
-    baseline: Option<String>,
-    ignores: &ScopeIgnores,
-    store: &Store,
-    id: &RunId,
-    deadline: Option<Instant>,
-) -> Result<FreshVerification> {
-    Ok(run_detailed(run, paths, commands, baseline, ignores, store, id, deadline.map(VerifyDeadline::Overall))?.fresh)
+/// One verification request: the path prefixes the run may change, the commands to run, and
+/// the baseline to compare the checkout against.
+pub struct VerifyRequest {
+    pub paths: Vec<String>,
+    pub commands: Vec<String>,
+    pub baseline: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_detailed(
     run: &mut Run,
-    paths: Vec<String>,
-    mut commands: Vec<String>,
-    baseline: Option<String>,
+    request: VerifyRequest,
     ignores: &ScopeIgnores,
     store: &Store,
     id: &RunId,
     deadline: Option<VerifyDeadline>,
 ) -> Result<VerifySummary> {
+    let VerifyRequest { paths, mut commands, baseline } = request;
     let mut reused_from = None;
     if commands.is_empty() && !matches!(deadline, Some(VerifyDeadline::Overall(_))) {
         if let Some(previous) = run.verifications.iter().rfind(|v| !user_checks(v).is_empty()) {
@@ -164,26 +156,22 @@ pub fn run_detailed(
             commands.push(Check { command, exit_code: None, output: "skipped after timeout".into() });
             continue;
         }
-        let result = match deadline {
+        let (limit, keep_partial) = match deadline {
             Some(VerifyDeadline::Overall(end)) => {
                 ensure!(
                     store.load(id)?.launch_attempt() == run.attempt,
                     "worker attempt changed before verification ended"
                 );
-                process::run_verify_command(&mut cmd, Some(end)).map(|(status, output)| match status {
-                    Some(status) => (status.code(), output),
-                    None => (None, "command timed out".into()),
-                })
+                (Some(end), false)
             }
-            Some(VerifyDeadline::CommandOnly(end)) => {
-                process::run_verify_command(&mut cmd, Some(end)).map(|(status, output)| match status {
-                    Some(status) => (status.code(), output),
-                    None => (None, timed_out_output(output)),
-                })
-            }
-            None => process::run_verify_command(&mut cmd, None)
-                .map(|(status, output)| (status.and_then(|s| s.code()), output)),
+            Some(VerifyDeadline::CommandOnly(end)) => (Some(end), true),
+            None => (None, false),
         };
+        let result = process::run_verify_command(&mut cmd, limit).map(|(status, output)| match status {
+            Some(status) => (status.code(), output),
+            None if keep_partial => (None, timed_out_output(output)),
+            None => (None, "command timed out".into()),
+        });
         let (exit_code, output) = result.unwrap_or_else(|e| (None, format!("{e:#}")));
         commands.push(Check { command, exit_code, output });
     }

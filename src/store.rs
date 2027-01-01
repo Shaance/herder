@@ -41,19 +41,36 @@ pub struct LockedRun {
     pub dir: PathBuf,
     pub root: PathBuf,
     _lock: fs::File,
-    /// Set only for staging from `Store::create`; cleared once published or kept.
-    discard_on_drop: bool,
 }
+
+/// How [`LockedRun::try_acquire`] opens the run lock. Publishing creates the lock file and
+/// holds it exclusively; observing shares an existing lock read-only, so it never creates a
+/// lock file in a foreign or damaged run directory.
+#[derive(Clone, Copy)]
+pub(crate) enum Acquire {
+    Write,
+    Read,
+}
+
 impl LockedRun {
-    fn try_acquire(dir: PathBuf, root: &Path, create: bool) -> Result<Option<Self>> {
-        let file = match fs::OpenOptions::new().create(create).read(!create).write(create).open(dir.join("run.lock")) {
-            Ok(file) => file,
-            Err(error) if !create && error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+    fn try_acquire(dir: PathBuf, root: &Path, acquire: Acquire) -> Result<Option<Self>> {
+        let path = dir.join("run.lock");
+        let file = match acquire {
+            Acquire::Write => {
+                fs::OpenOptions::new().create(true).read(false).write(true).truncate(false).open(&path)?
+            }
+            Acquire::Read => match fs::OpenOptions::new().read(true).open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            },
         };
-        let lock = if create { file.try_lock() } else { file.try_lock_shared() };
-        match lock {
-            Ok(()) => Ok(Some(Self { dir, root: root.to_owned(), _lock: file, discard_on_drop: false })),
+        let locked = match acquire {
+            Acquire::Write => file.try_lock(),
+            Acquire::Read => file.try_lock_shared(),
+        };
+        match locked {
+            Ok(()) => Ok(Some(Self { dir, root: root.to_owned(), _lock: file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(error)) => Err(error.into()),
         }
@@ -64,16 +81,82 @@ impl LockedRun {
     pub fn save(&self, run: &Run) -> Result<()> {
         atomic(&self.dir.join("run.json"), &serde_json::to_vec_pretty(run)?)
     }
-    /// Keeps unpublished staging on drop.
-    pub fn keep_staging(&mut self) {
-        self.discard_on_drop = false;
+}
+
+/// A run directory this process created and has not published. Dropping one removes the
+/// directory, so a dispatch that fails before publishing leaves no run record behind;
+/// [`Staged::into_locked`] and [`Store::publish`] hand the live [`LockedRun`] back instead. The
+/// discard decision is therefore only expressible while a run is unpublished: a published run
+/// can never be discarded on drop.
+pub struct Staged {
+    locked: LockedRun,
+    removal: Removal,
+}
+
+/// Who removes an unpublished staging directory when its guard is dropped.
+#[derive(Clone, Copy)]
+enum Removal {
+    /// No request receipt names this directory: dropping the guard removes it.
+    Discard,
+    /// A request receipt may name it, so the directory has to outlive this process.
+    Keep,
+}
+
+impl Staged {
+    fn new(locked: LockedRun) -> Self {
+        Self { locked, removal: Removal::Discard }
+    }
+
+    /// Keeps the staging directory after this process ends: a dispatch request receipt may
+    /// already name the run it holds.
+    pub fn keep(&mut self) {
+        self.removal = Removal::Keep;
+    }
+    /// Ends the staging guard and returns the lock on the directory as it stands, so the
+    /// caller decides the directory's fate.
+    fn into_locked(self) -> LockedRun {
+        let guard = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `guard` suppresses `Staged::drop`, so the directory is not removed and the
+        // lock is moved out exactly once, becoming the returned value's owner.
+        unsafe { std::ptr::read(&guard.locked) }
     }
 }
-impl Drop for LockedRun {
+
+impl Drop for Staged {
     fn drop(&mut self) {
         // A panic leaves the staged input in place for inspection.
-        if self.discard_on_drop && !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.dir);
+        if !std::thread::panicking() && matches!(self.removal, Removal::Discard) {
+            let _ = fs::remove_dir_all(&self.locked.dir);
+        }
+    }
+}
+
+impl std::ops::Deref for Staged {
+    type Target = LockedRun;
+    fn deref(&self) -> &LockedRun {
+        &self.locked
+    }
+}
+
+/// What a scoped read of one run found: the run record together with the lock it was read
+/// under, without a second `Option` deciding whether the lock is there.
+pub enum ScopedRun {
+    /// Nothing in this scope: the run is absent, unreadable, or outside the scope filter.
+    Missing,
+    /// In scope, read without `run.lock`: another Herder command holds it, so the record is
+    /// evidence only.
+    Unlocked(Run),
+    /// In scope, with this reader holding `run.lock`.
+    Locked(LockedRun, Run),
+}
+
+impl ScopedRun {
+    /// The record and, when this reader owns it, the lock it was read under.
+    pub fn required(self) -> Result<(Option<LockedRun>, Run)> {
+        match self {
+            Self::Missing => Err(ScopedNotFound.into()),
+            Self::Unlocked(run) => Ok((None, run)),
+            Self::Locked(lock, run) => Ok((Some(lock), run)),
         }
     }
 }
@@ -156,26 +239,18 @@ impl Store {
         self.load(id).ok().filter(|run| run.matches_repo(repo)).ok_or_else(|| ScopedNotFound.into())
     }
 
-    pub fn read_for_observation(
-        &self,
-        id: &RunId,
-        repo: Option<&Path>,
-        goal: Option<&str>,
-    ) -> Result<Option<(Option<LockedRun>, Run)>> {
-        self.read_scoped(id, repo, goal, true)
+    pub fn read_for_observation(&self, id: &RunId, repo: Option<&Path>, goal: Option<&str>) -> Result<ScopedRun> {
+        self.read_scoped(id, repo, goal, Acquire::Write)
     }
 
-    pub fn read_snapshot(&self, id: &RunId, repo: &Path, goal: &str) -> Result<Option<(Option<LockedRun>, Run)>> {
-        self.read_scoped(id, Some(repo), Some(goal), false)
+    pub fn read_snapshot(&self, id: &RunId, repo: &Path, goal: &str) -> Result<ScopedRun> {
+        self.read_scoped(id, Some(repo), Some(goal), Acquire::Read)
     }
 
-    fn read_scoped(
-        &self,
-        id: &RunId,
-        repo: Option<&Path>,
-        goal: Option<&str>,
-        create_lock: bool,
-    ) -> Result<Option<(Option<LockedRun>, Run)>> {
+    /// Reads `id` with its scope check before any lock is opened, so a scoped read never creates
+    /// `run.lock` in a foreign or damaged directory. The record is reloaded under the lock it
+    /// returns, so a caller that saves cannot overwrite a concurrent observation.
+    fn read_scoped(&self, id: &RunId, repo: Option<&Path>, goal: Option<&str>, acquire: Acquire) -> Result<ScopedRun> {
         let matches = |run: &Run| {
             repo.is_none_or(|repo| run.matches_repo(repo)) && goal.is_none_or(|goal| run.goal.as_deref() == Some(goal))
         };
@@ -184,24 +259,32 @@ impl Store {
         let preview = if repo.is_some() {
             let run = load()?;
             if !matches(&run) {
-                return Ok(None);
+                return Ok(ScopedRun::Missing);
             }
             Some(run)
         } else {
             None
         };
-        let lock =
-            LockedRun::try_acquire(self.dir(id), self.root(), create_lock).with_context(|| format!("run {id}"))?;
-        let run = match preview {
-            Some(run) if lock.is_none() => run,
-            _ => load()?,
+        let lock = LockedRun::try_acquire(self.dir(id), self.root(), acquire).with_context(|| format!("run {id}"))?;
+        let run = match (lock.is_some(), preview) {
+            (false, Some(run)) => run,
+            _ => {
+                let run = load()?;
+                if !matches(&run) {
+                    return Ok(ScopedRun::Missing);
+                }
+                run
+            }
         };
-        Ok(matches(&run).then_some((lock, run)))
+        Ok(match lock {
+            Some(lock) => ScopedRun::Locked(lock, run),
+            None => ScopedRun::Unlocked(run),
+        })
     }
     pub fn dir(&self, id: &RunId) -> PathBuf {
         self.root().join("runs").join(&id.0)
     }
-    pub fn create(&self) -> Result<(RunId, LockedRun)> {
+    pub fn create(&self) -> Result<(RunId, Staged)> {
         fs::create_dir_all(self.root().join("runs"))?;
         let mut random = fs::File::open("/dev/urandom")?;
         loop {
@@ -209,9 +292,8 @@ impl Store {
             random.read_exact(&mut bytes)?;
             let (y, mo, d, h, mi, s) = utc(SystemTime::now());
             let id = RunId(format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}-{:02x}{:02x}", bytes[0], bytes[1]));
-            if let Some(mut staged) = self.stage(&id)? {
-                staged.discard_on_drop = true;
-                return Ok((id, staged));
+            if let Some(locked) = self.stage(&id)? {
+                return Ok((id, Staged::new(locked)));
             }
         }
     }
@@ -232,14 +314,16 @@ impl Store {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        Ok(Some(LockedRun::try_acquire(dir, self.root(), true)?.context("new run is already locked")?))
+        Ok(Some(LockedRun::try_acquire(dir, self.root(), Acquire::Write)?.context("new run is already locked")?))
     }
-    pub fn publish(&self, locked: &mut LockedRun, run: &Run, dir: &Path) -> Result<()> {
-        locked.save(run)?;
-        fs::rename(&locked.dir, dir)?;
-        locked.discard_on_drop = false;
+    /// Publishes a staged directory at `dir`, handing back the live lock on the published run.
+    /// The staging guard ends here, so no later failure can discard a published run.
+    pub fn publish(&self, staged: Staged, run: &Run, dir: &Path) -> Result<LockedRun> {
+        staged.save(run)?;
+        fs::rename(&staged.locked.dir, dir)?;
+        let mut locked = staged.into_locked();
         locked.dir = dir.to_owned();
-        Ok(())
+        Ok(locked)
     }
     pub fn lock(&self, id: &RunId) -> Result<LockedRun> {
         self.lock_until(id, None)
@@ -260,7 +344,7 @@ impl Store {
         }
     }
     pub fn try_lock(&self, id: &RunId) -> Result<Option<LockedRun>> {
-        LockedRun::try_acquire(self.dir(id), self.root(), true).with_context(|| format!("run {id}"))
+        LockedRun::try_acquire(self.dir(id), self.root(), Acquire::Write).with_context(|| format!("run {id}"))
     }
     pub fn load(&self, id: &RunId) -> Result<Run> {
         load(&self.dir(id))

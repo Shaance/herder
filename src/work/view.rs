@@ -5,7 +5,7 @@ use crate::{
     domain::{Executor, Launch, State, UnknownCause},
     progress::{self, Progress},
     runs,
-    store::Store,
+    store::{ScopedRun, Store},
 };
 use anyhow::Result;
 use serde::Serialize;
@@ -223,8 +223,9 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
             (None, preview)
         } else {
             match store.read_snapshot(&id, &repo, &goal) {
-                Ok(Some(entry)) => entry,
-                Ok(None) => continue,
+                Ok(ScopedRun::Missing) => continue,
+                Ok(ScopedRun::Unlocked(run)) => (None, run),
+                Ok(ScopedRun::Locked(lock, run)) => (Some(lock), run),
                 Err(_) => {
                     incomplete = true;
                     possible_receipt |= ready_since.is_some();

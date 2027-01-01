@@ -41,8 +41,8 @@ pub enum Gateway<'a> {
 
 /// What isolation asks of a plan's arms, decided before any config read.
 enum Gated {
-    /// The first arm, in plan order, that no gateway admits.
-    Refused(IsolatedCause),
+    /// The first arm, in plan order, that no gateway admits, and the executor it named.
+    Refused { executor: Executor, cause: IsolatedCause },
     /// A `claude` arm whose gateway decides; the only path that designates.
     Claude,
 }
@@ -50,8 +50,10 @@ enum Gated {
 fn gate(arms: &[Arm<'_>]) -> Option<Gated> {
     arms.iter()
         .find_map(|arm| match arm.executor {
-            Executor::Agy => Some(Gated::Refused(IsolatedCause::Agy)),
-            Executor::Claude if !arm.extra.is_empty() => Some(Gated::Refused(IsolatedCause::Extras)),
+            Executor::Agy => Some(Gated::Refused { executor: Executor::Agy, cause: IsolatedCause::Agy }),
+            Executor::Claude if !arm.extra.is_empty() => {
+                Some(Gated::Refused { executor: Executor::Claude, cause: IsolatedCause::Extras })
+            }
             _ => None,
         })
         .or_else(|| arms.iter().any(|arm| arm.executor == Executor::Claude).then_some(Gated::Claude))
@@ -76,8 +78,8 @@ pub fn require_dispatch_allowed(repo: &Path, arms: &[Arm<'_>], gateway: Gateway<
     let Some(matched) = isolation_match(repo, &config)? else {
         return Ok(None);
     };
-    let cause = match gated {
-        Gated::Refused(cause) => cause,
+    let (executor, cause) = match gated {
+        Gated::Refused { executor, cause } => (executor, cause),
         Gated::Claude => {
             let (designated, pin_cause) = match gateway {
                 Gateway::Designate(profile) => (designate(profile), IsolatedCause::NoListedGateway),
@@ -86,26 +88,11 @@ pub fn require_dispatch_allowed(repo: &Path, arms: &[Arm<'_>], gateway: Gateway<
             let pin = designated.filter(|url| config.claude_gateways.contains(url));
             match pin {
                 Some(pin) => return Ok(Some(pin)),
-                None => pin_cause,
+                None => (Executor::Claude, pin_cause),
             }
         }
     };
-    let executor = match cause {
-        IsolatedCause::Agy => Executor::Agy,
-        IsolatedCause::Extras | IsolatedCause::NoListedGateway | IsolatedCause::ResumePin => Executor::Claude,
-    };
     Err(DispatchDenied::IsolatedRepo { executor: executor.as_str(), matched, config: config_path, cause }.into())
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawConfig {
-    #[serde(default)]
-    local_paths: Vec<String>,
-    #[serde(default)]
-    local_remotes: Vec<String>,
-    #[serde(default)]
-    claude_gateways: Vec<String>,
 }
 
 /// The parsed config, with `localRemotes` and `claudeGateways` entries stored normalized.
@@ -113,6 +100,54 @@ struct IsolationConfig {
     local_paths: Vec<String>,
     local_remotes: Vec<String>,
     claude_gateways: Vec<String>,
+}
+
+impl IsolationConfig {
+    /// Deserialize the config and normalize its entries, rejecting an empty entry in the same
+    /// pass so a constructed config never carries one. The object check runs before the typed
+    /// parse: serde rejects duplicate recognized fields, which a Value round trip would
+    /// silently collapse.
+    fn parse(bytes: &[u8], path: &Path) -> Result<Self> {
+        ensure!(
+            bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{'),
+            "agent-report config {} must be a JSON object",
+            path.display()
+        );
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            #[serde(default)]
+            local_paths: Vec<String>,
+            #[serde(default)]
+            local_remotes: Vec<String>,
+            #[serde(default)]
+            claude_gateways: Vec<String>,
+        }
+        let raw: Raw =
+            serde_json::from_slice(bytes).with_context(|| format!("parse agent-report config {}", path.display()))?;
+        let entries = |field: &str, values: Vec<String>| -> Result<Vec<String>> {
+            ensure!(
+                values.iter().all(|entry| !entry.is_empty()),
+                "agent-report config {} lists an empty {field} entry",
+                path.display()
+            );
+            Ok(values)
+        };
+        Ok(Self {
+            local_paths: entries(
+                "localPaths",
+                raw.local_paths.into_iter().map(|entry| entry.trim().to_owned()).collect(),
+            )?,
+            local_remotes: entries(
+                "localRemotes",
+                raw.local_remotes.iter().map(|entry| normalize_url(entry)).collect(),
+            )?,
+            claude_gateways: entries(
+                "claudeGateways",
+                raw.claude_gateways.iter().map(|entry| normalize_gateway(entry).to_owned()).collect(),
+            )?,
+        })
+    }
 }
 
 fn read_isolation_config() -> Result<Option<(PathBuf, IsolationConfig)>> {
@@ -144,35 +179,7 @@ fn read_isolation_config() -> Result<Option<(PathBuf, IsolationConfig)>> {
         };
         found
     };
-    // Check the object opener before the typed parse: serde rejects duplicate
-    // recognized fields, which a Value round trip would silently collapse.
-    ensure!(
-        bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{'),
-        "agent-report config {} must be a JSON object",
-        path.display()
-    );
-    let raw: RawConfig =
-        serde_json::from_slice(&bytes).with_context(|| format!("parse agent-report config {}", path.display()))?;
-    let config = IsolationConfig {
-        local_paths: raw.local_paths,
-        local_remotes: raw.local_remotes.iter().map(|entry| normalize_url(entry)).collect(),
-        claude_gateways: raw.claude_gateways.iter().map(|entry| normalize_gateway(entry).to_owned()).collect(),
-    };
-    ensure!(
-        config.local_paths.iter().all(|entry| !entry.trim().is_empty()),
-        "agent-report config {} lists an empty localPaths entry",
-        path.display()
-    );
-    ensure!(
-        config.local_remotes.iter().all(|entry| !entry.is_empty()),
-        "agent-report config {} lists an empty localRemotes entry",
-        path.display()
-    );
-    ensure!(
-        config.claude_gateways.iter().all(|entry| !entry.is_empty()),
-        "agent-report config {} lists an empty claudeGateways entry",
-        path.display()
-    );
+    let config = IsolationConfig::parse(&bytes, &path)?;
     Ok(Some((path, config)))
 }
 
