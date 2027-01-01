@@ -106,18 +106,28 @@ fn read_capture(file: &mut std::fs::File) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Open an unlinked scratch file for child stdio, falling back to `/tmp` when the caller's
-/// `TMPDIR` points at a deleted or unusable path (matching `dispatch_brief_skips_*_tmpdir`).
+/// Open an unlinked scratch file for bounded/graceful child stdio in `/tmp` so a checkout-local
+/// `TMPDIR` never receives temporary files (matching `dispatch_brief_skips_*_tmpdir`).
 fn scratch_file() -> std::io::Result<std::fs::File> {
-    tempfile::tempfile().or_else(|_| tempfile::tempfile_in("/tmp"))
+    tempfile::tempfile_in("/tmp").or_else(|_| tempfile::tempfile())
 }
 
 /// The one owner of "spawn a command captured, bound it by a deadline, and kill its group":
-/// stdio goes to unlinked temporary files, so a grandchild holding the command's stdout or
-/// stderr can never hang the reader, and the command runs in its own process group so a
-/// deadline or cancellation reaches everything it started.
+/// unbounded foreground commands (`deadline.is_none() && grace.is_none()`) run directly in
+/// Herder's own process group over pipes so foreground cancellation reaches the child and no
+/// temporary files are created. Bounded or graceful commands route stdio to unlinked scratch
+/// files in `/tmp` in their own process group so grandchildren can never hang the reader and
+/// deadlines/cancellation kill the whole group.
 fn capture(cmd: &mut Command, deadline: Option<Instant>, termination: Termination) -> Result<Capture> {
     let grace = termination.grace();
+    if deadline.is_none() && grace.is_none() {
+        let out = cmd
+            .env_remove(OSC7577_TOKEN)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("execute {:?}", cmd.get_program()))?;
+        return Ok(Capture { status: Some(out.status), stdout: out.stdout, stderr: out.stderr });
+    }
     if grace.is_some()
         && let Some(signum) = received_signal()
     {
@@ -145,37 +155,32 @@ fn capture(cmd: &mut Command, deadline: Option<Instant>, termination: Terminatio
         Some(_) => terminate_process_group(child, pgid, kill_grace),
         None => kill_group_now(child, pgid),
     };
-    let status = if deadline.is_none() && grace.is_none() {
-        // Nothing to watch for, so wait for the exit itself.
-        Some(child.wait()?)
-    } else {
-        loop {
-            if grace.is_some()
-                && let Some(signum) = received_signal()
-            {
-                terminate_process_group(&mut child, pgid, kill_grace.min(VERIFY_CANCEL_GRACE))?;
-                reraise(signum);
-            }
-            // The deadline is checked before collecting an exit status, so a command that finishes
-            // after it is never accepted as completed.
+    let status = loop {
+        if grace.is_some()
+            && let Some(signum) = received_signal()
+        {
+            terminate_process_group(&mut child, pgid, kill_grace.min(VERIFY_CANCEL_GRACE))?;
+            reraise(signum);
+        }
+        // The deadline is checked before collecting an exit status, so a command that finishes
+        // after it is never accepted as completed.
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            stop(&mut child)?;
+            break None;
+        }
+        if let Some(status) = child.try_wait()? {
+            // Re-check after collecting status in case Herder was descheduled across the deadline.
             if deadline.is_some_and(|end| Instant::now() >= end) {
-                stop(&mut child)?;
+                if group_alive(pgid) {
+                    stop(&mut child)?;
+                }
                 break None;
             }
-            if let Some(status) = child.try_wait()? {
-                // Re-check after collecting status in case Herder was descheduled across the deadline.
-                if deadline.is_some_and(|end| Instant::now() >= end) {
-                    if group_alive(pgid) {
-                        stop(&mut child)?;
-                    }
-                    break None;
-                }
-                break Some(status);
-            }
-            let pause =
-                deadline.map_or(POLL_INTERVAL, |end| POLL_INTERVAL.min(end.saturating_duration_since(Instant::now())));
-            std::thread::sleep(pause);
+            break Some(status);
         }
+        let pause =
+            deadline.map_or(POLL_INTERVAL, |end| POLL_INTERVAL.min(end.saturating_duration_since(Instant::now())));
+        std::thread::sleep(pause);
     };
     if status.is_some() && grace.is_some() && group_alive(pgid) {
         // The leader exited but left background descendants behind in its group.

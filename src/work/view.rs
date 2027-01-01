@@ -224,7 +224,7 @@ pub(super) fn show(store: &Store, repo: PathBuf, goal: String, record: Option<Co
         } else {
             match store.read_snapshot(&id, &repo, &goal) {
                 Ok(ScopedRun::Missing) => continue,
-                Ok(ScopedRun::Unmatched(run)) => (None, run),
+                Ok(ScopedRun::Unlocked(run)) => (None, run),
                 Ok(ScopedRun::Locked(lock, run)) => (Some(lock), run),
                 Err(_) => {
                     incomplete = true;

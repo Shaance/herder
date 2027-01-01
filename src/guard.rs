@@ -128,7 +128,7 @@ pub fn require_available(slot: &Slot, store: &Store, repo: &Path) -> Result<()> 
     };
     let (lock, mut run) = match previous {
         ScopedRun::Missing => return Err(unresolved().into()),
-        ScopedRun::Unmatched(run) => (None, run),
+        ScopedRun::Unlocked(run) => (None, run),
         ScopedRun::Locked(lock, run) => (Some(lock), run),
     };
     if run.protected_verification.is_some() {

@@ -54,10 +54,10 @@ mirrors in a `src/<file>.rs:<line>` comment. Compare the diff against those:
 | Model piece | Code |
 | --- | --- |
 | `owner` | `writer_slot.rs:11-49` (`Slot::lock`, `owner`, `assign`) |
-| `Dispatch` | `dispatch.rs:351-387`: slot lock, `require_available`, publish, `assign`, launch under the run lock |
-| `CheckoutAvailable` | `guard.rs:117-146` (`require_available`) |
-| `Completed` | `guard.rs:269-283` (`protected_completion`) |
-| `VerifyStarts`, `VerifyEnds` | `handlers.rs:113-115`, `guard.rs:222-265` (`verify`) |
+| `Dispatch` | `dispatch.rs:371-403`: slot lock, `require_available`, publish, `assign`, launch under the run lock |
+| `CheckoutAvailable` | `guard.rs:117-149` (`require_available`) |
+| `Completed` | `guard.rs:272-286` (`protected_completion`) |
+| `VerifyStarts`, `VerifyEnds` | `handlers.rs:121-123`, `guard.rs:225-269` (`verify`) |
 | `Resume` | `runs.rs:483-486` (protected resume refusal), `runs.rs:468-575` |
 | `LaunchAttempt`, `WorkerConfirmed` | `domain.rs:685-705` (`launch_attempt`, `confirm_identity`) |
 | Protected = direct Codex, no worktree | `dispatch/args.rs:108-114` |
@@ -95,7 +95,7 @@ Each guard the rules depend on sits on its own line in the model, tagged with
 the code it mirrors. Delete one in a scratch copy and the check must fail:
 
 ```sh
-tag='guard.rs:139-140'   # or runs.rs:483-486, guard.rs:222-224
+tag='guard.rs:142-143'   # or runs.rs:483-486, guard.rs:225-227
 scratch=$(mktemp -d)
 cp formal/run_lifecycle.cfg "$scratch/"
 grep -v -F "\\* $tag" formal/run_lifecycle.tla > "$scratch/run_lifecycle.tla"
@@ -104,11 +104,11 @@ grep -v -F "\\* $tag" formal/run_lifecycle.tla > "$scratch/run_lifecycle.tla"
 
 | Removed guard | Rule that breaks | Shortest path |
 | --- | --- | --- |
-| `guard.rs:139-140` (a finished, unverified owner keeps the slot) | `FinishedWorkKeepsCheckout` | dispatch A, A's turn completes, dispatch B |
+| `guard.rs:142-143` (a finished, unverified owner keeps the slot) | `FinishedWorkKeepsCheckout` | dispatch A, A's turn completes, dispatch B |
 | `runs.rs:483-486` (protected resume refused) | `LiveWorkerOwnsCheckout`, `ReceiptCoversCurrentAttempt` | dispatch A (launch fails), dispatch B, resume A |
-| `guard.rs:222-224` (verify returns the saved receipt) | `ReceiptImmutable` | dispatch A, verify A, turn completes, checks pass, verify A again, checks fail |
+| `guard.rs:225-227` (verify returns the saved receipt) | `ReceiptImmutable` | dispatch A, verify A, turn completes, checks pass, verify A again, checks fail |
 
-Removing `guard.rs:225-229` (verify rejects a superseded run) or `guard.rs:135`
+Removing `guard.rs:228-232` (verify rejects a superseded run) or `guard.rs:138`
 (no run lock means busy) does not break any rule here. In the model, a
 superseded run has always settled without a completed turn, so it could never
 earn a receipt, and the model reads worker state directly where the code must

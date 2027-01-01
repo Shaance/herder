@@ -61,7 +61,7 @@ fn handle_ls(store: &Store, repo: Option<&Path>, goal: Option<&str>) -> Result<(
         let entry = (|| -> Result<_> {
             let (locked, mut run) = match store.read_for_observation(&id, repo, goal)? {
                 ScopedRun::Missing => return Ok(None),
-                ScopedRun::Unmatched(run) => (None, run),
+                ScopedRun::Unlocked(run) => (None, run),
                 ScopedRun::Locked(lock, run) => (Some(lock), run),
             };
             let observation = runs::observe(&mut run, locked.as_ref());

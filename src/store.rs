@@ -145,7 +145,7 @@ pub enum ScopedRun {
     Missing,
     /// In scope, read without `run.lock`: another Herder command holds it, so the record is
     /// evidence only.
-    Unmatched(Run),
+    Unlocked(Run),
     /// In scope, with this reader holding `run.lock`.
     Locked(LockedRun, Run),
 }
@@ -155,7 +155,7 @@ impl ScopedRun {
     pub fn required(self) -> Result<(Option<LockedRun>, Run)> {
         match self {
             Self::Missing => Err(ScopedNotFound.into()),
-            Self::Unmatched(run) => Ok((None, run)),
+            Self::Unlocked(run) => Ok((None, run)),
             Self::Locked(lock, run) => Ok((Some(lock), run)),
         }
     }
@@ -256,17 +256,29 @@ impl Store {
         };
         let load = || self.load(id).map_err(|error| if repo.is_some() { ScopedNotFound.into() } else { error });
         // Opening a lock can create the lock file. Check the scope before doing so.
-        if repo.is_some() && !matches(&load()?) {
-            return Ok(ScopedRun::Missing);
-        }
+        let preview = if repo.is_some() {
+            let run = load()?;
+            if !matches(&run) {
+                return Ok(ScopedRun::Missing);
+            }
+            Some(run)
+        } else {
+            None
+        };
         let lock = LockedRun::try_acquire(self.dir(id), self.root(), acquire).with_context(|| format!("run {id}"))?;
-        let run = load()?;
-        if !matches(&run) {
-            return Ok(ScopedRun::Missing);
-        }
+        let run = match (lock.is_some(), preview) {
+            (false, Some(run)) => run,
+            _ => {
+                let run = load()?;
+                if !matches(&run) {
+                    return Ok(ScopedRun::Missing);
+                }
+                run
+            }
+        };
         Ok(match lock {
             Some(lock) => ScopedRun::Locked(lock, run),
-            None => ScopedRun::Unmatched(run),
+            None => ScopedRun::Unlocked(run),
         })
     }
     pub fn dir(&self, id: &RunId) -> PathBuf {
